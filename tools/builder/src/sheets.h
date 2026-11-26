@@ -1,0 +1,50 @@
+#ifndef TB_SHEETS_H
+#define TB_SHEETS_H
+
+#include "buf.h"
+#include "win.h"
+
+typedef struct {
+    int x, y, w, h;
+    int sheet;
+    int dx, dy;
+} Piece;
+
+typedef struct {
+    int page;
+    int sx, sy, w, h;
+    int sheet;
+    int dx, dy;
+    int split;
+    int first_piece;
+    int npieces;
+} Region;
+
+typedef struct {
+    int lw, lh;
+    int w, h;
+    int format;
+    int stride, rows;
+    int page;
+    Buf data;
+    uint32_t raw_len;
+    uint32_t palette[256];
+    int has_palette;
+} Sheet;
+
+typedef struct {
+    Region* regions;
+    int nregions;
+    int* item_region;
+    Piece* pieces;
+    int npieces;
+    Sheet* sheets;
+    int nsheets;
+    int nsplits;
+    double scale;
+} Atlas;
+
+int atlas_build(const Win* w, double scale, Atlas* a, int jobs);
+void atlas_free(Atlas* a);
+
+#endif

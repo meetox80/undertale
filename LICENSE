@@ -1,0 +1,58 @@
+Copyright (c) 2026 kotwicha. All rights reserved.
+
+This repository is public so that people can read the source and follow the project. It is not open source.
+
+You may download, build and run this software for your own personal, non-commercial use. No other rights are
+granted. Without prior written permission from the copyright holder you may not copy, modify, merge, publish,
+distribute, sublicense or sell this software or any part of it, and you may not publish or share builds of it,
+modified or not.
+
+These restrictions exist for one reason: to keep the port from being used to pirate the games or to spread malware.
+Repackaged builds or modified copies could ship the games' content to people who don't own them, or hide harmful code
+behind the port's name. Keeping every release in one place lets players trust that what they download is the real,
+clean builder and that it only works with copies they bought.
+
+GitHub's Terms of Service allow users to view and fork public repositories on GitHub. A fork made that way does not
+receive any of the rights listed above: it may not be modified, redistributed, released or used outside of that
+GitHub feature.
+
+The files the builder produces (EBOOT.PBP, the Vita vpk, the 3DS 3dsx and cia, the Wii apps folder, the Wii U wuhb,
+the PS3 pkg, the PS2 iso, the Xbox 360 folder and their data packs) contain data from the user's own copies of the
+games.
+They are for the personal use of the person who owns those copies and may not be shared.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHOR BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR ITS USE.
+
+
+Third-party components
+----------------------
+
+These parts are not covered by the terms above and keep their own licenses:
+
+- tools/builder/third_party/miniz.c, miniz.h: MIT, see tools/builder/third_party/miniz-LICENSE.
+- tools/builder/third_party/stb_image.h, stb_image_write.h, stb_vorbis.c and engine/third_party/stb_image.h,
+  stb_image_write.h: MIT or public domain, see the end of each file and engine/third_party/stb-LICENSE.
+- tools/builder/assets/banner.bin and the 3DS packaging code follow the layouts of bannertool (MIT, see
+  tools/builder/third_party/bannertool-LICENSE.txt) and makerom (MIT, see tools/builder/third_party/makerom-LICENSE.txt).
+- engine/third_party/tremor: the Xiph.org integer-only Vorbis decoder, BSD 3-clause, see engine/third_party/tremor/COPYING.
+- engine/third_party/compiler-rt-builtins: the double-precision soft-float routines from LLVM compiler-rt, Apache
+  License 2.0 with LLVM Exceptions, see engine/third_party/compiler-rt-builtins/LICENSE.TXT.
+- web/vendor/fflate.js: MIT, see web/vendor/fflate-LICENSE.
+- web/vendor/PixelOperator-Bold.ttf: Pixel Operator by Jayvee Enaguas, CC0 1.0, see web/vendor/PixelOperator-LICENSE.
+- .github/controls: the PSP-2000 by Todd Partridge, the 3DS by BHSPitMonkey and the Wii Remote by lexaficus are from
+  Openclipart (CC0); the PS3, GameCube and Xbox 360 controllers are by Grumbel (CC0), and the PS2 controller is
+  adapted from that PS3 drawing. The PS Vita and Wii U GamePad drawings are by Tokyoship on Wikimedia Commons, CC BY
+  3.0 (https://creativecommons.org/licenses/by/3.0/), with the Vita recolored white for the dark theme.
+- The PS2 engine is linked with ps2sdk (Academic Free License 2.0, (c) the ps2dev contributors) and embeds its IOP
+  modules iomanX, fileXio, libsd, audsrv, usbd, bdm, bdmfs_fatfs, usbmass_bd and cdfs. It also links libogg (BSD,
+  (c) Xiph.Org Foundation) and zlib (zlib license, (c) Jean-loup Gailly and Mark Adler) from ps2sdk-ports. None of
+  them are included in this repository; they come with the ps2dev toolchain.
+- The PS3 engine is linked with PSL1GHT (MIT, (c) the PSL1GHT contributors). It also links libvorbis and libogg
+  (BSD, (c) Xiph.Org Foundation) and zlib (zlib license, (c) Jean-loup Gailly and Mark Adler). None of them are
+  included in this repository; scripts/setup-ps3dev.sh downloads and builds them into _deps.
+
+UNDERTALE is (c) Toby Fox and DELTARUNE is (c) Toby Fox and Temmie Chang. No game assets are included in this
+repository; users supply their own copies of the games. This project is not affiliated with or endorsed by Toby Fox,
+Temmie Chang or their publishers.

@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en" class="overflow-x-clip overscroll-none bg-black deltarune:bg-[#05010f]">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Undertale and Deltarune for consoles</title>
+<meta name="description" content="Build Undertale and Deltarune for PSP, PS Vita, 3DS, Wii, Wii U, PS2, PS3 or Xbox 360 from your own copies, right in your browser.">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="font-game text-base/[1.4] text-fg deltarune:bg-[radial-gradient(ellipse_90%_520px_at_50%_0,#2a1158,transparent)] deltarune:bg-no-repeat">
+<div id="toggles" class="fixed top-3 right-3 z-60 flex gap-0.5 before:mr-1 before:size-4 before:self-center before:heart squeezed:top-1.5 squeezed:right-1.5 squeezed:bg-black squeezed:px-1.5 squeezed:py-0.5" hidden>
+  <button id="toggle-sound" class="cursor-pointer bg-black px-1.5 py-1 text-fg opacity-70 hover:opacity-100" type="button" aria-pressed="true">sound on</button>
+  <button id="toggle-music" class="cursor-pointer bg-black px-1.5 py-1 text-fg opacity-70 hover:opacity-100" type="button" aria-pressed="false">music off</button>
+</div>
+<main class="mx-auto max-w-[720px] px-4 pt-10 pb-16 tiny:pt-6 tiny:awake:pt-11">
+  <div id="hero" class="relative mb-2 border-b-4 border-frame" hidden></div>
+  <header class="text-center">
+    <h1 class="mb-3 text-[32px]/[1.2] tiny:text-[24px] awake:sr-only"><span data-console="psp">Undertale and Deltarune for PSP</span><span data-console="vita" hidden>Undertale and Deltarune for PS Vita</span><span data-console="3ds" hidden>Undertale and Deltarune for 3DS</span><span data-console="wii" hidden>Undertale and Deltarune for Wii</span><span data-console="wiiu" hidden>Undertale and Deltarune for Wii U</span><span data-console="ps2" hidden>Undertale and Deltarune for PS2</span><span data-console="ps3" hidden>Undertale and Deltarune for PS3</span><span data-console="xbox360" hidden>Undertale and Deltarune for Xbox 360</span></h1>
+    <p class="mt-4 mb-2" data-console="psp">Turn your copies of the games into a <code>PSP/GAME/UNDERTALE</code> folder for a PSP or PPSSPP. Everything happens on this page: your game files never leave your computer.</p>
+    <p class="mt-4 mb-2" data-console="vita" hidden>Turn your copies of the games into a <code>.vpk</code> and a data folder for a PS Vita. Everything happens on this page: your game files never leave your computer.</p>
+    <p class="mt-4 mb-2" data-console="3ds" hidden>Turn your copies of the games into a <code>3ds/undertale</code> folder for a 3DS or the Azahar emulator. Everything happens on this page: your game files never leave your computer.</p>
+    <p class="mt-4 mb-2" data-console="wii" hidden>Turn your copies of the games into an <code>apps</code> folder for the Homebrew Channel on a Wii. Everything happens on this page: your game files never leave your computer.</p>
+    <p class="mt-4 mb-2" data-console="wiiu" hidden>Turn your copies of the games into <code>undertale.wuhb</code> and its data for a Wii U with Aroma. Everything happens on this page: your game files never leave your computer.</p>
+    <p class="mt-4 mb-2" data-console="ps2" hidden>Turn your copies of the games into a single <code>.iso</code> for a PS2 or PCSX2. Everything happens on this page: your game files never leave your computer.</p>
+    <p class="mt-4 mb-2" data-console="ps3" hidden>Turn your copies of the games into a single <code>.pkg</code> for a PS3 or RPCS3. Everything happens on this page: your game files never leave your computer.</p>
+    <p class="mt-4 mb-2" data-console="xbox360" hidden>Turn your copies of the games into <code>xenon.elf</code> and a data folder for an Xbox 360 that boots XeLL. Everything happens on this page: your game files never leave your computer.</p>
+    <p class="my-4 text-dim">You need <a href="https://store.steampowered.com/app/391540/Undertale/" target="_blank" rel="noopener">Undertale</a>, <a href="https://store.steampowered.com/app/1671210/DELTARUNE/" target="_blank" rel="noopener">Deltarune</a> or both, and a recent Chrome, Edge, Firefox or Safari.</p>
+    <p class="my-4 text-dim" data-console="psp">And a PSP-2000 or later with custom firmware, or the PPSSPP emulator. A PSP-1000 doesn't have enough memory.</p>
+    <p class="my-4 text-dim" data-console="vita" hidden>And a PS Vita or PS TV with HENkaku or Ensō and VitaShell.</p>
+    <p class="my-4 text-dim" data-console="3ds" hidden>And a 3DS with custom firmware and the Homebrew Launcher, or the Azahar emulator.</p>
+    <p class="my-4 text-dim" data-console="wii" hidden>And a Wii with the Homebrew Channel, plus an SD card or USB drive.</p>
+    <p class="my-4 text-dim" data-console="wiiu" hidden>And a Wii U with the Aroma homebrew environment.</p>
+    <p class="my-4 text-dim" data-console="ps2" hidden>And a PS2 that runs homebrew (Open PS2 Loader, FreeMcBoot or uLaunchELF), or the PCSX2 emulator.</p>
+    <p class="my-4 text-dim" data-console="ps3" hidden>And a PS3 that runs homebrew (PS3HEN or custom firmware), or the RPCS3 emulator.</p>
+    <p class="my-4 text-dim" data-console="xbox360" hidden>And an Xbox 360 with RGH or JTAG that boots XeLL, plus a USB drive formatted as FAT32.</p>
+  </header>
+
+  <section class="mt-5 border-4 border-frame bg-black p-5" id="step-game">
+    <h2 class="mb-3.5 flex items-center gap-2.5 text-[24px]">Your games</h2>
+    <p class="my-4 text-dim">Add Undertale, Deltarune or both. Both go into one build, and you pick which one to play when it starts. On Steam: right-click a game, then Manage, then Browse local files.</p>
+    <div class="grid grid-cols-2 gap-4 inert:opacity-45 narrow:grid-cols-1" id="games">
+      <div class="flex min-w-0 flex-col" data-game="undertale">
+        <h3 class="mb-2 text-[20px]">Undertale</h3>
+        <div class="drop flex flex-1 flex-col justify-center border-2 border-dashed border-dim px-4 py-7 text-center transition-[border-color,background-color] ease-[ease] data-over:border-frame data-over:bg-[#1a1a1a]" tabindex="0">
+          <p class="mb-1.5">Drop the folder or a .zip here</p>
+          <p class="mb-4 text-dim">The folder with <code>data.win</code> in it.</p>
+          <div class="flex flex-wrap justify-center gap-2.5">
+            <label class="btn btn-primary">Choose folder<input class="pick-folder" type="file" webkitdirectory directory multiple hidden></label>
+            <label class="btn">Choose .zip<input class="pick-zip" type="file" accept=".zip,application/zip" hidden></label>
+          </div>
+        </div>
+        <div class="game-ready flex flex-1 flex-col items-center justify-center border-2 border-solid border-dim px-4 py-7 text-center" hidden>
+          <p class="flex items-center gap-2.5"><span class="size-4 flex-none heart"></span><span class="game-summary"></span></p>
+          <div class="mt-4 flex flex-wrap justify-center gap-2.5">
+            <button type="button" class="btn replace-game">Change</button>
+            <button type="button" class="btn btn-subtle remove-game">Remove</button>
+          </div>
+        </div>
+        <p class="game-error mt-3 text-bad" hidden></p>
+      </div>
+      <div class="flex min-w-0 flex-col" data-game="deltarune">
+        <h3 class="mb-2 text-[20px]">Deltarune</h3>
+        <div class="drop flex flex-1 flex-col justify-center border-2 border-dashed border-dim px-4 py-7 text-center transition-[border-color,background-color] ease-[ease] data-over:border-frame data-over:bg-[#1a1a1a]" tabindex="0">
+          <p class="mb-1.5">Drop the folder or a .zip here</p>
+          <p class="mb-4 text-dim">The folder with <code>chapter1_windows</code> in it.</p>
+          <div class="flex flex-wrap justify-center gap-2.5">
+            <label class="btn btn-primary">Choose folder<input class="pick-folder" type="file" webkitdirectory directory multiple hidden></label>
+            <label class="btn">Choose .zip<input class="pick-zip" type="file" accept=".zip,application/zip" hidden></label>
+          </div>
+        </div>
+        <div class="game-ready flex flex-1 flex-col items-center justify-center border-2 border-solid border-dim px-4 py-7 text-center" hidden>
+          <p class="flex items-center gap-2.5"><span class="size-4 flex-none heart"></span><span class="game-summary"></span></p>
+          <div class="mt-4 flex flex-wrap justify-center gap-2.5">
+            <button type="button" class="btn replace-game">Change</button>
+            <button type="button" class="btn btn-subtle remove-game">Remove</button>
+          </div>
+        </div>
+        <p class="game-error mt-3 text-bad" hidden></p>
+      </div>
+    </div>
+    <p class="my-4 text-dim" id="game-hint" hidden>Saved in this browser, so you won't have to pick them again next time.</p>
+    <div id="import-status" class="relative mt-3.5 has-[.runner]:pt-24" hidden>
+      <div class="h-4.5 overflow-hidden bg-hp-back"><div id="import-bar" class="h-full w-0 bg-hp transition-[width] duration-200 ease-[ease]"></div></div>
+      <p id="import-text" class="mt-2 text-dim"></p>
+    </div>
+  </section>
+
+  <section class="mt-5 border-4 border-frame bg-black p-5" id="step-build">
+    <h2 class="mb-3.5 flex items-center gap-2.5 text-[24px]">Build</h2>
+    <fieldset class="mb-4 min-w-0">
+      <legend class="mb-2 text-dim">Build it for</legend>
+      <div class="grid grid-cols-4 gap-2.5 narrow:grid-cols-2">
+        <label class="choice">PSP<input type="radio" name="console" value="psp" checked></label>
+        <label class="choice">PS Vita<input type="radio" name="console" value="vita"></label>
+        <label class="choice">3DS<input type="radio" name="console" value="3ds"></label>
+        <label class="choice">Wii<input type="radio" name="console" value="wii"></label>
+        <label class="choice">Wii U<input type="radio" name="console" value="wiiu"></label>
+        <label class="choice">PS2<input type="radio" name="console" value="ps2"></label>
+        <label class="choice">PS3<input type="radio" name="console" value="ps3"></label>
+        <label class="choice">Xbox 360<input type="radio" name="console" value="xbox360"></label>
+      </div>
+    </fieldset>
+    <button type="button" id="build" class="btn btn-primary w-full py-[13px] text-[24px] tiny:text-[16px]" disabled><span data-console="psp">Build the PSP folder</span><span data-console="vita" hidden>Build the .vpk</span><span data-console="3ds" hidden>Build the 3DS folder</span><span data-console="wii" hidden>Build the apps folder</span><span data-console="wiiu" hidden>Build undertale.wuhb</span><span data-console="ps2" hidden>Build the .iso</span><span data-console="ps3" hidden>Build the .pkg</span><span data-console="xbox360" hidden>Build xenon.elf</span></button>
+    <div id="build-status" class="relative mt-3.5 has-[.runner]:pt-24" hidden>
+      <div class="h-4.5 overflow-hidden bg-hp-back"><div id="build-bar" class="h-full w-0 bg-hp transition-[width] duration-200 ease-[ease]"></div></div>
+      <p id="build-text" class="mt-2 text-dim"></p>
+    </div>
+    <details id="log-box" class="mt-3" hidden><summary class="cursor-pointer text-dim">Details</summary><pre id="log" class="my-4 max-h-60 overflow-auto overscroll-none border-2 border-line p-2.5 whitespace-pre-wrap wrap-anywhere"></pre></details>
+    <p id="build-error" class="mt-3 text-bad" hidden></p>
+    <p id="build-warning" class="mt-3 text-frame" hidden></p>
+  </section>
+
+  <section class="mt-5 border-4 border-frame bg-black p-5" id="step-done" hidden>
+    <div data-console="psp">
+      <h2 class="mb-3.5 flex items-center gap-2.5 text-[24px]">Put it on your PSP</h2>
+      <div class="flex flex-wrap justify-start gap-2.5">
+        <button type="button" id="download-psp-zip" class="btn btn-primary">Download PSP folder (.zip)</button>
+        <button type="button" id="download-psp-eboot" class="btn">Download EBOOT.PBP only</button>
+      </div>
+      <ol class="my-4 list-decimal space-y-1.5 pl-[22px]">
+        <li>Unzip it into the root of your memory stick, so you end up with <code>PSP/GAME/UNDERTALE/EBOOT.PBP</code> and <code>undertale.pak</code> next to it.</li>
+        <li>On the PSP, open Game, then Memory Stick. In PPSSPP, open the EBOOT directly.</li>
+        <li>Saves go into <code>PSP/GAME/UNDERTALE/saves</code> and are kept when you update.</li>
+      </ol>
+      <p class="my-4 text-dim">Controls: d-pad or analog stick to move. Cross confirms and circle cancels, or the other way round if your PSP is set that way. Triangle or square opens the menu.</p>
+    </div>
+    <div data-console="vita" hidden>
+      <h2 class="mb-3.5 flex items-center gap-2.5 text-[24px]">Install it on your PS Vita</h2>
+      <div class="flex flex-wrap justify-start gap-2.5">
+        <button type="button" id="download-vita-vpk" class="btn btn-primary">Download the .vpk</button>
+        <button type="button" id="download-vita-data" class="btn">Download data folder (.zip)</button>
+      </div>
+      <ol class="my-4 list-decimal space-y-1.5 pl-[22px]">
+        <li>Unzip the data folder into <code>ux0:</code> on your Vita, for example over VitaShell's FTP or USB connection, so you end up with <code>ux0:data/undertale/undertale.pak</code>.</li>
+        <li>Copy the <code>.vpk</code> to the Vita and install it with VitaShell. The game shows up on the home screen.</li>
+        <li>Saves go into <code>ux0:data/undertale/saves</code> and are kept when you update.</li>
+      </ol>
+      <p class="my-4 text-dim">Controls: d-pad or left stick to move. Cross confirms and circle cancels, or the other way round if your Vita is set that way. Triangle or square opens the menu.</p>
+    </div>
+    <div data-console="3ds" hidden>
+      <h2 class="mb-3.5 flex items-center gap-2.5 text-[24px]">Play it</h2>
+      <div class="flex flex-wrap justify-start gap-2.5">
+        <button type="button" id="download-3ds-zip" class="btn btn-primary">Download SD card folder (.zip)</button>
+        <button type="button" id="download-3ds-app" class="btn">Download undertale.3dsx only</button>
+        <button type="button" id="download-3ds-cia" class="btn">Download undertale.cia</button>
+      </div>
+      <ol class="my-4 list-decimal space-y-1.5 pl-[22px]">
+        <li>Unzip the SD card folder into the root of your SD card, so you end up with <code>3ds/undertale/undertale.3dsx</code> and <code>undertale.pak</code> next to it. Start it from the Homebrew Launcher.</li>
+        <li>In Azahar, open File, then Load File, and pick <code>undertale.3dsx</code> inside that folder.</li>
+        <li>For a HOME menu icon, install <code>undertale.cia</code> once with FBI. It needs Luma3DS and the Homebrew Launcher loader CIA, and opens the <code>.3dsx</code> on your SD card, so leave that where it is.</li>
+        <li>Sound needs <code>3ds/dspfirm.cdc</code> on the SD card, which DSP1 creates. Saves go into <code>3ds/undertale/saves</code> and are kept when you update.</li>
+      </ol>
+      <p class="my-4 text-dim">Controls: d-pad or Circle Pad to move, A confirms, B cancels, X or Y opens the menu.</p>
+    </div>
+    <div data-console="wii" hidden>
+      <h2 class="mb-3.5 flex items-center gap-2.5 text-[24px]">Put it on your SD card</h2>
+      <div class="flex flex-wrap justify-start gap-2.5">
+        <button type="button" id="download-wii-zip" class="btn btn-primary">Download apps folder (.zip)</button>
+      </div>
+      <ol class="my-4 list-decimal space-y-1.5 pl-[22px]">
+        <li>Unzip it into the root of your SD card or USB drive, so you end up with <code>apps/undertale/boot.dol</code> and <code>apps/undertale/undertale.pak</code>.</li>
+        <li>Start it from the Homebrew Channel.</li>
+        <li>Saves go into <code>apps/undertale/saves</code> and are kept when you update.</li>
+      </ol>
+      <p class="my-4 text-dim">Controls: hold the Wii Remote sideways. D-pad to move, 2 confirms, 1 cancels, A or B opens the menu. On a Classic Controller or GameCube controller: d-pad or stick to move, A confirms, B cancels, X or Y opens the menu.</p>
+    </div>
+    <div data-console="wiiu" hidden>
+      <h2 class="mb-3.5 flex items-center gap-2.5 text-[24px]">Put it on your SD card</h2>
+      <div class="flex flex-wrap justify-start gap-2.5">
+        <button type="button" id="download-wiiu-zip" class="btn btn-primary">Download SD card folder (.zip)</button>
+      </div>
+      <ol class="my-4 list-decimal space-y-1.5 pl-[22px]">
+        <li>Unzip it into the root of your SD card, so you end up with <code>wiiu/apps/undertale/undertale.wuhb</code> and <code>undertale.pak</code> next to it.</li>
+        <li>Start it from the Wii U Menu.</li>
+        <li>Saves go into <code>wiiu/apps/undertale/saves</code> and are kept when you update.</li>
+      </ol>
+      <p class="my-4 text-dim">Controls: d-pad or left stick to move, A confirms, B cancels, X or Y opens the menu.</p>
+    </div>
+    <div data-console="ps2" hidden>
+      <h2 class="mb-3.5 flex items-center gap-2.5 text-[24px]">Play it on your PS2</h2>
+      <div class="flex flex-wrap justify-start gap-2.5">
+        <button type="button" id="download-ps2-iso" class="btn btn-primary">Download the .iso</button>
+        <button type="button" id="download-ps2-usb" class="btn">Download USB folder (.zip)</button>
+      </div>
+      <ol class="my-4 list-decimal space-y-1.5 pl-[22px]">
+        <li>Open PS2 Loader: put the <code>.iso</code> in the <code>DVD</code> folder of your USB drive, hard drive or network share, then start it from the game list.</li>
+        <li>PCSX2: open the <code>.iso</code> with File, then Start File.</li>
+        <li>uLaunchELF: unzip the USB folder onto your USB drive and start <code>undertale/UNDERTALE.ELF</code>. Keep <code>undertale.pak</code> next to it.</li>
+        <li>Saves go to the memory card in slot 1, in a folder called UNDERTALE, or slot 2 if slot 1 is empty.</li>
+      </ol>
+      <p class="my-4 text-dim">Controls: d-pad or left stick to move, cross confirms, circle cancels, triangle or square opens the menu.</p>
+    </div>
+    <div data-console="ps3" hidden>
+      <h2 class="mb-3.5 flex items-center gap-2.5 text-[24px]">Install it on your PS3</h2>
+      <div class="flex flex-wrap justify-start gap-2.5">
+        <button type="button" id="download-ps3-pkg" class="btn btn-primary">Download the .pkg</button>
+      </div>
+      <ol class="my-4 list-decimal space-y-1.5 pl-[22px]">
+        <li>Real PS3: copy the <code>.pkg</code> to the root of a FAT32 USB drive, then install it with Package Manager, Install Package Files. The game shows up under Game on the XMB.</li>
+        <li>RPCS3: install the <code>.pkg</code> with File, Install Packages, then start it from the game list.</li>
+        <li>Saves are kept on the hard drive with the game and stay when you update.</li>
+      </ol>
+      <p class="my-4 text-dim">Controls: d-pad or left stick to move. Cross confirms and circle cancels, or the other way round if your PS3 is set that way. Triangle or square opens the menu.</p>
+    </div>
+    <div data-console="xbox360" hidden>
+      <h2 class="mb-3.5 flex items-center gap-2.5 text-[24px]">Put it on a USB drive</h2>
+      <div class="flex flex-wrap justify-start gap-2.5">
+        <button type="button" id="download-xbox360-zip" class="btn btn-primary">Download USB drive files (.zip)</button>
+      </div>
+      <ol class="my-4 list-decimal space-y-1.5 pl-[22px]">
+        <li>Unzip it into the root of a FAT32 USB drive, so you end up with <code>xenon.elf</code> and <code>undertale/undertale.pak</code>.</li>
+        <li>Plug the drive into the Xbox 360 and boot XeLL. It loads <code>xenon.elf</code> from the drive and the game starts.</li>
+        <li>Saves go into <code>undertale/saves</code> on the drive and are kept when you update.</li>
+      </ol>
+      <p class="my-4 text-dim">Controls: d-pad or left stick to move, A confirms, B cancels, Y or X opens the menu.</p>
+    </div>
+  </section>
+
+  <footer class="mt-8 text-dim awake:flex awake:items-start awake:gap-3 awake:before:size-10 awake:before:flex-none awake:before:savepoint">
+    <div>
+      <p class="text-fg">Made by kotwicha. The code is on <a href="https://github.com/meetox80/undertale" target="_blank" rel="noopener">GitHub</a>.</p>
+      <p class="mt-2">An unofficial, non-commercial fan port with an engine written from scratch. Undertale and Deltarune are made by Toby Fox; this project is not affiliated with him. No game files are hosted here; the page only reads the copies you give it.</p>
+    </div>
+  </footer>
+</main>
+
+<dialog id="crack" class="m-auto w-[calc(100%-32px)] overscroll-none max-w-[480px] border-4 border-frame bg-black p-[22px] text-fg backdrop:bg-black/65">
+  <h2 class="mb-3.5 flex items-center gap-2.5 text-[24px]">Please buy the game</h2>
+  <p id="crack-copy" class="my-4"></p>
+  <p class="my-4 text-dim" id="crack-reason"></p>
+  <p class="my-4">You need to buy the game to use this port. Toby Fox made it, and buying it on Steam is what lets him keep making games.</p>
+  <div class="flex flex-wrap justify-start gap-2.5">
+    <a class="btn btn-primary" href="https://store.steampowered.com/developer/tobyfox" target="_blank" rel="noopener" id="crack-buy">Buy on Steam</a>
+    <button class="btn" id="crack-quit">Quit</button>
+  </div>
+  <button class="btn btn-subtle mt-3 w-full" id="crack-continue" disabled></button>
+</dialog>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>

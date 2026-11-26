@@ -1,0 +1,4 @@
+sprite_v sprite_v.cg vp
+color_f color_f.cg fp
+texture_f texture_f.cg fp
+present_f present_f.cg fp

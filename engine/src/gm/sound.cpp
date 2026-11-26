@@ -1,0 +1,946 @@
+#include "sound.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <list>
+#include <memory>
+
+#include "../core/bytes.h"
+#include "../core/fs.h"
+#include "../platform/audio_out.h"
+#include "../platform/platform.h"
+#include "runtime.h"
+
+#if defined(USE_TREMOR)
+#include <tremor/ivorbisfile.h>
+#else
+#include <vorbis/vorbisfile.h>
+#endif
+
+namespace gm {
+
+constexpr int FIRST_VOICE = 100000;
+constexpr size_t CACHE_ONE = 512u << 10;
+constexpr size_t CACHE_ALL = 4u << 20;
+constexpr double MIN_PITCH = 1.0 / 256;
+constexpr double MAX_PITCH = 256;
+
+struct Pcm {
+    std::vector<int16_t> data;
+    int channels = 1;
+    int rate = 44100;
+    size_t frames() const { return data.size() / (size_t)std::max(1, channels); }
+    size_t bytes() const { return data.size() * sizeof(int16_t); }
+};
+
+struct Ramp {
+    double value = 1, target = 1, step = 0;
+
+    void reset(double v) {
+        value = target = v;
+        step = 0;
+    }
+
+    void set(double to, double ms) {
+        double samples = ms / 1000.0 * audio_out::RATE;
+        target = to;
+        if (samples < 1) {
+            value = to;
+            step = 0;
+        } else {
+            step = (to - value) / samples;
+        }
+    }
+
+    void advance(int frames) {
+        if (step == 0) return;
+        value += step * frames;
+        if ((step > 0 && value >= target) || (step < 0 && value <= target)) {
+            value = target;
+            step = 0;
+        }
+    }
+};
+
+struct Stream {
+    fs::Stream* file = nullptr;
+    bool own = false;
+    int64_t base = 0, size = 0, pos = 0;
+    bool ogg = false;
+    bool open = false;
+    OggVorbis_File vf;
+    int64_t data = 0;
+    int bits = 16;
+    int channels = 2;
+    int rate = 44100;
+    int16_t buf[4096];
+    int have = 0;
+    int at = 0;
+    bool eof = false;
+    int64_t frame = 0;
+    int64_t total = 0;
+
+    ~Stream() {
+        if (open && ogg) ov_clear(&vf);
+        if (own) fs::close(file);
+    }
+};
+
+struct Group {
+    std::string path;
+    fs::Stream* file = nullptr;
+    bool own = false;
+    bool indexed = false;
+    bool loaded = false;
+    std::vector<AudioBlob> blobs;
+    Ramp gain;
+};
+
+struct Asset {
+    bool live = false;
+    int group = 0;
+    int blob = -1;
+    std::string path;
+    Ramp gain;
+    double base = 1;
+    double pitch = 1;
+    double length = -1;
+    bool big = false;
+    std::shared_ptr<Pcm> pcm;
+    uint32_t used = 0;
+};
+
+struct Emitter {
+    bool live = false;
+    double x = 0, y = 0, z = 0;
+    double ref = 100, max = 100000, factor = 1;
+    Ramp gain;
+};
+
+struct Voice {
+    int id = 0;
+    int sound = -1;
+    std::shared_ptr<Pcm> pcm;
+    std::unique_ptr<Stream> stream;
+    double pos = 0;
+    double pitch = 1;
+    Ramp gain;
+    bool loop = false;
+    bool paused = false;
+    bool done = false;
+    int priority = 0;
+    int emitter = -1;
+    bool at = false;
+    Emitter spot;
+    int16_t last[2] = {0, 0};
+    int16_t next[2] = {0, 0};
+};
+
+static std::list<std::unique_ptr<Voice>> g_voices;
+static std::vector<Asset> g_assets;
+static std::vector<Group> g_groups;
+static std::vector<Emitter> g_emitters;
+static std::vector<int> g_group_events;
+static std::vector<int> g_acc;
+static int g_next_voice = FIRST_VOICE;
+static int g_channels = 128;
+static int g_falloff = 0;
+static double g_master = 1;
+static double g_listener[9] = {0, 0, 0, 0, 0, 1, 0, 1, 0};
+static size_t g_cache_bytes = 0;
+static uint32_t g_clock = 0;
+static bool g_started = false;
+
+static size_t src_read(Stream& s, void* dst, size_t n) {
+    int64_t left = s.size - s.pos;
+    if (left <= 0) return 0;
+    n = (size_t)std::min<int64_t>((int64_t)n, left);
+    if (!fs::seek(s.file, s.base + s.pos)) return 0;
+    size_t got = fs::read(s.file, dst, n);
+    s.pos += (int64_t)got;
+    return got;
+}
+
+static size_t ogg_read(void* ptr, size_t size, size_t n, void* src) { return size ? src_read(*(Stream*)src, ptr, size * n) / size : 0; }
+
+static int ogg_seek(void* src, ogg_int64_t off, int whence) {
+    Stream* s = (Stream*)src;
+    int64_t to = whence == SEEK_SET ? off : whence == SEEK_CUR ? s->pos + off : s->size + off;
+    if (to < 0 || to > s->size) return -1;
+    s->pos = to;
+    return 0;
+}
+
+static long ogg_tell(void* src) { return (long)((Stream*)src)->pos; }
+
+static int ogg_close(void*) { return 0; }
+
+static bool wav_open(Stream& s) {
+    uint8_t h[1024];
+    int64_t n = (int64_t)src_read(s, h, sizeof h);
+    if (n < 12 || std::memcmp(h, "RIFF", 4) != 0 || std::memcmp(h + 8, "WAVE", 4) != 0) return false;
+    int fmt = 0;
+    for (int64_t p = 12; p + 8 <= n;) {
+        uint32_t len = bytes::le32(h + p + 4);
+        const uint8_t* c = h + p + 8;
+        if (std::memcmp(h + p, "fmt ", 4) == 0 && p + 24 <= n) {
+            fmt = c[0] | (c[1] << 8);
+            s.channels = c[2] | (c[3] << 8);
+            s.rate = (int)bytes::le32(c + 4);
+            s.bits = c[14] | (c[15] << 8);
+        } else if (std::memcmp(h + p, "data", 4) == 0) {
+            if (fmt != 1 || s.channels < 1 || s.rate <= 0 || (s.bits != 8 && s.bits != 16)) return false;
+            s.data = p + 8;
+            s.total = std::min<int64_t>(len, s.size - s.data) / (s.channels * s.bits / 8);
+            s.pos = s.data;
+            s.open = true;
+            return true;
+        }
+        p += 8 + (int64_t)len + (len & 1);
+    }
+    return false;
+}
+
+static bool stream_open(Stream& s) {
+    uint8_t magic[4];
+    s.pos = 0;
+    if (src_read(s, magic, 4) != 4) return false;
+    s.pos = 0;
+    if (std::memcmp(magic, "OggS", 4) != 0) return wav_open(s);
+    ov_callbacks cb{ogg_read, ogg_seek, ogg_close, ogg_tell};
+    if (ov_open_callbacks(&s, &s.vf, nullptr, 0, cb) != 0) return false;
+    vorbis_info* vi = ov_info(&s.vf, -1);
+    s.channels = vi ? vi->channels : 2;
+    s.rate = vi ? (int)vi->rate : 44100;
+    s.total = std::max<int64_t>(0, ov_pcm_total(&s.vf, -1));
+    s.ogg = s.open = true;
+    return true;
+}
+
+static long wav_read(Stream& s) {
+    int fb = s.channels * s.bits / 8;
+    int64_t left = s.data + s.total * fb - s.pos;
+    int frames = (int)std::min<int64_t>(left / fb, 4096 / s.channels);
+    if (frames <= 0) return 0;
+    size_t n = (size_t)frames * fb;
+    if (s.bits == 16) {
+        if (src_read(s, s.buf, n) != n) return 0;
+        uint8_t* b = (uint8_t*)s.buf;
+        if (bytes::BIG_HOST) {
+            for (size_t i = 0; i < n; i += 2) std::swap(b[i], b[i + 1]);
+        }
+        return (long)n;
+    }
+    uint8_t* raw = (uint8_t*)s.buf + sizeof s.buf - n;
+    if (src_read(s, raw, n) != n) return 0;
+    for (size_t i = 0; i < n; i++) s.buf[i] = (int16_t)(((int)raw[i] - 128) << 8);
+    return (long)n * 2;
+}
+
+static bool stream_fill(Stream& s) {
+    if (s.eof || !s.open) return false;
+    long got;
+    if (s.ogg) {
+        int bitstream = 0;
+#if defined(USE_TREMOR)
+        got = ov_read(&s.vf, (char*)s.buf, sizeof s.buf, &bitstream);
+#else
+        got = ov_read(&s.vf, (char*)s.buf, sizeof s.buf, bytes::BIG_HOST ? 1 : 0, 2, 1, &bitstream);
+#endif
+    } else {
+        got = wav_read(s);
+    }
+    s.have = got > 0 ? (int)(got / 2 / s.channels) : 0;
+    s.at = 0;
+    if (s.have <= 0) s.eof = true;
+    return !s.eof;
+}
+
+static void stream_seek(Stream& s, int64_t frame) {
+    if (!s.open) return;
+    frame = std::max<int64_t>(0, std::min(frame, s.total));
+    if (s.ogg) ov_pcm_seek(&s.vf, frame);
+    else s.pos = s.data + frame * (s.channels * s.bits / 8);
+    s.frame = frame;
+    s.have = s.at = 0;
+    s.eof = false;
+}
+
+static std::string resolve(const std::string& name) {
+    std::string n = name;
+    std::replace(n.begin(), n.end(), '\\', '/');
+    const std::string& dir = g_game->dir;
+    size_t at = dir.empty() ? std::string::npos : n.find(dir + "/");
+    if (at != std::string::npos && (at == 0 || n[at - 1] == '/')) n.erase(0, at);
+    else if (!dir.empty()) n = dir + "/" + n;
+    std::vector<std::string> parts;
+    std::string part;
+    for (size_t i = 0; i <= n.size(); i++) {
+        char c = i < n.size() ? n[i] : '/';
+        if (c != '/') {
+            part += c;
+            continue;
+        }
+        if (part == "..") {
+            if (!parts.empty()) parts.pop_back();
+        } else if (!part.empty() && part != ".") {
+            parts.push_back(part);
+        }
+        part.clear();
+    }
+    std::string out;
+    for (const std::string& p : parts) out += (out.empty() ? "" : "/") + p;
+    return out;
+}
+
+static bool read_audo(fs::Stream* f, std::vector<AudioBlob>& blobs) {
+    uint8_t h[8];
+    if (!fs::seek(f, 0) || fs::read(f, h, 8) != 8 || std::memcmp(h, "FORM", 4) != 0) return false;
+    int64_t end = std::min<int64_t>(fs::size(f), 8 + (int64_t)bytes::le32(h + 4));
+    for (int64_t p = 8; p + 8 <= end; p += 8 + (int64_t)bytes::le32(h + 4)) {
+        if (!fs::seek(f, p) || fs::read(f, h, 8) != 8) return false;
+        if (std::memcmp(h, "AUDO", 4) != 0) continue;
+        uint8_t w[4];
+        if (fs::read(f, w, 4) != 4) return false;
+        std::vector<uint8_t> table((size_t)bytes::le32(w) * 4);
+        if (fs::read(f, table.data(), table.size()) != table.size()) return false;
+        for (size_t i = 0; i < table.size(); i += 4) {
+            int64_t q = bytes::le32(&table[i]);
+            if (!fs::seek(f, q) || fs::read(f, w, 4) != 4) return false;
+            blobs.push_back({q + 4, bytes::le32(w)});
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool group_index(Group& gr) {
+    if (gr.indexed) return gr.file != nullptr;
+    gr.indexed = true;
+    gr.file = fs::open(gr.path);
+    gr.own = true;
+    if (gr.file && read_audo(gr.file, gr.blobs)) return true;
+    log_once("missing audio group " + gr.path);
+    fs::close(gr.file);
+    gr.file = nullptr;
+    gr.blobs.clear();
+    return false;
+}
+
+static std::unique_ptr<Stream> open_stream(const Asset& a, bool borrow) {
+    auto s = std::make_unique<Stream>();
+    if (a.blob >= 0) {
+        Group& gr = g_groups[a.group];
+        if (!group_index(gr) || a.blob >= (int)gr.blobs.size()) return nullptr;
+        s->base = gr.blobs[a.blob].at;
+        s->size = gr.blobs[a.blob].size;
+        s->own = !borrow;
+        s->file = borrow ? gr.file : fs::open(gr.path);
+    } else {
+        s->own = true;
+        s->file = fs::open(a.path);
+        if (!s->file) log_once("missing audio " + a.path);
+        else s->size = fs::size(s->file);
+    }
+    if (!s->file || !stream_open(*s)) return nullptr;
+    return s;
+}
+
+static bool tight(size_t need) {
+    if (g_cache_bytes + need > CACHE_ALL) return true;
+    size_t limit = plat::heap_limit();
+    return limit && plat::heap_used() + profile::HEAP_RESERVE + need > limit;
+}
+
+static void drop(Asset& a) {
+    if (!a.pcm) return;
+    g_cache_bytes -= a.pcm->bytes();
+    a.pcm.reset();
+}
+
+static bool make_room(size_t need) {
+    while (tight(need)) {
+        Asset* old = nullptr;
+        for (Asset& a : g_assets) {
+            if (a.pcm && (!old || a.used < old->used)) old = &a;
+        }
+        if (!old) return false;
+        drop(*old);
+    }
+    return true;
+}
+
+static std::shared_ptr<Pcm> load_pcm(Asset& a) {
+    if (a.pcm) {
+        a.used = ++g_clock;
+        return a.pcm;
+    }
+    if (a.big || a.blob < 0) return nullptr;
+    auto s = open_stream(a, true);
+    if (!s) return nullptr;
+    a.length = (double)s->total / s->rate;
+    size_t need = (size_t)s->total * s->channels * sizeof(int16_t);
+    if (need > CACHE_ONE) a.big = true;
+    if (a.big || !make_room(need)) return nullptr;
+    auto pcm = std::make_shared<Pcm>();
+    pcm->channels = s->channels;
+    pcm->rate = s->rate;
+    pcm->data.reserve((size_t)s->total * s->channels);
+    while (stream_fill(*s)) pcm->data.insert(pcm->data.end(), s->buf, s->buf + s->have * s->channels);
+    a.pcm = pcm;
+    a.used = ++g_clock;
+    g_cache_bytes += pcm->bytes();
+    return pcm;
+}
+
+static double asset_length(Asset& a) {
+    if (a.length >= 0) return a.length;
+    auto s = open_stream(a, true);
+    a.length = s ? (double)s->total / s->rate : 0;
+    return a.length;
+}
+
+static inline int16_t clamp16(int v) { return (int16_t)std::max(-32768, std::min(32767, v)); }
+
+static bool fetch(Voice& v, int16_t out[2]) {
+    if (v.pcm) {
+        const Pcm& p = *v.pcm;
+        size_t n = p.frames();
+        size_t i = (size_t)v.pos;
+        if (i >= n) {
+            if (!v.loop || n == 0) return false;
+            v.pos = std::fmod(v.pos, (double)n);
+            i = (size_t)v.pos;
+        }
+        size_t j = i + 1 < n ? i + 1 : (v.loop ? 0 : i);
+        double f = v.pos - (double)i;
+        for (int c = 0; c < 2; c++) {
+            int cc = p.channels > 1 ? c : 0;
+            int a = p.data[i * p.channels + cc], b = p.data[j * p.channels + cc];
+            out[c] = (int16_t)(a + (b - a) * f);
+        }
+        return true;
+    }
+    Stream& s = *v.stream;
+    while (v.pos >= 1.0) {
+        v.last[0] = v.next[0];
+        v.last[1] = v.next[1];
+        if (s.at >= s.have && !stream_fill(s)) {
+            if (!v.loop) return false;
+            stream_seek(s, 0);
+            if (!stream_fill(s)) return false;
+        }
+        int16_t* f = s.buf + s.at * s.channels;
+        v.next[0] = f[0];
+        v.next[1] = s.channels > 1 ? f[1] : f[0];
+        s.at++;
+        s.frame++;
+        v.pos -= 1.0;
+    }
+    for (int c = 0; c < 2; c++) out[c] = (int16_t)(v.last[c] + (v.next[c] - v.last[c]) * v.pos);
+    return true;
+}
+
+static double falloff(const Emitter& e, double d) {
+    double ref = e.ref, max = e.max, f = e.factor;
+    int model = g_falloff;
+    if (model == 2 || model == 4 || model == 6) {
+        if (max < ref) return 1;
+        d = std::max(ref, std::min(d, max));
+        model--;
+    }
+    switch (model) {
+        case 1: {
+            double k = ref + f * (d - ref);
+            return ref > 0 && k > 0 ? ref / k : 1;
+        }
+        case 3: return max != ref ? std::max(0.0, 1 - f * (d - ref) / (max - ref)) : 1;
+        case 5: return d > 0 && ref > 0 ? std::pow(d / ref, -f) : 1;
+        default: return 1;
+    }
+}
+
+static void place(const Emitter& e, bool mono, double& l, double& r) {
+    const double* L = g_listener;
+    double dx = e.x - L[0], dy = e.y - L[1], dz = e.z - L[2];
+    double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    double g = std::max(0.0, std::min(1.0, falloff(e, dist))) * e.gain.value;
+    l = r = g;
+    if (!mono || dist <= 0) return;
+    double ux = L[4] * L[8] - L[5] * L[7], uy = L[5] * L[6] - L[3] * L[8], uz = L[3] * L[7] - L[4] * L[6];
+    double len = std::sqrt(ux * ux + uy * uy + uz * uz);
+    if (len <= 0) return;
+    double side = std::max(-1.0, std::min(1.0, (dx * ux + dy * uy + dz * uz) / (len * dist)));
+    l = g * std::min(1.0, 1 - side);
+    r = g * std::min(1.0, 1 + side);
+}
+
+static void mix(int16_t* out, int frames) {
+    g_acc.assign((size_t)frames * 2, 0);
+    for (auto& vp : g_voices) {
+        Voice& v = *vp;
+        if (v.paused || v.done) continue;
+        const Asset& a = g_assets[v.sound];
+        int rate = v.pcm ? v.pcm->rate : v.stream->rate;
+        int channels = v.pcm ? v.pcm->channels : v.stream->channels;
+        double l = 1, r = 1;
+        if (v.at) place(v.spot, channels == 1, l, r);
+        else if (v.emitter >= 0) place(g_emitters[v.emitter], channels == 1, l, r);
+        double k = a.gain.value * a.base * g_groups[a.group].gain.value * g_master;
+        double inc = (double)rate / audio_out::RATE * std::max(MIN_PITCH, std::min(MAX_PITCH, v.pitch * a.pitch));
+        for (int i = 0; i < frames; i++) {
+            int16_t s[2];
+            if (!fetch(v, s)) {
+                v.done = true;
+                break;
+            }
+            v.pos += inc;
+            v.gain.advance(1);
+            double g = v.gain.value * k;
+            g_acc[(size_t)i * 2] += (int)(s[0] * g * l);
+            g_acc[(size_t)i * 2 + 1] += (int)(s[1] * g * r);
+        }
+    }
+    for (Asset& a : g_assets) a.gain.advance(frames);
+    for (Group& gr : g_groups) gr.gain.advance(frames);
+    for (Emitter& e : g_emitters) e.gain.advance(frames);
+    for (int i = 0; i < frames * 2; i++) out[i] = clamp16(g_acc[(size_t)i]);
+}
+
+static void clear_state() {
+    g_voices.clear();
+    for (Group& gr : g_groups) {
+        if (gr.own) fs::close(gr.file);
+    }
+    g_groups.clear();
+    g_assets.clear();
+    g_emitters.clear();
+    g_group_events.clear();
+    g_cache_bytes = 0;
+    g_next_voice = FIRST_VOICE;
+    g_channels = 128;
+    g_falloff = 0;
+    g_master = 1;
+    const double listener[9] = {0, 0, 0, 0, 0, 1, 0, 1, 0};
+    std::copy(listener, listener + 9, g_listener);
+}
+
+void sound_init() {
+    audio_out::lock();
+    clear_state();
+    if (g_game) {
+        Game& g = *g_game;
+        g_groups.resize(std::max<size_t>(1, g.audio_groups.size()));
+        Group& main = g_groups[0];
+        main.path = resolve(g.file);
+        main.file = g.stream;
+        main.blobs = g.audio;
+        main.indexed = main.loaded = true;
+        for (size_t i = 1; i < g_groups.size(); i++) g_groups[i].path = resolve("audiogroup" + std::to_string(i) + ".dat");
+        g_assets.resize(g.sounds.size());
+        for (size_t i = 0; i < g.sounds.size(); i++) {
+            const Sound& s = g.sounds[i];
+            Asset& a = g_assets[i];
+            a.live = true;
+            a.group = s.group > 0 && s.group < (int)g_groups.size() ? s.group : 0;
+            if ((s.flags & 3) && s.audio >= 0) {
+                a.blob = s.audio;
+            } else {
+                a.path = resolve(s.file.find('.') == std::string::npos ? s.file + ".ogg" : s.file);
+            }
+            if (g.gms2()) a.gain.reset(s.volume);
+            else a.base = s.volume;
+        }
+    }
+    audio_out::unlock();
+    if (!g_started) g_started = audio_out::start(mix);
+}
+
+void sound_shutdown() {
+    audio_out::lock();
+    clear_state();
+    audio_out::unlock();
+}
+
+void sound_update() {
+    audio_out::lock();
+    for (auto it = g_voices.begin(); it != g_voices.end();) {
+        if ((*it)->done) it = g_voices.erase(it);
+        else ++it;
+    }
+    audio_out::unlock();
+}
+
+static bool is_asset(int id) { return id >= 0 && id < (int)g_assets.size() && g_assets[id].live; }
+
+static bool is_emitter(int e) { return e >= 0 && e < (int)g_emitters.size() && g_emitters[e].live; }
+
+template <class F>
+static void each(int id, F fn) {
+    bool asset = is_asset(id);
+    for (auto& v : g_voices) {
+        if (v->done) continue;
+        if (v->id == id || (asset && v->sound == id)) fn(*v);
+    }
+}
+
+static Voice* voice_of(int id) {
+    if (id < FIRST_VOICE) return nullptr;
+    for (auto& v : g_voices) {
+        if (v->id == id && !v->done) return v.get();
+    }
+    return nullptr;
+}
+
+static double voice_time(const Voice& v) {
+    if (v.pcm) return v.pos / v.pcm->rate;
+    return (double)v.stream->frame / v.stream->rate;
+}
+
+static void voice_seek(Voice& v, double t) {
+    t = std::max(0.0, t);
+    if (v.pcm) {
+        v.pos = std::min(t * v.pcm->rate, (double)v.pcm->frames());
+    } else {
+        stream_seek(*v.stream, (int64_t)(t * v.stream->rate));
+        v.pos = 1.0;
+    }
+}
+
+static bool take_channel(int priority) {
+    int active = 0;
+    Voice* low = nullptr;
+    for (auto& v : g_voices) {
+        if (v->done) continue;
+        active++;
+        if (v->priority < priority && (!low || v->priority < low->priority)) low = v.get();
+    }
+    if (active < g_channels) return true;
+    if (!low) return false;
+    low->done = true;
+    return true;
+}
+
+int sound_play(int snd, int priority, bool loop) {
+    SoundPlay p;
+    p.sound = snd;
+    p.priority = priority;
+    p.loop = loop;
+    return sound_start(p);
+}
+
+int sound_start(const SoundPlay& p) {
+    if (!is_asset(p.sound)) return -1;
+    Asset& a = g_assets[p.sound];
+    if (!g_groups[a.group].loaded) {
+        log_once("audio group " + std::to_string(a.group) + " not loaded");
+        return -1;
+    }
+    auto v = std::make_unique<Voice>();
+    v->pcm = load_pcm(a);
+    if (!v->pcm) {
+        v->stream = open_stream(a, false);
+        if (!v->stream) return -1;
+        v->pos = 1.0;
+    }
+    v->sound = p.sound;
+    v->loop = p.loop;
+    v->priority = p.priority;
+    v->gain.reset(std::max(0.0, p.gain));
+    v->pitch = std::max(MIN_PITCH, p.pitch);
+    v->emitter = is_emitter(p.emitter) ? p.emitter : -1;
+    v->at = p.at;
+    if (p.at) {
+        v->spot.x = p.x;
+        v->spot.y = p.y;
+        v->spot.z = p.z;
+        v->spot.ref = std::max(0.0, p.ref);
+        v->spot.max = std::max(1e-9, p.max);
+        v->spot.factor = std::max(0.0, p.factor);
+    }
+    if (p.offset > 0) voice_seek(*v, p.offset);
+    audio_out::lock();
+    if (!take_channel(p.priority)) {
+        audio_out::unlock();
+        return -1;
+    }
+    v->id = g_next_voice++;
+    int id = v->id;
+    g_voices.push_back(std::move(v));
+    audio_out::unlock();
+    return id;
+}
+
+void sound_stop(int id) {
+    audio_out::lock();
+    each(id, [](Voice& v) { v.done = true; });
+    audio_out::unlock();
+}
+
+bool sound_playing(int id) {
+    bool any = false;
+    audio_out::lock();
+    each(id, [&](Voice&) { any = true; });
+    audio_out::unlock();
+    return any;
+}
+
+bool sound_paused(int id) {
+    bool any = false;
+    audio_out::lock();
+    each(id, [&](Voice& v) { any |= v.paused; });
+    audio_out::unlock();
+    return any;
+}
+
+bool sound_exists(int id) {
+    if (is_asset(id)) return true;
+    audio_out::lock();
+    bool found = voice_of(id) != nullptr;
+    audio_out::unlock();
+    return found;
+}
+
+int sound_asset(int id) {
+    if (is_asset(id)) return id;
+    audio_out::lock();
+    Voice* v = voice_of(id);
+    int snd = v ? v->sound : -1;
+    audio_out::unlock();
+    return snd;
+}
+
+void sound_pause(int id) {
+    audio_out::lock();
+    each(id, [](Voice& v) { v.paused = true; });
+    audio_out::unlock();
+}
+
+void sound_resume(int id) {
+    audio_out::lock();
+    each(id, [](Voice& v) { v.paused = false; });
+    audio_out::unlock();
+}
+
+void sound_pause_all() {
+    audio_out::lock();
+    for (auto& v : g_voices) v->paused = true;
+    audio_out::unlock();
+}
+
+void sound_resume_all() {
+    audio_out::lock();
+    for (auto& v : g_voices) v->paused = false;
+    audio_out::unlock();
+}
+
+void sound_stop_all() {
+    audio_out::lock();
+    for (auto& v : g_voices) v->done = true;
+    audio_out::unlock();
+}
+
+void sound_gain(int id, double gain, double ms) {
+    gain = std::max(0.0, gain);
+    ms = std::max(0.0, ms);
+    audio_out::lock();
+    if (is_asset(id)) g_assets[id].gain.set(gain, ms);
+    else if (Voice* v = voice_of(id)) v->gain.set(gain, ms);
+    audio_out::unlock();
+}
+
+double sound_get_gain(int id) {
+    double g = 0;
+    audio_out::lock();
+    if (is_asset(id)) g = g_assets[id].gain.value;
+    else if (Voice* v = voice_of(id)) g = v->gain.value;
+    audio_out::unlock();
+    return g;
+}
+
+void sound_pitch(int id, double pitch) {
+    pitch = std::max(MIN_PITCH, pitch);
+    audio_out::lock();
+    if (is_asset(id)) g_assets[id].pitch = pitch;
+    else if (Voice* v = voice_of(id)) v->pitch = pitch;
+    audio_out::unlock();
+}
+
+double sound_get_pitch(int id) {
+    double p = 1;
+    audio_out::lock();
+    if (is_asset(id)) p = g_assets[id].pitch;
+    else if (Voice* v = voice_of(id)) p = v->pitch;
+    audio_out::unlock();
+    return p;
+}
+
+double sound_position(int id) {
+    double t = 0;
+    audio_out::lock();
+    each(id, [&](Voice& v) { t = voice_time(v); });
+    audio_out::unlock();
+    return t;
+}
+
+void sound_set_position(int id, double seconds) {
+    audio_out::lock();
+    each(id, [&](Voice& v) { voice_seek(v, seconds); });
+    audio_out::unlock();
+}
+
+double sound_length(int id) {
+    int snd = sound_asset(id);
+    return snd >= 0 ? asset_length(g_assets[snd]) : -1;
+}
+
+void sound_master_gain(double gain) {
+    audio_out::lock();
+    g_master = std::max(0.0, gain);
+    audio_out::unlock();
+}
+
+void sound_channels(int n) {
+    audio_out::lock();
+    g_channels = std::max(0, n);
+    int active = 0;
+    for (auto& v : g_voices) {
+        if (!v->done && ++active > g_channels) v->done = true;
+    }
+    audio_out::unlock();
+}
+
+void sound_drop_cache() {
+    for (Asset& a : g_assets) drop(a);
+}
+
+int sound_create_stream(const std::string& path) {
+    if (!g_game) return -1;
+    Asset a;
+    a.live = true;
+    a.path = resolve(path);
+    auto s = open_stream(a, true);
+    if (!s) return -1;
+    a.length = (double)s->total / s->rate;
+    size_t slot = g_game->sounds.size();
+    while (slot < g_assets.size() && g_assets[slot].live) slot++;
+    audio_out::lock();
+    if (slot == g_assets.size()) g_assets.push_back(std::move(a));
+    else g_assets[slot] = std::move(a);
+    audio_out::unlock();
+    return (int)slot;
+}
+
+bool sound_destroy_stream(int id) {
+    if (!is_asset(id)) return false;
+    if (id < (int)g_game->sounds.size()) return true;
+    audio_out::lock();
+    each(id, [](Voice& v) { v.done = true; });
+    drop(g_assets[id]);
+    g_assets[id] = Asset();
+    audio_out::unlock();
+    return true;
+}
+
+bool sound_group_load(int group) {
+    if (group <= 0 || group >= (int)g_groups.size()) return false;
+    Group& gr = g_groups[group];
+    if (gr.loaded || !group_index(gr)) return false;
+    gr.loaded = true;
+    g_group_events.push_back(group);
+    return true;
+}
+
+bool sound_group_loaded(int group) {
+    if (group == 0) return true;
+    return group > 0 && group < (int)g_groups.size() && g_groups[group].loaded;
+}
+
+void sound_group_gain(int group, double gain, double ms) {
+    if (group < 0 || group >= (int)g_groups.size()) return;
+    audio_out::lock();
+    g_groups[group].gain.set(std::max(0.0, gain), std::max(0.0, ms));
+    audio_out::unlock();
+}
+
+int sound_group_event() {
+    if (g_group_events.empty()) return -1;
+    int group = g_group_events.front();
+    g_group_events.erase(g_group_events.begin());
+    return group;
+}
+
+int sound_emitter_create() {
+    audio_out::lock();
+    size_t e = 0;
+    while (e < g_emitters.size() && g_emitters[e].live) e++;
+    if (e == g_emitters.size()) g_emitters.emplace_back();
+    g_emitters[e] = Emitter();
+    g_emitters[e].live = true;
+    audio_out::unlock();
+    return (int)e;
+}
+
+bool sound_emitter_exists(int e) { return is_emitter(e); }
+
+void sound_emitter_free(int e) {
+    if (!is_emitter(e)) return;
+    audio_out::lock();
+    for (auto& v : g_voices) {
+        if (v->emitter == e) v->done = true;
+    }
+    g_emitters[e].live = false;
+    audio_out::unlock();
+}
+
+void sound_emitter_gain(int e, double gain, double ms) {
+    if (!is_emitter(e)) return;
+    audio_out::lock();
+    g_emitters[e].gain.set(std::max(0.0, gain), std::max(0.0, ms));
+    audio_out::unlock();
+}
+
+void sound_emitter_position(int e, double x, double y, double z) {
+    if (!is_emitter(e)) return;
+    audio_out::lock();
+    Emitter& em = g_emitters[e];
+    em.x = x;
+    em.y = y;
+    em.z = z;
+    audio_out::unlock();
+}
+
+void sound_emitter_falloff(int e, double ref, double max, double factor) {
+    if (!is_emitter(e)) return;
+    audio_out::lock();
+    Emitter& em = g_emitters[e];
+    em.ref = std::max(0.0, ref);
+    em.max = std::max(1e-9, max);
+    em.factor = std::max(0.0, factor);
+    audio_out::unlock();
+}
+
+void sound_falloff_model(int model) {
+    if (model < 0 || model > 6) return;
+    audio_out::lock();
+    g_falloff = model;
+    audio_out::unlock();
+}
+
+void sound_listener_position(double x, double y, double z) {
+    audio_out::lock();
+    g_listener[0] = x;
+    g_listener[1] = y;
+    g_listener[2] = z;
+    audio_out::unlock();
+}
+
+void sound_listener_orientation(double ax, double ay, double az, double ux, double uy, double uz) {
+    audio_out::lock();
+    const double o[6] = {ax, ay, az, ux, uy, uz};
+    std::copy(o, o + 6, g_listener + 3);
+    audio_out::unlock();
+}
+
+}

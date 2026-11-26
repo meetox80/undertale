@@ -1,0 +1,8 @@
+set(content "#pragma once\n#define PORT_VERSION \"1.0.0\"\n")
+set(old "")
+if(EXISTS "${OUT}")
+  file(READ "${OUT}" old)
+endif()
+if(NOT old STREQUAL content)
+  file(WRITE "${OUT}" "${content}")
+endif()

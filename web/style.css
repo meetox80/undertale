@@ -1,0 +1,116 @@
+@import "tailwindcss" source(none);
+@source "./index.html";
+@source "./js";
+
+@font-face {
+  font-family: "Pixel Operator";
+  src: url("vendor/PixelOperator-Bold.ttf") format("truetype");
+  font-display: swap;
+}
+
+@custom-variant awake (&:where(.awake, .awake *));
+@custom-variant deltarune (&:where([data-world="deltarune"], [data-world="deltarune"] *));
+@custom-variant squeezed (@media (max-width: 1100px));
+@custom-variant narrow (@media (max-width: 600px));
+@custom-variant tiny (@media (max-width: 480px));
+
+@theme {
+  --animate-blink: blink 1s steps(2, jump-none) infinite;
+
+  @keyframes blink {
+    50% {
+      opacity: 0.2;
+    }
+  }
+}
+
+@theme inline {
+  --font-game: var(--game-font), monospace;
+  --color-fg: var(--fg);
+  --color-dim: var(--dim);
+  --color-line: var(--line);
+  --color-frame: var(--frame);
+  --color-fight: var(--fight);
+  --color-hp: var(--hp);
+  --color-hp-back: var(--hp-back);
+  --color-bad: var(--bad);
+}
+
+:root {
+  --fg: #f1f1f1;
+  --dim: #a2a2aa;
+  --line: #36363d;
+  --frame: #fff;
+  --fight: #ff7f27;
+  --hp: #fff;
+  --hp-back: #c00000;
+  --bad: #ff8d7f;
+  --game-font: "Pixel Operator";
+  --heart: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 7' shape-rendering='crispEdges'%3E%3Cpath fill='%23f00' d='M1 0h2v1H1zM5 0h2v1H5zM0 1h8v3H0zM1 4h6v1H1zM2 5h4v1H2zM3 6h2v1H3z'/%3E%3C/svg%3E");
+  color-scheme: dark;
+}
+
+:root[data-world="deltarune"] {
+  --fight: #42d4ff;
+  --hp: #ffa040;
+  --hp-back: #5a2400;
+}
+
+@layer base {
+  a {
+    @apply text-frame underline;
+  }
+
+  code,
+  pre {
+    font: inherit;
+  }
+
+  code {
+    @apply text-fight wrap-anywhere;
+  }
+}
+
+@utility pixelated {
+  image-rendering: pixelated;
+}
+
+@utility heart {
+  background: var(--heart) center / contain no-repeat;
+  image-rendering: pixelated;
+}
+
+@utility savepoint {
+  background: var(--savepoint) center / contain no-repeat;
+  image-rendering: pixelated;
+  filter: brightness(0) invert(1);
+}
+
+@layer components {
+  .btn {
+    @apply inline-block cursor-pointer border-2 border-frame bg-black px-4 py-[9px] text-frame no-underline;
+    @apply hover:not-disabled:border-frame hover:not-disabled:text-frame hover:not-disabled:underline;
+    @apply focus-visible:border-frame focus-visible:text-frame focus-visible:underline focus-visible:outline-none;
+    @apply disabled:cursor-not-allowed disabled:opacity-45;
+  }
+
+  .btn-primary {
+    @apply border-fight text-fight;
+  }
+
+  .btn-subtle {
+    @apply border-transparent text-dim hover:not-disabled:border-transparent focus-visible:border-transparent;
+  }
+
+  .choice {
+    @apply relative flex cursor-pointer items-center justify-center border-2 border-line px-[30px] py-[9px] text-center text-dim;
+    @apply before:invisible before:absolute before:left-2.5 before:size-4 before:heart;
+    @apply hover:not-has-disabled:border-frame hover:not-has-disabled:text-frame;
+    @apply has-checked:border-frame has-checked:text-frame has-checked:before:visible;
+    @apply has-disabled:cursor-not-allowed has-disabled:opacity-45 has-checked:has-disabled:opacity-100;
+
+    & input {
+      @apply absolute inset-0 cursor-[inherit] opacity-0;
+    }
+  }
+}

@@ -1,0 +1,359 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "crypto.h"
+#include "pak.h"
+#include "ps2disc.h"
+#include "ps3pkg.h"
+#include "qoi.h"
+#include "target.h"
+#include "theme.h"
+#include "util.h"
+#include "video.h"
+#include "wuhb.h"
+
+static int g_fail = 0, g_run = 0;
+
+#define CHECK(cond)                                                      \
+    do {                                                                 \
+        g_run++;                                                         \
+        if (!(cond)) {                                                   \
+            g_fail++;                                                    \
+            fprintf(stderr, "fail %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        }                                                                \
+    } while (0)
+
+static uint16_t rd16(const uint8_t* p) { return (uint16_t)(p[0] | p[1] << 8); }
+static uint32_t rd32(const uint8_t* p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+static uint64_t rd64(const uint8_t* p) { return rd32(p) | (uint64_t)rd32(p + 4) << 32; }
+static uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+
+static void unhex(const char* h, uint8_t* out) {
+    for (size_t i = 0; h[i * 2]; i++) {
+        unsigned v;
+        sscanf(h + i * 2, "%2x", &v);
+        out[i] = (uint8_t)v;
+    }
+}
+
+static int read_all(FILE* f, Buf* out) {
+    long size = ftell(f);
+    rewind(f);
+    buf_zero(out, (size_t)size);
+    return fread(out->data, 1, (size_t)size, f) == (size_t)size;
+}
+
+static void test_crypto(void) {
+    uint8_t got[32], want[32];
+    sha1("abc", 3, got);
+    unhex("a9993e364706816aba3e25717850c26c9cd0d89d", want);
+    CHECK(!memcmp(got, want, 20));
+    sha256("abc", 3, got);
+    unhex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", want);
+    CHECK(!memcmp(got, want, 32));
+    Sha1 s;
+    sha1_init(&s);
+    for (int i = 0; i < 1000; i++) sha1_update(&s, "a", 1);
+    sha1_final(&s, got);
+    uint8_t whole[1000];
+    memset(whole, 'a', sizeof(whole));
+    sha1(whole, sizeof(whole), want);
+    CHECK(!memcmp(got, want, 20));
+}
+
+static void test_3dsx_pack(void) {
+    Buf in = {0};
+    buf_put(&in, "3DSX", 4);
+    buf_u16(&in, 0x20);
+    buf_u16(&in, 8);
+    buf_u32(&in, 0);
+    buf_u32(&in, 0);
+    buf_u32(&in, 4);
+    buf_u32(&in, 4);
+    buf_u32(&in, 8);
+    buf_u32(&in, 4);
+    buf_u32(&in, 1);
+    buf_u32(&in, 0);
+    buf_u32(&in, 0);
+    buf_u32(&in, 0);
+    buf_u32(&in, 0);
+    buf_u32(&in, 1);
+    buf_put(&in, "codeconsdata", 12);
+    buf_put(&in, "rel1rel2", 8);
+    size_t body_len = in.len - 0x20;
+    buf_put(&in, "trailing", 8);
+    Exe3dsx x;
+    CHECK(x3dsx_read(in.data, in.len, &x));
+    CHECK(x.body.len == body_len);
+    Buf smdh = {0};
+    buf_put(&smdh, "SMDH", 4);
+    buf_zero(&smdh, 0x36C0 - 4);
+    FILE* f = tmpfile();
+    CHECK(f != NULL);
+    CHECK(x3dsx_write(&x, &smdh, f));
+    Buf out = {0};
+    CHECK(read_all(f, &out));
+    fclose(f);
+    const uint8_t* h = out.data;
+    CHECK(!memcmp(h, "3DSX", 4) && rd16(h + 4) == 0x2C && rd32(h + 0x24) == 0x36C0 && rd32(h + 0x28) == 0);
+    CHECK(rd32(h + 0x20) == 0x2C + body_len && out.len == 0x2C + body_len + 0x36C0);
+    CHECK(!memcmp(h + rd32(h + 0x20), "SMDH", 4));
+    Exe3dsx back;
+    CHECK(x3dsx_read(out.data, out.len, &back) && back.body.len == body_len);
+    x3dsx_free(&back);
+    x3dsx_free(&x);
+    buf_free(&smdh);
+    buf_free(&in);
+    buf_free(&out);
+}
+
+static const uint8_t* pak_entry(const uint8_t* t, const char* name, uint64_t* size) {
+    uint32_t count = rd32(t + 4);
+    const uint8_t* e = t + rd64(t + 8);
+    for (uint32_t i = 0; i < count; i++) {
+        uint16_t n = rd16(e + 16);
+        if (n == strlen(name) && !memcmp(e + 18, name, n)) {
+            *size = rd64(e + 8);
+            return t + rd64(e);
+        }
+        e += 18 + n;
+    }
+    return NULL;
+}
+
+static void test_pbp_pack(void) {
+    Pbp p;
+    memset(&p, 0, sizeof(p));
+    sfo_build("Test", &p.part[0]);
+    CHECK(!memcmp(p.part[0].data, "\0PSF", 4));
+    buf_put(&p.part[6], "elf", 3);
+    FILE* f = tmpfile();
+    CHECK(f != NULL);
+    CHECK(pbp_write_head(&p, f));
+    Pak pk;
+    CHECK(pak_open(&pk, f));
+    CHECK(pak_add(&pk, "undertale/game.win", "bb", 2));
+    CHECK(pak_add(&pk, "undertale/mus_menu0.ogg", "a", 1));
+    uint64_t pak_len = 0;
+    CHECK(pak_finish(&pk, &pak_len));
+    Buf out = {0};
+    CHECK(read_all(f, &out));
+    fclose(f);
+    Pbp back;
+    CHECK(pbp_read(out.data, out.len, &back));
+    CHECK(back.part[0].len == p.part[0].len && !memcmp(back.part[0].data, p.part[0].data, p.part[0].len));
+    CHECK(back.part[6].len == 3 && !memcmp(back.part[6].data, "elf", 3));
+    CHECK(back.part[7].len == pak_len);
+    const uint8_t* t = back.part[7].data;
+    CHECK(!memcmp(t, "UPAK", 4) && rd32(t + 4) == 2 && rd64(t + 8) < pak_len);
+    uint64_t size = 0;
+    const uint8_t* win = pak_entry(t, "undertale/game.win", &size);
+    CHECK(win && size == 2 && !memcmp(win, "bb", 2));
+    const uint8_t* ogg = pak_entry(t, "undertale/mus_menu0.ogg", &size);
+    CHECK(ogg && size == 1 && ogg[0] == 'a');
+    pbp_free(&p);
+    pbp_free(&back);
+    buf_free(&out);
+}
+
+static const char* sfo_string(const Buf* b, const char* key) {
+    const uint8_t* d = b->data;
+    uint32_t keys = rd32(d + 8), data = rd32(d + 12), n = rd32(d + 16);
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t* ix = d + 20 + i * 16;
+        if (!strcmp((const char*)d + keys + rd16(ix), key)) return (const char*)d + data + rd32(ix + 12);
+    }
+    return NULL;
+}
+
+static void test_sfo_retitle(void) {
+    const SfoEntry e[] = {
+        {"APP_VER", 0, 0, "01.00", 8},       {"ATTRIBUTE2", 1, 12, NULL, 0}, {"CATEGORY", 0, 0, "gd", 4},
+        {"STITLE", 0, 0, "Undertale", 52}, {"TITLE", 0, 0, "Undertale", 128}, {"TITLE_ID", 0, 0, "UTDR00001", 12},
+    };
+    Buf sfo = {0}, named = {0};
+    sfo_write(e, 6, &sfo);
+    CHECK(sfo_retitle(sfo.data, sfo.len, "Undertale & Deltarune", &named));
+    CHECK(named.len && !strcmp(sfo_string(&named, "TITLE"), "Undertale & Deltarune"));
+    CHECK(!strcmp(sfo_string(&named, "STITLE"), "Undertale & Deltarune"));
+    CHECK(!strcmp(sfo_string(&named, "TITLE_ID"), "UTDR00001") && !strcmp(sfo_string(&named, "CATEGORY"), "gd"));
+    CHECK(rd32((const uint8_t*)sfo_string(&named, "ATTRIBUTE2")) == 12);
+    Buf bad = {0};
+    CHECK(!sfo_retitle((const uint8_t*)"nope", 4, "x", &bad));
+    buf_free(&sfo);
+    buf_free(&named);
+}
+
+static void fake_ps2_elf(Buf* b) {
+    buf_zero(b, 4096);
+    memcpy(b->data, "\x7f" "ELF", 4);
+    b->data[4] = 1;
+    b->data[5] = 1;
+    b->data[18] = 8;
+}
+
+static void test_ps2_iso(void) {
+    Buf elf = {0};
+    fake_ps2_elf(&elf);
+    CHECK(ps2_elf_check(elf.data, elf.len));
+    FILE* f = tmpfile();
+    uint64_t pak_at = 0, pak_len = 0;
+    CHECK(f && ps2_iso_write_head(f, "UNDERTALE", elf.data, elf.len, &pak_at));
+    CHECK(pak_at % 2048 == 0);
+    Pak pk;
+    CHECK(pak_open(&pk, f));
+    CHECK(pak_add(&pk, "undertale/game.win", "game", 4));
+    CHECK(pak_finish(&pk, &pak_len));
+    CHECK(ps2_iso_write_tail(f, (uint32_t)elf.len, pak_len));
+    CHECK(ps2_iso_is_iso(f));
+    fseek(f, 0, SEEK_END);
+    Buf iso = {0};
+    CHECK(read_all(f, &iso));
+    fclose(f);
+    CHECK(iso.len % 2048 == 0 && iso.len >= pak_at + pak_len);
+    const uint8_t* pvd = iso.data + 16 * 2048;
+    CHECK(!memcmp(pvd + 1, "CD001", 5) && !memcmp(pvd + 40, "UNDERTALE ", 10) && rd32(pvd + 80) * 2048ull == iso.len);
+    const uint8_t* root = iso.data + rd32(pvd + 158) * 2048ull;
+    int found_pak = 0, found_elf = 0, found_cnf = 0;
+    for (size_t pos = 0; pos < 2048 && root[pos]; pos += root[pos]) {
+        const uint8_t* r = root + pos;
+        if (r[32] == strlen(PS2_PAK_NAME ";1") && !memcmp(r + 33, PS2_PAK_NAME ";1", r[32])) {
+            found_pak = rd32(r + 2) * 2048ull == pak_at && rd32(r + 10) == pak_len && !memcmp(iso.data + pak_at, "UPAK", 4);
+        } else if (r[32] == strlen(PS2_BOOT_NAME ";1") && !memcmp(r + 33, PS2_BOOT_NAME ";1", r[32])) {
+            found_elf = rd32(r + 10) == elf.len && !memcmp(iso.data + rd32(r + 2) * 2048ull, elf.data, elf.len);
+        } else if (r[32] == 12 && !memcmp(r + 33, "SYSTEM.CNF;1", 12)) {
+            found_cnf = !memcmp(iso.data + rd32(r + 2) * 2048ull, "BOOT2 = cdrom0:\\" PS2_BOOT_NAME ";1", strlen("BOOT2 = cdrom0:\\" PS2_BOOT_NAME ";1"));
+        }
+    }
+    CHECK(found_pak && found_elf && found_cnf);
+    buf_free(&iso);
+    buf_free(&elf);
+}
+
+static void test_ps3_pkg(void) {
+    const char* path = "test_ps3.pkg";
+    Ps3Pkg p;
+    memset(&p, 0, sizeof(p));
+    p.content_id = "UP0001-UTDR00001_00-0000000000000000";
+    buf_put(&p.icon0, "icon", 4);
+    sfo_build("Undertale", &p.sfo);
+    buf_put(&p.pic1, "pic1", 4);
+    buf_put(&p.eboot, "eboot data", 10);
+    FILE* f = file_open(path, "wb");
+    uint64_t pak_at = 0, pak_len = 0;
+    CHECK(f && ps3pkg_write_head(&p, f, &pak_at));
+    Pak pk;
+    CHECK(pak_open(&pk, f));
+    CHECK(pak_add(&pk, "undertale/game.win", "game", 4));
+    CHECK(pak_finish(&pk, &pak_len));
+    CHECK(ps3pkg_write_tail(f, pak_len));
+    CHECK(fclose(f) == 0);
+    CHECK(ps3pkg_finish(&p, path, pak_len, 2));
+    Buf b = {0};
+    CHECK(file_read(path, &b));
+    CHECK(b.len > 0x140 && ps3pkg_is_pkg(b.data) && be32(b.data + 20) == 6);
+    CHECK(!memcmp(b.data + 0x30, p.content_id, strlen(p.content_id)));
+    CHECK(memcmp(b.data + pak_at, "UPAK", 4) != 0);
+    CHECK(ps3pkg_replace_eboot(path, (const uint8_t*)"new eboot", 9, 2));
+    buf_free(&b);
+    CHECK(file_read(path, &b) && ps3pkg_is_pkg(b.data) && be32(b.data + 20) == 6);
+    buf_free(&b);
+    remove(path);
+    ps3pkg_free(&p);
+}
+
+static void test_wuhb(void) {
+    const char* path = "test.wuhb";
+    Wuhb w;
+    memset(&w, 0, sizeof(w));
+    static const uint8_t rpx[64] = {0x7f, 'E', 'L', 'F'};
+    w.rpx = rpx;
+    w.rpx_len = sizeof(rpx);
+    const char meta[] = "[menu]\nlongname=Deltarune\nshortname=Deltarune\nauthor=kotwicha\n";
+    buf_put(&w.meta, meta, sizeof(meta) - 1);
+    buf_put(&w.icon, "icon", 4);
+    CHECK(wuhb_write(path, &w));
+    Buf b = {0};
+    CHECK(file_read(path, &b) && wuhb_is_wuhb(b.data));
+    CHECK(b.len > 0x200 && !memcmp(b.data + 0x200, rpx, 4));
+    buf_free(&b);
+    CHECK(wuhb_replace_rpx(path, (const uint8_t*)"\x7f" "ELFnew", 7));
+    CHECK(file_read(path, &b) && wuhb_is_wuhb(b.data) && !memcmp(b.data + 0x200, "\x7f" "ELFnew", 7));
+    int has_meta = 0;
+    for (size_t i = 0; i + sizeof(meta) - 1 <= b.len; i++) {
+        if (!memcmp(b.data + i, meta, sizeof(meta) - 1)) has_meta = 1;
+    }
+    CHECK(has_meta);
+    buf_free(&b);
+    buf_free(&w.meta);
+    buf_free(&w.icon);
+    remove(path);
+}
+
+static void test_texture_order(void) {
+    const uint8_t data[] = {'f', 'i', 'o', 'q', 1, 0, 1, 0, 5, 0, 0, 0, 0xFF, 200, 100, 50, 255};
+    int w = 0, h = 0;
+    uint8_t* px = gm_texture_decode(data, sizeof(data), &w, &h);
+    CHECK(px && w == 1 && h == 1);
+    if (px) CHECK(px[0] == 200 && px[1] == 100 && px[2] == 50 && px[3] == 255);
+    free(px);
+}
+
+static void test_theme_text(void) {
+    const char* raw = "\\E2* Greetings,^1 my child^2.&* Do not worry^1, I did&  not leave you./%%";
+    char out[128];
+    size_t n = theme_clean_line(raw, strlen(raw), out, sizeof(out));
+    CHECK(!strcmp(out, "* Greetings, my child.\n* Do not worry, I did\n  not leave you."));
+    CHECK(n == strlen(out));
+    const char* colored = "\\W* Howdy^2!&* I'm\\Y FLOWEY\\W.^2 /";
+    theme_clean_line(colored, strlen(colored), out, sizeof(out));
+    CHECK(!strcmp(out, "* Howdy!\n* I'm FLOWEY."));
+    CHECK(theme_hash("a", 1) == 0xe40c292cu);
+    int width = 0, fps = 0, quality = 0;
+    video_preset(target_get(TARGET_PSP), &width, &fps, &quality);
+    CHECK(width == 320 && fps == 15 && quality == 78);
+    video_preset(target_get(TARGET_VITA), &width, &fps, &quality);
+    CHECK(width == 640 && fps == 24);
+}
+
+static void test_video(void) {
+    if (!video_tools_found()) return;
+    const char* path = "undertale-test-video.mp4";
+    int made = system("ffmpeg -v error -y -f lavfi -i testsrc=size=160x120:rate=10 -f lavfi -i sine=frequency=440:duration=1 -t 1 -c:v mpeg4 -c:a aac undertale-test-video.mp4") == 0;
+    CHECK(made);
+    if (!made) return;
+    Buf utv = {0}, ogg = {0};
+    CHECK(video_convert(path, target_get(TARGET_PSP), &utv, &ogg));
+    CHECK(utv.len > 24 && !memcmp(utv.data, "UTV1", 4));
+    if (utv.len > 24) {
+        uint32_t frames = rd32(utv.data + 20);
+        CHECK(rd16(utv.data + 4) == 160 && rd16(utv.data + 6) == 120);
+        CHECK(rd16(utv.data + 8) == 160 && rd16(utv.data + 10) == 120);
+        CHECK(rd32(utv.data + 12) == 10 && rd32(utv.data + 16) == 1);
+        CHECK(frames == 10);
+        CHECK(utv.len > 24 + (size_t)(frames + 1) * 4);
+        uint32_t first = rd32(utv.data + 24), end = rd32(utv.data + 24 + (size_t)frames * 4);
+        CHECK(first == 24 + (frames + 1) * 4 && end == utv.len);
+        CHECK(utv.data[first] == 0xFF && utv.data[first + 1] == 0xD8);
+    }
+    CHECK(ogg.len > 4 && !memcmp(ogg.data, "OggS", 4));
+    buf_free(&utv);
+    buf_free(&ogg);
+    remove(path);
+}
+
+int main(void) {
+    test_crypto();
+    test_3dsx_pack();
+    test_pbp_pack();
+    test_sfo_retitle();
+    test_ps2_iso();
+    test_ps3_pkg();
+    test_wuhb();
+    test_texture_order();
+    test_theme_text();
+    test_video();
+    printf("%d checks, %d failed\n", g_run, g_fail);
+    return g_fail ? 1 : 0;
+}

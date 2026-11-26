@@ -1,0 +1,1236 @@
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <unordered_set>
+
+#include "../core/bytes.h"
+#include "../platform/platform.h"
+#include "runtime.h"
+
+namespace gm {
+
+enum Op : uint8_t {
+    OP_CONV = 0x07,
+    OP_MUL = 0x08,
+    OP_DIV = 0x09,
+    OP_REM = 0x0A,
+    OP_MOD = 0x0B,
+    OP_ADD = 0x0C,
+    OP_SUB = 0x0D,
+    OP_AND = 0x0E,
+    OP_OR = 0x0F,
+    OP_XOR = 0x10,
+    OP_NEG = 0x11,
+    OP_NOT = 0x12,
+    OP_SHL = 0x13,
+    OP_SHR = 0x14,
+    OP_CMP = 0x15,
+    OP_POP = 0x45,
+    OP_PUSHI = 0x84,
+    OP_DUP = 0x86,
+    OP_CALLV = 0x99,
+    OP_RET = 0x9C,
+    OP_EXIT = 0x9D,
+    OP_POPZ = 0x9E,
+    OP_B = 0xB6,
+    OP_BT = 0xB7,
+    OP_BF = 0xB8,
+    OP_PUSHENV = 0xBA,
+    OP_POPENV = 0xBB,
+    OP_PUSH = 0xC0,
+    OP_PUSHLOC = 0xC1,
+    OP_PUSHGLB = 0xC2,
+    OP_PUSHBLTN = 0xC3,
+    OP_CALL = 0xD9,
+    OP_BREAK = 0xFF,
+};
+
+enum Type : uint8_t { T_DOUBLE = 0, T_FLOAT = 1, T_INT = 2, T_LONG = 3, T_BOOL = 4, T_VAR = 5, T_STRING = 6, T_FUNC = 9, T_SHORT = 15 };
+
+static const uint8_t SIZE[16] = {8, 4, 4, 8, 4, 16, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4};
+
+enum VarClass : uint32_t { VC_NORMAL = 0, VC_BUILTIN = 1, VC_LOCAL = 2 };
+
+constexpr uint32_t VT_ARRAY = 0x00;
+constexpr uint32_t VT_MULTI = 0x10;
+constexpr uint32_t VT_STACKTOP = 0x80;
+constexpr uint32_t VT_MULTIPOP = 0x90;
+
+static std::vector<std::unordered_map<int, int>> g_local_ids;
+
+enum Ext : int16_t {
+    X_CHKINDEX = -1,
+    X_PUSHAF = -2,
+    X_POPAF = -3,
+    X_PUSHAC = -4,
+    X_SETOWNER = -5,
+    X_ISSTATICOK = -6,
+    X_SETSTATIC = -7,
+    X_SAVEAREF = -8,
+    X_RESTOREAREF = -9,
+    X_CHKNULLISH = -10,
+    X_PUSHREF = -11,
+};
+
+struct FuncRef {
+    std::string name;
+    Builtin native = nullptr;
+    int script = -1;
+};
+
+VarInfo g_vars;
+static std::vector<FuncRef> g_funcs;
+static std::unordered_map<std::string, int> g_func_index;
+static std::vector<int> g_script_func;
+static std::vector<String*> g_consts;
+static std::vector<Native> g_natives;
+static std::unordered_map<std::string, int> g_native_index;
+static std::vector<int> g_builtin_var;
+static std::vector<Instance*> g_statics;
+static std::vector<uint8_t> g_static_ok;
+static int64_t g_owner = 0;
+
+constexpr int STACK = 32768;
+static Value g_stack[STACK];
+static uint8_t g_size[STACK];
+static int g_sp = 0;
+static int g_floor = 0;
+static int g_depth = 0;
+static std::vector<std::pair<int, uint32_t>> g_where;
+
+int var_id(const std::string& name) {
+    auto it = g_vars.ids.find(name);
+    if (it != g_vars.ids.end()) return it->second;
+    int id = (int)g_vars.names.size();
+    g_vars.names.push_back(name);
+    g_vars.builtin.push_back(builtin_id(name));
+    g_vars.ids[name] = id;
+    return id;
+}
+
+static void vm_natives(std::vector<Native>& out);
+
+const Native* find_native(const std::string& name) {
+    if (g_natives.empty()) {
+        register_natives(g_natives);
+        vm_natives(g_natives);
+        for (size_t i = 0; i < g_natives.size(); i++) g_native_index[g_natives[i].name] = (int)i;
+    }
+    auto it = g_native_index.find(name);
+    return it == g_native_index.end() ? nullptr : &g_natives[it->second];
+}
+
+int function_count() { return (int)g_funcs.size(); }
+
+int function_index(const std::string& name) {
+    auto it = g_func_index.find(name);
+    if (it != g_func_index.end()) return it->second;
+    FuncRef f;
+    f.name = name;
+    for (size_t i = 0; i < g_game->scripts.size(); i++) {
+        if (g_game->scripts[i].name == name) {
+            f.script = (int)i;
+            break;
+        }
+    }
+    if (f.script < 0) {
+        const Native* n = find_native(name);
+        if (!n) return -1;
+        f.native = n->fn;
+    }
+    int idx = (int)g_funcs.size();
+    g_funcs.push_back(f);
+    g_func_index[name] = idx;
+    return idx;
+}
+
+int script_function(int script) {
+    if (script < 0 || script >= (int)g_game->scripts.size()) return -1;
+    if ((int)g_script_func.size() < (int)g_game->scripts.size()) g_script_func.resize(g_game->scripts.size(), -1);
+    int& f = g_script_func[script];
+    if (f < 0) {
+        auto it = g_func_index.find(g_game->scripts[script].name);
+        if (it != g_func_index.end()) {
+            f = it->second;
+        } else {
+            FuncRef r;
+            r.name = g_game->scripts[script].name;
+            r.script = script;
+            f = (int)g_funcs.size();
+            g_funcs.push_back(r);
+            g_func_index[r.name] = f;
+        }
+    }
+    return f;
+}
+
+const std::string& function_name(int fn) {
+    static const std::string none;
+    return fn >= 0 && fn < (int)g_funcs.size() ? g_funcs[fn].name : none;
+}
+
+static inline uint32_t word(const uint8_t* p) { return bytes::le32(p); }
+
+static std::string blob_string(Game& g, uint32_t ptr) { return string_ref(g, ptr); }
+
+void retain_struct(Instance* o) { o->refs++; }
+
+void release_struct(Instance* o) {
+    if (--o->refs == 0) delete o;
+}
+
+Instance* new_struct() {
+    Instance* s = new Instance();
+    s->is_struct = true;
+    s->id = 0;
+    s->object = -1;
+    s->visible = false;
+    return s;
+}
+
+std::string struct_string(Instance* o) {
+    if (o == &R->global_self) return "global";
+    std::string out = "{ ";
+    bool first = true;
+    o->vars.each([&](int key, const Value& v) {
+        if (!first) out += ", ";
+        first = false;
+        out += g_vars.names[key] + " : " + (v.is_str() ? "\"" + v.s->s + "\"" : to_string(v));
+    });
+    return out + " }";
+}
+
+std::string method_string(Method* m) { return "function " + function_name(m->fn); }
+
+static Instance* static_of(int code) {
+    if (code < 0 || code >= (int)g_statics.size()) return nullptr;
+    Instance*& s = g_statics[code];
+    if (!s) {
+        s = new_struct();
+        s->refs = 1;
+    }
+    return s;
+}
+
+void unlink_game() {
+    for (Instance*& s : g_statics) {
+        if (s) release_struct(s);
+        s = nullptr;
+    }
+    g_statics.clear();
+    g_static_ok.clear();
+    g_funcs.clear();
+    g_func_index.clear();
+    g_script_func.clear();
+    for (String* s : g_consts) delete s;
+    g_consts.clear();
+}
+
+bool link_game(Game& g) {
+    unlink_game();
+    g_flat_arrays = g.gml23();
+    g_consts.assign(g.strings.size(), nullptr);
+    g_statics.assign(g.codes.size(), nullptr);
+    g_static_ok.assign(g.codes.size(), 0);
+    find_native("");
+    std::vector<int> roots;
+    for (size_t i = 0; i < g.codes.size(); i++) {
+        if (g.codes[i].root == (int)i || g.codes[i].root < 0) roots.push_back((int)i);
+    }
+    std::sort(roots.begin(), roots.end(), [&](int a, int b) { return g.codes[a].at < g.codes[b].at; });
+    auto root_at = [&](uint32_t off) {
+        auto it = std::upper_bound(roots.begin(), roots.end(), off, [&](uint32_t o, int c) { return o < g.codes[c].at; });
+        if (it == roots.begin()) return -1;
+        int c = *(it - 1);
+        if (off >= g.codes[c].at + g.codes[c].len) return -1;
+        return c;
+    };
+    std::vector<std::unordered_map<std::string, int>> locals(g.codes.size());
+    g_local_ids.assign(g.codes.size(), {});
+    uint8_t* code = g.code_blob.data();
+    size_t code_size = g.code_blob.size();
+    auto patch = [&](int64_t addr, uint32_t occurrences, auto value) {
+        for (uint32_t k = 0; k < occurrences; k++) {
+            int64_t at = addr - g.code_base;
+            if (at < 0 || (size_t)at + 8 > code_size) break;
+            uint32_t ref = word(code + at + 4);
+            uint32_t v = value((uint32_t)at);
+            bytes::put_le32(code + at + 4, (ref & 0xF8000000u) | (v & 0x07FFFFFFu));
+            addr += ref & 0x07FFFFFFu;
+        }
+    };
+    if (g.vari.size() >= 12) {
+        size_t head = g.bytecode >= 15 ? 12 : 0;
+        size_t count = (g.vari.size() - head) / 20;
+        for (size_t i = 0; i < count; i++) {
+            const uint8_t* e = &g.vari[head + i * 20];
+            std::string name = blob_string(g, word(e));
+            int32_t inst = (int32_t)word(e + 4);
+            int32_t vid = (int32_t)word(e + 8);
+            uint32_t occ = word(e + 12);
+            int32_t first = (int32_t)word(e + 16);
+            if (occ == 0 || first < 0) continue;
+            if (inst == LOCAL) {
+                patch(first, occ, [&](uint32_t at) -> uint32_t {
+                    int c = root_at(at);
+                    if (c < 0) return VC_LOCAL << 24;
+                    auto& m = locals[c];
+                    auto it = m.find(name);
+                    int idx;
+                    if (it == m.end()) {
+                        idx = (int)m.size();
+                        m[name] = idx;
+                    } else {
+                        idx = it->second;
+                    }
+                    g_local_ids[c][var_id(name)] = idx;
+                    return (VC_LOCAL << 24) | (uint32_t)idx;
+                });
+                continue;
+            }
+            int id = var_id(name);
+            int bid = g_vars.builtin[id];
+            bool builtin = vid == -6 && bid >= 0;
+            if (vid == -6 && bid < 0 && !g.gml23()) log_once("missing builtin variable " + name);
+            if (builtin) {
+                if ((int)g_builtin_var.size() <= bid) g_builtin_var.resize(bid + 1, -1);
+                g_builtin_var[bid] = id;
+            }
+            uint32_t v = builtin ? ((VC_BUILTIN << 24) | (uint32_t)bid) : (uint32_t)id;
+            patch(first, occ, [&](uint32_t) { return v; });
+        }
+    }
+    for (size_t c = 0; c < g.codes.size(); c++) g.codes[c].slots = (int)locals[c].size();
+    if (g.func.size() >= 4) {
+        uint32_t count = word(&g.func[0]);
+        for (uint32_t i = 0; i < count && 4 + (i + 1) * 12 <= g.func.size(); i++) {
+            const uint8_t* e = &g.func[4 + i * 12];
+            std::string name = blob_string(g, word(e));
+            int idx = function_index(name);
+            if (idx < 0) {
+                log_once("missing function " + name);
+                FuncRef f;
+                f.name = name;
+                idx = (int)g_funcs.size();
+                g_funcs.push_back(f);
+                g_func_index[name] = idx;
+            }
+            uint32_t occ = word(e + 4);
+            int32_t first = (int32_t)word(e + 8);
+            if (g.bytecode >= 17) first -= 4;
+            if (!occ || first < 0) continue;
+            int64_t addr = first;
+            for (uint32_t k = 0; k < occ; k++) {
+                int64_t at = addr - g.code_base;
+                if (at < 0 || (size_t)at + 8 > code_size) break;
+                uint32_t w = word(code + at);
+                uint32_t ref = word(code + at + 4);
+                bytes::put_le32(code + at + 4, (ref & 0xF8000000u) | ((uint32_t)idx & 0x07FFFFFFu));
+                if ((w >> 24) == OP_PUSH && ((w >> 16) & 15) == T_INT) bytes::put_le32(code + at, (w & 0xFFF0FFFFu) | ((uint32_t)T_FUNC << 16));
+                addr += ref & 0x07FFFFFFu;
+            }
+        }
+    }
+    std::vector<uint8_t>().swap(g.vari);
+    std::vector<uint8_t>().swap(g.func);
+    return true;
+}
+
+static String* const_string(int index) {
+    if (index < 0 || index >= (int)g_consts.size()) return nullptr;
+    String*& s = g_consts[index];
+    if (!s) {
+        s = new_string(string_at(*g_game, index));
+        s->pinned = true;
+    }
+    return s;
+}
+
+std::string current_location() {
+    if (g_where.empty() || !g_game) return "";
+    auto& w = g_where.back();
+    if (w.first < 0 || w.first >= (int)g_game->codes.size()) return "";
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "+%x", (unsigned)w.second);
+    return g_game->codes[w.first].name + buf;
+}
+
+static Instance* target_of(Frame& f, int inst) {
+    switch (inst) {
+        case SELF:
+        case BUILTIN: return f.self;
+        case OTHER: return f.other;
+        case ALL: return R->insts.empty() ? nullptr : first_of(-1);
+        case NOONE: return nullptr;
+        case GLOBAL: return &R->global_self;
+        case STATIC: return static_of(f.code);
+        default:
+            if (inst >= FIRST_ID) return find_instance(inst);
+            if (inst >= 0) return first_of(inst);
+            return nullptr;
+    }
+}
+
+Instance* value_target(Frame& f, const Value& v) {
+    if (v.is_struct()) return v.o;
+    if (v.is_undef() || v.is_str() || v.is_arr() || v.is_method()) return nullptr;
+    return target_of(f, v.as_int());
+}
+
+Value self_value(Instance* i) {
+    if (!i) return Value((double)NOONE);
+    if (i->is_struct) return Value::structure(i);
+    return Value((double)i->id);
+}
+
+Value* struct_find(Instance* s, int id) {
+    for (Instance* p = s; p; p = p->proto) {
+        if (Value* v = p->vars.find(id)) return v;
+    }
+    return nullptr;
+}
+
+static inline bool plain_struct(Instance* t) { return t && t->is_struct && t != &R->global_self; }
+
+static inline int builtin_var(int bid) { return bid >= 0 && bid < (int)g_builtin_var.size() ? g_builtin_var[bid] : -1; }
+
+int64_t array_owner(Frame& f) { return g_flat_arrays ? g_owner : (int64_t)(intptr_t)f.self; }
+
+static inline int64_t owner_for(const void* p) { return g_flat_arrays ? g_owner : (int64_t)(intptr_t)p; }
+
+static int arg_slot(int id, int index) {
+    const std::string& n = g_vars.names[id];
+    if (n.size() < 8 || n.compare(0, 8, "argument") != 0) return -1;
+    if (n.size() == 8) return index;
+    int k = 0;
+    for (size_t i = 8; i < n.size(); i++) {
+        if (n[i] < '0' || n[i] > '9') return -1;
+        k = k * 10 + (n[i] - '0');
+    }
+    return k;
+}
+
+static Value* local_by_id(Frame& f, uint32_t cls, uint32_t id) {
+    if (cls != VC_NORMAL || f.code < 0 || f.code >= (int)g_game->codes.size()) return nullptr;
+    const Code& c = g_game->codes[f.code];
+    int root = c.root >= 0 ? c.root : f.code;
+    if (root >= (int)g_local_ids.size()) return nullptr;
+    auto it = g_local_ids[root].find((int)id);
+    return it == g_local_ids[root].end() ? nullptr : &f.locals[it->second];
+}
+
+static inline Value index_of(const Value& v, int index) {
+    if (index < 0) return v;
+    return v.is_arr() ? array_get(v, index) : (index == 0 && !g_flat_arrays ? v : Value());
+}
+
+static Value* var_slot(Frame& f, Instance* t, uint32_t cls, uint32_t id, bool create) {
+    if (!t) return nullptr;
+    if (cls == VC_BUILTIN) {
+        if (!plain_struct(t)) return nullptr;
+        int vid = builtin_var((int)id);
+        if (vid < 0) return nullptr;
+        id = (uint32_t)vid;
+    }
+    if (t->is_struct && t != &R->global_self && !create) return struct_find(t, (int)id);
+    return create ? &t->vars.get((int)id) : t->vars.find((int)id);
+}
+
+static Value get_var(Frame& f, const Value& who, uint32_t ref, int index) {
+    uint32_t cls = (ref >> 24) & 7;
+    uint32_t id = ref & 0xFFFFFF;
+    if (cls == VC_LOCAL) return index_of(f.locals[id], index);
+    int inst = who.is_num() ? who.as_int() : SELF;
+    if (who.is_num()) {
+        if (inst == LOCAL) {
+            Value* l = local_by_id(f, cls, id);
+            return l ? index_of(*l, index) : Value();
+        }
+        if (inst == ARGUMENT) {
+            if (cls == VC_BUILTIN) {
+                Value out;
+                builtin_get(f, f.self, (int)id, index, out);
+                return out;
+            }
+            int slot = arg_slot((int)id, index);
+            if (slot < 0) return Value();
+            Value v = slot < f.argc ? f.args[slot] : Value();
+            return g_vars.names[id].size() == 8 ? v : index_of(v, index);
+        }
+    }
+    Instance* t = value_target(f, who);
+    if (cls == VC_BUILTIN) {
+        if (plain_struct(t)) {
+            Value* v = var_slot(f, t, cls, id, false);
+            return v ? index_of(*v, index) : Value();
+        }
+        Value out;
+        builtin_get(f, t ? t : &R->global_self, (int)id, index, out);
+        return out;
+    }
+    if (!t) return Value();
+    Value* v = t->is_struct && t != &R->global_self ? struct_find(t, (int)id) : t->vars.find((int)id);
+    if (!v && who.is_num() && inst == BUILTIN && t != &R->global_self) v = R->global_self.vars.find((int)id);
+    if (!v) {
+        if (plat::options().trace) log_once("read unset " + g_vars.names[id] + " at " + current_location());
+        return Value();
+    }
+    return index_of(*v, index);
+}
+
+static void assign(Value& slot, int index, const Value& v, int64_t owner) {
+    if (index >= 0) array_set(slot, index, v, owner);
+    else slot = v;
+}
+
+static void set_on(Frame& f, Instance* t, uint32_t cls, uint32_t id, int index, const Value& v) {
+    if (cls == VC_BUILTIN && !plain_struct(t)) {
+        builtin_set(f, t, (int)id, index, v);
+        return;
+    }
+    Value* slot = var_slot(f, t, cls, id, true);
+    if (slot) assign(*slot, index, v, owner_for(t == &R->global_self ? (const void*)&R->global_self.vars : (const void*)t));
+}
+
+static void set_var(Frame& f, const Value& who, uint32_t ref, int index, const Value& v) {
+    uint32_t cls = (ref >> 24) & 7;
+    uint32_t id = ref & 0xFFFFFF;
+    if (cls == VC_LOCAL) {
+        assign(f.locals[id], index, v, owner_for(f.locals));
+        return;
+    }
+    if (who.is_struct()) {
+        set_on(f, who.o, cls, id, index, v);
+        return;
+    }
+    if (!who.is_num()) return;
+    int inst = who.as_int();
+    switch (inst) {
+        case SELF:
+        case BUILTIN:
+            if (f.self) set_on(f, f.self, cls, id, index, v);
+            return;
+        case OTHER:
+            if (f.other) set_on(f, f.other, cls, id, index, v);
+            return;
+        case GLOBAL:
+            if (cls == VC_BUILTIN) builtin_set(f, &R->global_self, (int)id, index, v);
+            else assign(R->global_self.vars.get((int)id), index, v, owner_for(&R->global_self.vars));
+            return;
+        case STATIC:
+            set_on(f, static_of(f.code), cls, id, index, v);
+            return;
+        case ARGUMENT: {
+            if (cls == VC_BUILTIN) {
+                builtin_set(f, f.self, (int)id, index, v);
+                return;
+            }
+            int slot = arg_slot((int)id, index);
+            if (slot < 0 || slot >= f.cap) return;
+            while (f.argc <= slot) f.args[f.argc++] = Value();
+            if (g_vars.names[id].size() == 8) f.args[slot] = v;
+            else assign(f.args[slot], index, v, owner_for(f.args));
+            return;
+        }
+        case LOCAL:
+            if (Value* l = local_by_id(f, cls, id)) assign(*l, index, v, owner_for(f.locals));
+            return;
+        case NOONE: return;
+        default: break;
+    }
+    if (inst >= FIRST_ID) {
+        if (Instance* t = find_instance(inst)) set_on(f, t, cls, id, index, v);
+        return;
+    }
+    std::vector<Instance*> list;
+    collect(inst, f, list);
+    for (Instance* t : list) set_on(f, t, cls, id, index, v);
+}
+
+static Value* write_slot(Frame& f, const Value& who, uint32_t ref) {
+    uint32_t cls = (ref >> 24) & 7;
+    uint32_t id = ref & 0xFFFFFF;
+    if (cls == VC_LOCAL) return &f.locals[id];
+    if (who.is_num()) {
+        int inst = who.as_int();
+        if (inst == ARGUMENT) {
+            int slot = arg_slot((int)id, 0);
+            if (slot < 0 || slot >= f.cap) return nullptr;
+            while (f.argc <= slot) f.args[f.argc++] = Value();
+            return &f.args[slot];
+        }
+        if (inst == GLOBAL && cls != VC_BUILTIN) return &R->global_self.vars.get((int)id);
+        if (inst == LOCAL) return local_by_id(f, cls, id);
+    }
+    return var_slot(f, value_target(f, who), cls, id, true);
+}
+
+static Value arith(uint8_t op, const Value& a, const Value& b) {
+    if (op == OP_ADD && (a.is_str() || b.is_str())) {
+        if (a.is_str() && b.is_str()) return Value(a.s->s + b.s->s);
+        return Value(to_string(a) + to_string(b));
+    }
+    if (op == OP_MUL && a.is_str() && b.is_num()) {
+        std::string out;
+        for (int64_t n = b.integer(); n > 0; n--) out += a.s->s;
+        return Value(out);
+    }
+    if (op == OP_AND || op == OP_OR || op == OP_XOR || op == OP_SHL || op == OP_SHR) {
+        int64_t x = a.integer(), y = b.integer(), r = 0;
+        switch (op) {
+            case OP_AND: r = x & y; break;
+            case OP_OR: r = x | y; break;
+            case OP_XOR: r = x ^ y; break;
+            case OP_SHL: r = y >= 64 ? 0 : (int64_t)((uint64_t)x << y); break;
+            case OP_SHR: r = y >= 64 ? (x < 0 ? -1 : 0) : (x >> y); break;
+        }
+        if (a.k == Kind::Int64 || b.k == Kind::Int64) return Value::int64(r);
+        return Value((double)r);
+    }
+    if (a.k == Kind::Int64 && b.k == Kind::Int64 && op != OP_DIV) {
+        int64_t x = a.i, y = b.i;
+        switch (op) {
+            case OP_ADD: return Value::int64(x + y);
+            case OP_SUB: return Value::int64(x - y);
+            case OP_MUL: return Value::int64(x * y);
+            case OP_REM: return Value::int64(y ? x / y : 0);
+            case OP_MOD: return Value::int64(y ? x % y : 0);
+        }
+    }
+    double x = to_real(a), y = to_real(b);
+    switch (op) {
+        case OP_ADD: return Value(x + y);
+        case OP_SUB: return Value(x - y);
+        case OP_MUL: return Value(x * y);
+        case OP_DIV: return Value(y != 0 ? x / y : 0.0);
+        case OP_REM: return Value(y != 0 ? std::trunc(x / y) : 0.0);
+        case OP_MOD: return Value(y != 0 ? std::fmod(x, y) : 0.0);
+    }
+    return Value();
+}
+
+static bool cmp(int kind, const Value& a, const Value& b) {
+    switch (kind) {
+        case 1: return compare(a, b) < 0;
+        case 2: return compare(a, b) <= 0;
+        case 3: return equal(a, b);
+        case 4: return !equal(a, b);
+        case 5: return compare(a, b) >= 0;
+        case 6: return compare(a, b) > 0;
+    }
+    return false;
+}
+
+struct Env {
+    std::vector<Instance*> list;
+    size_t at;
+    Instance* self;
+    Instance* other;
+    Value hold;
+};
+
+static inline Value pop() {
+    if (g_sp <= g_floor) {
+        log_once("stack underflow at " + current_location());
+        return Value();
+    }
+    return std::move(g_stack[--g_sp]);
+}
+
+static inline void push(Value v, uint8_t size = 16) {
+    if (g_sp >= STACK) {
+        plat::log("stack overflow at %s", current_location().c_str());
+        return;
+    }
+    g_size[g_sp] = size;
+    g_stack[g_sp++] = std::move(v);
+}
+
+static inline Value pop_target() {
+    Value v = pop();
+    if (v.is_num() && v.as_int() == STACKTOP) return pop();
+    return v;
+}
+
+static int slots_for(int bytes, int floor) {
+    int n = 0;
+    int i = g_sp - 1;
+    while (bytes > 0 && i >= floor) {
+        bytes -= g_size[i--];
+        n++;
+    }
+    return n;
+}
+
+static void dup_swap(int top, int below, int floor) {
+    int a = slots_for(top, floor);
+    int b = slots_for(top + below, floor) - a;
+    if (a <= 0 || b <= 0 || g_sp - a - b < floor) return;
+    int base = g_sp - a - b;
+    std::rotate(g_stack + base, g_stack + base + b, g_stack + g_sp);
+    std::rotate(g_size + base, g_size + base + b, g_size + g_sp);
+}
+
+static int branch_target(uint32_t w, uint32_t pc) {
+    int32_t off = (int32_t)(w & 0x7FFFFF);
+    if (off & 0x400000) off -= 0x800000;
+    return (int)pc + off * 4;
+}
+
+Value call_function(int fn, Frame& f, Value* args, int argc) {
+    if (fn < 0 || fn >= (int)g_funcs.size()) return Value();
+    FuncRef& r = g_funcs[fn];
+    if (r.script >= 0) return call_script(r.script, f, args, argc);
+    if (r.native) return r.native(f, args, argc);
+    log_once("unimplemented function " + r.name + " called");
+    return Value();
+}
+
+Value call_script(int script, Frame& f, Value* args, int argc) {
+    if (script < 0 || script >= (int)g_game->scripts.size()) return Value();
+    int code = g_game->scripts[script].code;
+    return run_code(code, f.self, f.other, args, argc);
+}
+
+bool callable(const Value& fn) {
+    if (fn.is_method()) return fn.m->fn >= 0 && fn.m->fn < (int)g_funcs.size();
+    if (fn.is_num()) return fn.as_int() >= 0 && fn.as_int() < (int)g_game->scripts.size();
+    return false;
+}
+
+Value call_value_on(Frame& f, const Value& fn, Instance* self, Value* args, int argc) {
+    Frame g = f;
+    if (fn.is_method()) {
+        Method* m = fn.m;
+        Instance* s = self;
+        if (m->bound.is_struct()) {
+            if (m->bound.o != &R->global_self) s = m->bound.o;
+        } else if (m->bound.is_num()) {
+            if (Instance* b = find_instance(m->bound.as_int())) s = b;
+        }
+        g.other = f.self;
+        g.self = s ? s : f.self;
+        return call_function(m->fn, g, args, argc);
+    }
+    if (fn.is_num()) {
+        if (self) g.self = self;
+        return call_script(fn.as_int(), g, args, argc);
+    }
+    return Value();
+}
+
+Value call_value(Frame& f, const Value& fn, Value* args, int argc) { return call_value_on(f, fn, nullptr, args, argc); }
+
+static int fn_of(const Value& v) {
+    if (v.is_method()) return v.m->fn;
+    if (v.is_num()) return script_function(v.as_int());
+    return -1;
+}
+
+static int code_of_fn(int fn) {
+    if (fn < 0 || fn >= (int)g_funcs.size() || g_funcs[fn].script < 0) return -1;
+    return g_game->scripts[g_funcs[fn].script].code;
+}
+
+Value run_code(int code, Instance* self, Instance* other, Value* args, int argc) {
+    if (code < 0 || code >= (int)g_game->codes.size()) return Value();
+    if (g_depth > 400) {
+        plat::log("recursion too deep in %s", g_game->codes[code].name.c_str());
+        return Value();
+    }
+    const Code& c = g_game->codes[code];
+    if (plat::options().trace) log_once("run " + c.name);
+    const Code& root = g_game->codes[c.root >= 0 ? c.root : code];
+    const uint8_t* base = g_game->code_blob.data() + c.at;
+    uint32_t len = c.len;
+    int stack_base = g_sp;
+    int slots = root.slots;
+    if (g_sp + slots + 64 >= STACK) return Value();
+    Value* locals = &g_stack[g_sp];
+    for (int i = 0; i < slots; i++) g_size[g_sp + i] = 16;
+    g_sp += slots;
+    int frame_base = g_sp;
+    int outer_floor = g_floor;
+    g_floor = frame_base;
+    int cap = std::max(std::max(argc, c.args), 16);
+    Value small[16];
+    std::vector<Value> big;
+    Value* argv = small;
+    if (cap > 16) {
+        big.resize(cap);
+        argv = big.data();
+    }
+    for (int i = 0; i < argc; i++) argv[i] = args[i];
+    Frame f{self ? self : &R->global_self, other ? other : &R->global_self, locals, argv, argc, code, cap};
+    std::vector<Env> envs;
+    Value result(0.0);
+    if (g_flat_arrays) result = Value();
+    g_depth++;
+    g_where.push_back({code, 0});
+    uint32_t pc = c.start;
+    while (pc < len) {
+        uint32_t w = word(base + pc);
+        uint8_t op = (uint8_t)(w >> 24);
+        uint8_t t1 = (w >> 16) & 15;
+        uint8_t t2 = (w >> 20) & 15;
+        int16_t lo = (int16_t)(w & 0xFFFF);
+        g_where.back().second = pc;
+        switch (op) {
+            case OP_PUSH:
+            case OP_PUSHLOC:
+            case OP_PUSHGLB:
+            case OP_PUSHBLTN:
+            case OP_PUSHI: {
+                switch (t1) {
+                    case T_SHORT:
+                        push(Value((double)lo), 4);
+                        pc += 4;
+                        break;
+                    case T_INT:
+                    case T_BOOL:
+                        push(Value((double)(int32_t)word(base + pc + 4)), 4);
+                        pc += 8;
+                        break;
+                    case T_FUNC: {
+                        int fn = (int)(word(base + pc + 4) & 0x07FFFFFF);
+                        push(Value::method(new_method(fn, Value())), 4);
+                        pc += 8;
+                        break;
+                    }
+                    case T_FLOAT: {
+                        uint32_t b = word(base + pc + 4);
+                        float fl;
+                        std::memcpy(&fl, &b, 4);
+                        push(Value((double)fl), 4);
+                        pc += 8;
+                        break;
+                    }
+                    case T_DOUBLE: {
+                        uint64_t b = (uint64_t)word(base + pc + 4) | ((uint64_t)word(base + pc + 8) << 32);
+                        double d;
+                        std::memcpy(&d, &b, 8);
+                        push(Value(d), 8);
+                        pc += 12;
+                        break;
+                    }
+                    case T_LONG: {
+                        uint64_t b = (uint64_t)word(base + pc + 4) | ((uint64_t)word(base + pc + 8) << 32);
+                        push(Value::int64((int64_t)b), 8);
+                        pc += 12;
+                        break;
+                    }
+                    case T_STRING:
+                        push(Value(const_string((int)word(base + pc + 4))), 4);
+                        pc += 8;
+                        break;
+                    case T_VAR: {
+                        uint32_t ref = word(base + pc + 4);
+                        uint32_t vt = (ref >> 24) & 0xF8;
+                        int inst = lo;
+                        if (op == OP_PUSHLOC) inst = LOCAL;
+                        else if (op == OP_PUSHGLB) inst = GLOBAL;
+                        if (vt == VT_ARRAY) {
+                            int index = (int)pop().integer();
+                            Value who = pop_target();
+                            push(get_var(f, who, ref, index));
+                        } else if (vt == VT_STACKTOP) {
+                            Value who = pop_target();
+                            push(get_var(f, who, ref, -1));
+                        } else if (vt == VT_MULTI) {
+                            int index = (int)pop().integer();
+                            Value who = pop_target();
+                            Value whole = get_var(f, who, ref, -1);
+                            push(whole.is_arr() ? array_get(whole, index) : Value());
+                        } else if (vt == VT_MULTIPOP) {
+                            int index = (int)pop().integer();
+                            Value who = pop_target();
+                            Value* slot = write_slot(f, who, ref);
+                            Value sub;
+                            if (slot && index >= 0) {
+                                if (!slot->is_arr()) *slot = new_array_value(g_owner);
+                                else if (slot->a->owner != g_owner && slot->a->refs > 1) {
+                                    Array* a = new_array();
+                                    a->owner = g_owner;
+                                    a->rows = slot->a->rows;
+                                    *slot = Value::array(a);
+                                }
+                                auto& items = array_items(slot->a);
+                                if (index >= (int)items.size()) items.resize(index + 1, Value(0.0));
+                                Value& e = items[index];
+                                if (!e.is_arr()) e = new_array_value(g_owner);
+                                else if (e.a->owner != g_owner && e.a->refs > 1) {
+                                    Array* a = new_array();
+                                    a->owner = g_owner;
+                                    a->rows = e.a->rows;
+                                    e = Value::array(a);
+                                }
+                                sub = e;
+                            }
+                            push(std::move(sub));
+                        } else if (inst == STACKTOP) {
+                            Value who = pop_target();
+                            push(get_var(f, who, ref, -1));
+                        } else {
+                            push(get_var(f, Value((double)inst), ref, -1));
+                        }
+                        pc += 8;
+                        break;
+                    }
+                    default: pc += 4; break;
+                }
+                break;
+            }
+            case OP_POP: {
+                if (t1 == T_SHORT) {
+                    int n = lo == 5 ? 3 : 4;
+                    if (g_sp - n >= frame_base) {
+                        int b = g_sp - n;
+                        Value e1 = std::move(g_stack[g_sp - 1]);
+                        uint8_t s1 = g_size[g_sp - 1];
+                        for (int k = g_sp - 1; k > b; k--) {
+                            g_stack[k] = std::move(g_stack[k - 1]);
+                            g_size[k] = g_size[k - 1];
+                        }
+                        g_stack[b] = std::move(e1);
+                        g_size[b] = s1;
+                    }
+                    pc += 4;
+                    break;
+                }
+                uint32_t ref = word(base + pc + 4);
+                uint32_t vt = (ref >> 24) & 0xF8;
+                Value v;
+                if (t1 == T_INT) v = pop();
+                Value who((double)lo);
+                int index = -1;
+                if (vt == VT_ARRAY) {
+                    index = (int)pop().integer();
+                    who = pop_target();
+                } else if (vt == VT_STACKTOP) {
+                    who = pop_target();
+                }
+                if (t1 != T_INT) v = pop();
+                set_var(f, who, ref, index, v);
+                pc += 8;
+                break;
+            }
+            case OP_POPZ:
+                pop();
+                pc += 4;
+                break;
+            case OP_DUP: {
+                int size = SIZE[t1];
+                int n = lo & 0xFF;
+                int swap = ((lo >> 8) & 0x7F) >> 3;
+                if (t1 == T_SHORT) {
+                    size = 16;
+                    std::swap(n, swap);
+                }
+                if (swap) {
+                    if (!(t1 == T_VAR && n == 0)) dup_swap(n * size, swap * size, frame_base);
+                } else {
+                    int count = slots_for((n + 1) * size, frame_base);
+                    int from = g_sp - count;
+                    for (int i = 0; i < count; i++) push(g_stack[from + i], g_size[from + i]);
+                }
+                pc += 4;
+                break;
+            }
+            case OP_CONV: {
+                if (g_sp > frame_base) {
+                    Value& v = g_stack[g_sp - 1];
+                    if (t2 == T_BOOL && !v.is_str()) v = Value(v.truthy());
+                    else if ((t2 == T_INT || t2 == T_LONG) && v.k == Kind::Real) v = Value(std::trunc(v.r));
+                    else if (t2 == T_DOUBLE && v.k == Kind::Int64) v = Value((double)v.i);
+                    g_size[g_sp - 1] = SIZE[t2];
+                }
+                pc += 4;
+                break;
+            }
+            case OP_MUL:
+            case OP_DIV:
+            case OP_REM:
+            case OP_MOD:
+            case OP_ADD:
+            case OP_SUB:
+            case OP_AND:
+            case OP_OR:
+            case OP_XOR:
+            case OP_SHL:
+            case OP_SHR: {
+                Value b = pop();
+                Value a = pop();
+                push(arith(op, a, b), std::max(SIZE[t1], SIZE[t2]));
+                pc += 4;
+                break;
+            }
+            case OP_NEG: {
+                Value a = pop();
+                push(a.k == Kind::Int64 ? Value::int64(-a.i) : Value(-to_real(a)), SIZE[t1]);
+                pc += 4;
+                break;
+            }
+            case OP_NOT: {
+                Value a = pop();
+                if (t1 == T_BOOL) push(Value(!a.truthy()), 4);
+                else if (a.k == Kind::Int64) push(Value::int64(~a.i), 8);
+                else push(Value((double)~a.integer()), SIZE[t1]);
+                pc += 4;
+                break;
+            }
+            case OP_CMP: {
+                Value b = pop();
+                Value a = pop();
+                push(Value(cmp((w >> 8) & 0xFF, a, b)), 4);
+                pc += 4;
+                break;
+            }
+            case OP_B: pc = branch_target(w, pc); break;
+            case OP_BT: pc = pop().truthy() ? branch_target(w, pc) : pc + 4; break;
+            case OP_BF: pc = !pop().truthy() ? branch_target(w, pc) : pc + 4; break;
+            case OP_PUSHENV: {
+                Value target = pop_target();
+                Env e;
+                e.at = 0;
+                e.self = f.self;
+                e.other = f.other;
+                if (target.is_struct()) {
+                    e.hold = target;
+                    e.list.push_back(target.o);
+                } else if (target.is_num()) {
+                    int t = target.as_int();
+                    if (t == SELF) e.list.push_back(f.self);
+                    else if (t == OTHER) e.list.push_back(f.other);
+                    else if (t == GLOBAL) e.list.push_back(&R->global_self);
+                    else collect(t, f, e.list);
+                }
+                if (e.list.empty() || !e.list[0]) {
+                    pc = branch_target(w, pc);
+                    break;
+                }
+                f.other = f.self;
+                f.self = e.list[0];
+                envs.push_back(std::move(e));
+                pc += 4;
+                break;
+            }
+            case OP_POPENV: {
+                if (envs.empty()) {
+                    pc += 4;
+                    break;
+                }
+                Env& e = envs.back();
+                if ((w & 0xFFFFFF) == 0xF00000) {
+                    f.self = e.self;
+                    f.other = e.other;
+                    envs.pop_back();
+                    pc += 4;
+                    break;
+                }
+                e.at++;
+                while (e.at < e.list.size() && !e.list[e.at]->is_struct && (e.list[e.at]->dead || !e.list[e.at]->active)) e.at++;
+                if (e.at < e.list.size()) {
+                    f.self = e.list[e.at];
+                    pc = branch_target(w, pc);
+                } else {
+                    f.self = e.self;
+                    f.other = e.other;
+                    envs.pop_back();
+                    pc += 4;
+                }
+                break;
+            }
+            case OP_CALL:
+            case OP_CALLV: {
+                int count = (uint16_t)lo;
+                Value fnv, selfv;
+                if (op == OP_CALLV) {
+                    fnv = pop();
+                    selfv = pop();
+                }
+                Value small_args[16];
+                std::vector<Value> big_args;
+                Value* av = small_args;
+                if (count > 16) {
+                    big_args.resize(count);
+                    av = big_args.data();
+                }
+                for (int i = 0; i < count; i++) av[i] = pop();
+                if (op == OP_CALL) {
+                    push(call_function((int)(word(base + pc + 4) & 0xFFFFFF), f, av, count));
+                    pc += 8;
+                } else {
+                    push(call_value_on(f, fnv, value_target(f, selfv), av, count));
+                    pc += 4;
+                }
+                break;
+            }
+            case OP_RET:
+                result = pop();
+                pc = len;
+                break;
+            case OP_EXIT: pc = len; break;
+            case OP_BREAK: {
+                switch (lo) {
+                    case X_PUSHAF:
+                    case X_PUSHAC: {
+                        int index = (int)pop().integer();
+                        Value arr = pop();
+                        push(arr.is_arr() ? array_get(arr, index) : Value());
+                        break;
+                    }
+                    case X_POPAF: {
+                        int index = (int)pop().integer();
+                        Value arr = pop();
+                        Value v = pop();
+                        if (arr.is_arr() && index >= 0) {
+                            auto& items = array_items(arr.a);
+                            if (index >= (int)items.size()) items.resize(index + 1, Value(0.0));
+                            items[index] = std::move(v);
+                        }
+                        break;
+                    }
+                    case X_SETOWNER: g_owner = pop().integer(); break;
+                    case X_ISSTATICOK: push(Value(code < (int)g_static_ok.size() && g_static_ok[code] != 0), 4); break;
+                    case X_SETSTATIC:
+                        if (code < (int)g_static_ok.size()) g_static_ok[code] = 1;
+                        break;
+                    case X_CHKNULLISH: {
+                        bool nullish = true;
+                        if (g_sp > g_floor) {
+                            const Value& v = g_stack[g_sp - 1];
+                            nullish = v.is_undef() || (v.k == Kind::Ptr && !v.p);
+                        }
+                        push(Value(nullish), 4);
+                        break;
+                    }
+                    case X_PUSHREF: push(Value((double)(int32_t)(word(base + pc + 4) & 0xFFFFFF)), 4); break;
+                    default: break;
+                }
+                pc += t1 == T_INT ? 8 : 4;
+                break;
+            }
+            default:
+                plat::log("bad opcode %02x at %s", op, current_location().c_str());
+                pc = len;
+                break;
+        }
+    }
+    while (g_sp > stack_base) g_stack[--g_sp].release();
+    g_floor = outer_floor;
+    g_where.pop_back();
+    g_depth--;
+    return result;
+}
+
+static Value v_method(Frame& f, Value* a, int n) {
+    if (n < 2) return Value();
+    int fn = fn_of(a[1]);
+    if (fn < 0) return Value();
+    Value bound;
+    if (a[0].is_struct()) {
+        if (a[0].o != &R->global_self) bound = a[0];
+    } else if (a[0].is_num()) {
+        int t = a[0].as_int();
+        Instance* i = t == STATIC ? nullptr : value_target(f, a[0]);
+        if (i && i != &R->global_self) bound = self_value(i);
+    }
+    return Value::method(new_method(fn, bound));
+}
+
+static Value v_this(Frame& f, Value*, int) { return self_value(f.self); }
+static Value v_other(Frame& f, Value*, int) { return self_value(f.other); }
+static Value v_null_object(Frame&, Value*, int) { return Value(); }
+static Value v_try(Frame&, Value*, int) { return Value(); }
+
+static Value v_get_instance(Frame& f, Value* a, int n) {
+    if (n < 1) return Value((double)NOONE);
+    if (a[0].is_struct()) return a[0];
+    Instance* i = value_target(f, a[0]);
+    return self_value(i);
+}
+
+static Value v_new_array(Frame&, Value* a, int n) {
+    Value out = new_array_value(g_owner);
+    auto& items = array_items(out.a);
+    items.assign(a, a + n);
+    return out;
+}
+
+static Value v_new_object(Frame& f, Value* a, int n) {
+    if (n < 1) return Value();
+    int fn = fn_of(a[0]);
+    Instance* s = new_struct();
+    Value out = Value::structure(s);
+    int code = code_of_fn(fn);
+    if (code >= 0) s->proto = static_of(code);
+    Frame g = f;
+    g.other = f.self;
+    g.self = s;
+    call_function(fn, g, a + 1, n - 1);
+    return out;
+}
+
+static Value v_method_get_index(Frame&, Value* a, int n) {
+    if (n < 1 || !a[0].is_method()) return Value();
+    return Value::method(new_method(a[0].m->fn, Value()));
+}
+
+static Value v_method_get_self(Frame&, Value* a, int n) {
+    if (n < 1 || !a[0].is_method()) return Value();
+    return a[0].m->bound;
+}
+
+static Value v_is_method(Frame&, Value* a, int n) { return Value(n > 0 && a[0].is_method()); }
+static Value v_is_struct(Frame&, Value* a, int n) { return Value(n > 0 && a[0].is_struct()); }
+static Value v_is_callable(Frame&, Value* a, int n) { return Value(n > 0 && callable(a[0])); }
+
+static Value v_script_execute(Frame& f, Value* a, int n) {
+    if (n < 1) return Value();
+    return call_value(f, a[0], a + 1, n - 1);
+}
+
+static Value v_script_exists(Frame&, Value* a, int n) { return Value(n > 0 && callable(a[0])); }
+
+static Value v_script_get_name(Frame&, Value* a, int n) {
+    if (n < 1) return Value("");
+    if (a[0].is_method()) return Value(function_name(a[0].m->fn));
+    int s = a[0].as_int();
+    if (s < 0 || s >= (int)g_game->scripts.size()) return Value("<undefined>");
+    return Value(g_game->scripts[s].name);
+}
+
+static void vm_natives(std::vector<Native>& out) {
+    static const Native list[] = {
+        {"method", v_method},
+        {"@@This@@", v_this},
+        {"@@Other@@", v_other},
+        {"@@NullObject@@", v_null_object},
+        {"@@GetInstance@@", v_get_instance},
+        {"@@NewGMLArray@@", v_new_array},
+        {"@@NewGMLObject@@", v_new_object},
+        {"@@try_hook@@", v_try},
+        {"@@try_unhook@@", v_try},
+        {"@@finish_catch@@", v_try},
+        {"method_get_index", v_method_get_index},
+        {"method_get_self", v_method_get_self},
+        {"is_method", v_is_method},
+        {"is_struct", v_is_struct},
+        {"is_callable", v_is_callable},
+        {"script_execute", v_script_execute},
+        {"script_exists", v_script_exists},
+        {"script_get_name", v_script_get_name},
+    };
+    for (const Native& n : list) {
+        auto it = std::find_if(out.begin(), out.end(), [&](const Native& o) { return std::strcmp(o.name, n.name) == 0; });
+        if (it != out.end()) *it = n;
+        else out.push_back(n);
+    }
+}
+
+void log_once(const std::string& msg) {
+    static std::unordered_set<std::string> seen;
+    if (seen.insert(msg).second) plat::log("%s", msg.c_str());
+}
+
+}
