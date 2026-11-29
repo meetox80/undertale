@@ -63,8 +63,36 @@ static Logo render_logo(const std::string& dir, const std::string& file, const c
     return out;
 }
 
-static Logo render_credit(const std::string& dir, const std::string& file) {
+static Logo render_lines(const std::vector<std::string>& lines) {
     Logo out;
+    float k = std::max(1.0f, 1.0f / profile::SCALE);
+    double tw = 0, lh = 0;
+    for (const std::string& line : lines) {
+        tw = std::max(tw, gm::text_width(line, -1, -1));
+        lh = std::max(lh, gm::text_height("A", -1, -1));
+    }
+    out.w = (int)std::ceil(tw * k);
+    out.h = (int)std::ceil(lh * k * lines.size());
+    gm::draw_begin_offscreen();
+    out.surface = gm::surface_create(out.w, out.h);
+    if (out.surface >= 0 && gm::surface_set_target(out.surface)) {
+        gm::draw_clear(0, 0);
+        for (size_t i = 0; i < lines.size(); i++) {
+            gm::draw_text(out.w / 2.0, lh * k * i, lines[i], -1, -1, k, k, 0, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 1);
+        }
+        gm::surface_reset_target();
+        int x0, y0, x1, y1;
+        if (gm::surface_visible_bounds(out.surface, x0, y0, x1, y1)) {
+            out.x = x0;
+            out.y = y0;
+            out.w = x1 - x0;
+            out.h = y1 - y0;
+        }
+    }
+    return out;
+}
+
+static void render_credit(const std::string& dir, const std::string& file, Logo& text, Logo& prompt, double& gap) {
     gm::Game* g = new gm::Game();
     gm::g_game = g;
     if (gm::load_game(*g, dir, file)) {
@@ -79,30 +107,12 @@ static Logo render_credit(const std::string& dir, const std::string& file) {
             gm::g_draw.halign = 1;
             std::vector<std::string> lines = {"MADE BY KOTWICHA"};
             if (PORT_COMMIT[0]) lines.push_back(PORT_COMMIT);
-            float k = std::max(1.0f, 1.0f / profile::SCALE);
-            double tw = 0, lh = 0;
-            for (const std::string& line : lines) {
-                tw = std::max(tw, gm::text_width(line, -1, -1));
-                lh = std::max(lh, gm::text_height(line, -1, -1));
-            }
-            out.w = (int)std::ceil(tw * k);
-            out.h = (int)std::ceil(lh * k * lines.size());
-            gm::draw_begin_offscreen();
-            out.surface = gm::surface_create(out.w, out.h);
-            if (out.surface >= 0 && gm::surface_set_target(out.surface)) {
-                gm::draw_clear(0, 0);
-                for (size_t i = 0; i < lines.size(); i++) {
-                    gm::draw_text(out.w / 2.0, lh * k * i, lines[i], -1, -1, k, k, 0, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 1);
-                }
-                gm::surface_reset_target();
-                int x0, y0, x1, y1;
-                if (gm::surface_visible_bounds(out.surface, x0, y0, x1, y1)) {
-                    out.x = x0;
-                    out.y = y0;
-                    out.w = x1 - x0;
-                    out.h = y1 - y0;
-                }
-            }
+            lines.push_back("");
+            lines.push_back("");
+            lines.push_back("PLEASE REPORT ALL ISSUES ON meetox80/undertale");
+            text = render_lines(lines);
+            prompt = render_lines({"Press any button to continue"});
+            gap = gm::text_height("A", -1, -1) * std::max(1.0f, 1.0f / profile::SCALE) * 2;
             gm::g_draw = gm::DrawState();
         }
         gm::texture_slots_reset();
@@ -110,29 +120,44 @@ static Logo render_credit(const std::string& dir, const std::string& file) {
     gm::close_game(*g);
     delete g;
     gm::g_game = nullptr;
-    return out;
 }
 
+static constexpr uint32_t ANY_BUTTON = BTN_UP | BTN_DOWN | BTN_LEFT | BTN_RIGHT | BTN_OK | BTN_CANCEL | BTN_MENU | BTN_START | BTN_SELECT | BTN_L | BTN_R;
+
 void show_credit(const MenuEntry& entry) {
-    Logo l = render_credit(entry.logo_dir, entry.logo_file);
+    Logo text, prompt;
+    double gap = 0;
+    render_credit(entry.logo_dir, entry.logo_file, text, prompt, gap);
     double start = plat::time_seconds();
     uint64_t frames = 0;
-    for (;;) {
-        bool done = plat::options().fast ? frames >= 300 : plat::time_seconds() - start >= 5.0;
-        if (!plat::running() || done) break;
+    uint32_t prev = ANY_BUTTON;
+    bool pressed = false;
+    while (plat::running()) {
         plat::poll();
+        uint32_t b = plat::buttons() & ANY_BUTTON;
+        bool ready = plat::options().fast ? frames >= 300 : plat::time_seconds() - start >= 5.0;
+        if (ready && (b & ~prev)) pressed = true;
+        if (pressed && b == 0) break;
+        prev = b;
         gfx::begin_frame();
         gfx::set_target(nullptr);
         gfx::reset_scissor();
         gfx::clear(0xFF000000u);
-        if (l.surface >= 0) {
+        if (text.surface >= 0) {
             float sw = (float)gfx::SCREEN_W, sh = (float)gfx::SCREEN_H;
             float px = profile::SCALE < 1 ? profile::SCALE : 1.0f;
-            float fit = std::min(sw * 0.6f / (l.w * px), sh * 0.3f / (l.h * px));
+            float total = (float)(text.h + gap + prompt.h);
+            float fit = std::min(sw * 0.96f / (text.w * px), sh * 0.6f / (total * px));
             float k = (fit >= 1 ? std::floor(fit) : fit) * px;
-            float w = l.w * k, h = l.h * k;
+            float w = text.w * k, h = total * k;
             float x = std::floor((sw - w) / 2), y = std::floor((sh - h) / 2);
-            gm::draw_surface_screen(l.surface, (float)l.x, (float)l.y, (float)(l.x + l.w), (float)(l.y + l.h), x, y, w, h, 0xFFFFFFFFu);
+            gm::draw_surface_screen(text.surface, (float)text.x, (float)text.y, (float)(text.x + text.w), (float)(text.y + text.h), x, y, w, text.h * k,
+                                    0xFFFFFFFFu);
+            if (ready && prompt.surface >= 0) {
+                float pw = prompt.w * k, ph = prompt.h * k;
+                gm::draw_surface_screen(prompt.surface, (float)prompt.x, (float)prompt.y, (float)(prompt.x + prompt.w), (float)(prompt.y + prompt.h),
+                                        std::floor((sw - pw) / 2), std::floor(y + (text.h + gap) * k), pw, ph, 0xFFFFFFFFu);
+            }
         }
         plat::frame_end();
         frames++;
