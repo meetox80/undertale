@@ -211,6 +211,7 @@ struct Runner {
     std::vector<Camera> cameras;
     int gui_w = 0, gui_h = 0;
     int app_w = 0, app_h = 0;
+    double port_w = 0, port_h = 0;
 };
 
 extern Runner* R;
@@ -279,6 +280,7 @@ Layer* layer_by_id(int id);
 Layer* layer_at_depth(double depth, bool create);
 Element* element_by_id(int id);
 int camera_create(double x, double y, double w, double h);
+void update_port_extents();
 Camera* camera_get(int id);
 void cameras_follow();
 void draw_layers();

@@ -549,6 +549,7 @@ static Value v_surface_resize(Frame&, Value* a, int) {
     if (s == application_surface_id()) {
         R->app_w = w;
         R->app_h = h;
+        update_port_extents();
     }
     return Value(surface_resize(s, w, h));
 }

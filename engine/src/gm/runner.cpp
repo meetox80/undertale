@@ -552,6 +552,19 @@ static void drop_room_instances() {
     purge();
 }
 
+void update_port_extents() {
+    double right = 0, bottom = 0;
+    if (R->views_enabled) {
+        for (const ViewState& v : R->views) {
+            if (!v.visible) continue;
+            right = std::max(right, v.px + v.pw);
+            bottom = std::max(bottom, v.py + v.ph);
+        }
+    }
+    R->port_w = right;
+    R->port_h = bottom;
+}
+
 static void enter_room(int index) {
     Game& g = *R->game;
     Room& rm = g.rooms[index];
@@ -571,6 +584,7 @@ static void enter_room(int index) {
             R->views[k] = saved.views[k];
         }
         R->tiles = saved.tiles;
+        update_port_extents();
         if (g.gms2()) {
             std::vector<Layer> keep_layers = R->layers;
             std::vector<Element> keep;
@@ -674,6 +688,7 @@ static void enter_room(int index) {
             c->vspeed = v.vspeed;
         }
     }
+    update_port_extents();
     R->tiles.clear();
     for (const RoomTile& t : rm.tiles) {
         TileState s;

@@ -2284,7 +2284,9 @@ static void draw_frame_layers() {
         tw = app->w;
         th = app->h;
     }
-    double kx = tw / g_game->window_w, ky = th / g_game->window_h;
+    double ew = R->views_enabled && R->port_w > 0 ? R->port_w : g_game->window_w;
+    double eh = R->views_enabled && R->port_h > 0 ? R->port_h : g_game->window_h;
+    double kx = tw / ew, ky = th / eh;
     bool any = false;
     if (R->views_enabled) {
         for (int v = 0; v < 8; v++) {
