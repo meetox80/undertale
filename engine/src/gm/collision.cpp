@@ -391,7 +391,7 @@ void path_step(Instance* i) {
     path_point(i->path, i->path_position, px, py, sp);
     i->path_position += i->path_speed * (sp / 100.0) / (c.total * std::max(1e-9, i->path_scale));
     bool ended = false;
-    if (i->path_position >= 1 || i->path_position <= 0) {
+    if (i->path_speed != 0 && (i->path_position >= 1 || i->path_position <= 0)) {
         ended = true;
         switch (i->path_endaction) {
             case 0:
