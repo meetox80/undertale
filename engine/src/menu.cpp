@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
+
+#include "build_info.h"
 
 #include "core/fs.h"
 #include "gm/draw.h"
@@ -58,6 +61,83 @@ static Logo render_logo(const std::string& dir, const std::string& file, const c
     delete g;
     gm::g_game = nullptr;
     return out;
+}
+
+static Logo render_credit(const std::string& dir, const std::string& file) {
+    Logo out;
+    gm::Game* g = new gm::Game();
+    gm::g_game = g;
+    if (gm::load_game(*g, dir, file)) {
+        const char* face = g->gms2() ? "fnt_mainbig" : "fnt_maintext";
+        int font = -1;
+        for (size_t i = 0; i < g->fonts.size(); i++) {
+            if (g->fonts[i].name == face) font = (int)i;
+        }
+        if (font >= 0) {
+            gm::g_draw = gm::DrawState();
+            gm::g_draw.font = font;
+            gm::g_draw.halign = 1;
+            std::vector<std::string> lines = {"MADE BY KOTWICHA"};
+            if (PORT_COMMIT[0]) lines.push_back(PORT_COMMIT);
+            float k = std::max(1.0f, 1.0f / profile::SCALE);
+            double tw = 0, lh = 0;
+            for (const std::string& line : lines) {
+                tw = std::max(tw, gm::text_width(line, -1, -1));
+                lh = std::max(lh, gm::text_height(line, -1, -1));
+            }
+            out.w = (int)std::ceil(tw * k);
+            out.h = (int)std::ceil(lh * k * lines.size());
+            gm::draw_begin_offscreen();
+            out.surface = gm::surface_create(out.w, out.h);
+            if (out.surface >= 0 && gm::surface_set_target(out.surface)) {
+                gm::draw_clear(0, 0);
+                for (size_t i = 0; i < lines.size(); i++) {
+                    gm::draw_text(out.w / 2.0, lh * k * i, lines[i], -1, -1, k, k, 0, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 1);
+                }
+                gm::surface_reset_target();
+                int x0, y0, x1, y1;
+                if (gm::surface_visible_bounds(out.surface, x0, y0, x1, y1)) {
+                    out.x = x0;
+                    out.y = y0;
+                    out.w = x1 - x0;
+                    out.h = y1 - y0;
+                }
+            }
+            gm::g_draw = gm::DrawState();
+        }
+        gm::texture_slots_reset();
+    }
+    gm::close_game(*g);
+    delete g;
+    gm::g_game = nullptr;
+    return out;
+}
+
+void show_credit(const MenuEntry& entry) {
+    Logo l = render_credit(entry.logo_dir, entry.logo_file);
+    double start = plat::time_seconds();
+    uint64_t frames = 0;
+    for (;;) {
+        bool done = plat::options().fast ? frames >= 300 : plat::time_seconds() - start >= 5.0;
+        if (!plat::running() || done) break;
+        plat::poll();
+        gfx::begin_frame();
+        gfx::set_target(nullptr);
+        gfx::reset_scissor();
+        gfx::clear(0xFF000000u);
+        if (l.surface >= 0) {
+            float sw = (float)gfx::SCREEN_W, sh = (float)gfx::SCREEN_H;
+            float px = profile::SCALE < 1 ? profile::SCALE : 1.0f;
+            float fit = std::min(sw * 0.6f / (l.w * px), sh * 0.3f / (l.h * px));
+            float k = (fit >= 1 ? std::floor(fit) : fit) * px;
+            float w = l.w * k, h = l.h * k;
+            float x = std::floor((sw - w) / 2), y = std::floor((sh - h) / 2);
+            gm::draw_surface_screen(l.surface, (float)l.x, (float)l.y, (float)(l.x + l.w), (float)(l.y + l.h), x, y, w, h, 0xFFFFFFFFu);
+        }
+        plat::frame_end();
+        frames++;
+    }
+    gm::draw_shutdown();
 }
 
 int choose_title(const MenuEntry* entries, int count) {

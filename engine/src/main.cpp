@@ -122,6 +122,11 @@ int main(int argc, char** argv) {
         plat::shutdown();
         return 1;
     }
+    show_credit(entries[0]);
+    if (!plat::running()) {
+        plat::shutdown();
+        return 0;
+    }
     int pick = found[choose_title(entries.data(), (int)entries.size())];
     if (!plat::running()) {
         plat::shutdown();

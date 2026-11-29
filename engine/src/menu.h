@@ -9,4 +9,5 @@ struct MenuEntry {
     const char* logo_sprite;
 };
 
+void show_credit(const MenuEntry& entry);
 int choose_title(const MenuEntry* entries, int count);
