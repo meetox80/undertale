@@ -213,12 +213,26 @@ Texture* texture_rgba(int w, int h, const uint32_t* px) {
     return t;
 }
 
+static bool g_vram_cpu = false;
+
+static bool vram_cpu_access() {
+    const u32 want = MEMPERM_READ | MEMPERM_WRITE;
+    for (u32 addr = OS_VRAM_VADDR; addr < OS_VRAM_VADDR + OS_VRAM_SIZE;) {
+        MemInfo info;
+        PageInfo page;
+        if (R_FAILED(svcQueryMemory(&info, &page, addr))) return false;
+        if (info.state == MEMSTATE_FREE || (info.perm & want) != want || info.size == 0) return false;
+        addr = info.base_addr + info.size;
+    }
+    return true;
+}
+
 static bool setup_target(Texture* t, int w, int h, uint32_t fill) {
     int tw = pow2(w), th = pow2(h);
     if (tw > TEX_LIMIT || th > TEX_LIMIT) return false;
     t->w = w;
     t->h = h;
-    if (C3D_TexInitVRAM(&t->tex, (u16)tw, (u16)th, GPU_RGBA8)) {
+    if (g_vram_cpu && C3D_TexInitVRAM(&t->tex, (u16)tw, (u16)th, GPU_RGBA8)) {
         t->vram = true;
         t->data = (uint32_t*)t->tex.data;
         t->tw = tw;
@@ -445,6 +459,8 @@ void init() {
     C3D_Init(CMDBUF_BYTES);
     g_top = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, C3D_DEPTHTYPE(-1));
     C3D_RenderTargetSetOutput(g_top, GFX_TOP, GFX_LEFT, DISPLAY_FLAGS);
+    g_vram_cpu = vram_cpu_access();
+    if (!g_vram_cpu) plat::log("gfx: vram is not writable here, render targets go in main memory");
     if (!setup_target(&g_screen, SCREEN_W, SCREEN_H, 0x000000FFu)) plat::log("gfx: no memory for the screen");
     Mtx_OrthoTilt(&g_top_proj, 0.0f, 400.0f, 240.0f, 0.0f, -1.0f, 1.0f, true);
     g_dvlb = DVLB_ParseFile((u32*)sprite_shbin, sprite_shbin_size);
