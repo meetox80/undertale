@@ -61,6 +61,8 @@ static s32 g_main_prio = 0x30;
 
 static void apt_hook(APT_HookType hook, void*) {
     if (hook == APTHOOK_ONEXIT) g_running = false;
+    if (hook == APTHOOK_ONSUSPEND || hook == APTHOOK_ONSLEEP) loading::pause(true);
+    if (hook == APTHOOK_ONRESTORE || hook == APTHOOK_ONWAKEUP) loading::pause(false);
 }
 
 size_t heap_limit() { return (size_t)__ctru_heap_size + (size_t)__ctru_linear_heap_size; }
@@ -118,11 +120,13 @@ bool init(int argc, char** argv) {
     log("undertale for 3ds: %s, heap %u KB, linear %u KB", g_new3ds ? "new 3ds" : "old 3ds", (unsigned)(__ctru_heap_size / 1024),
         (unsigned)(__ctru_linear_heap_size / 1024));
     gfx::init();
+    loading::start();
     return true;
 }
 
 void shutdown() {
     audio_out::stop();
+    loading::stop();
     gfx::shutdown();
     if (g_log) std::fclose(g_log);
     g_log = nullptr;
@@ -209,6 +213,7 @@ static void write_shot() {
 
 void frame_end() {
     gfx::end_frame();
+    loading::frame();
     if (testing::shot_due(g_frame)) write_shot();
     g_frame++;
     if (g_opt.max_frames > 0 && g_frame >= (uint64_t)g_opt.max_frames) g_running = false;

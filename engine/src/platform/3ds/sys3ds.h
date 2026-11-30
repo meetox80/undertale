@@ -14,3 +14,12 @@ bool spawn(void (*entry)(void*), void* arg, size_t stack, int prio, bool prefer_
 int main_priority();
 
 }
+
+namespace loading {
+
+void start();
+void stop();
+void frame();
+void pause(bool paused);
+
+}
