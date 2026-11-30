@@ -46,6 +46,7 @@ constexpr int VTX_MAX = (int)(VTX_BYTES / sizeof(Vtx));
 constexpr int CMDBUF_BYTES = 512 << 10;
 constexpr int TEX_LIMIT = 1024;
 constexpr Blend COPY{F_ONE, F_ZERO};
+constexpr float UV_BIAS = 1.0f / 64.0f;
 constexpr u32 DISPLAY_FLAGS = GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
                               GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) |
                               GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO);
@@ -688,7 +689,7 @@ void quad(Texture* tex, float u0, float v0, float u1, float v1, float x0, float 
     if (tex && tex == g_cur) return;
     clamp_uv(tex, smooth, u0, v0);
     clamp_uv(tex, smooth, u1, v1);
-    put_quad(prepare(tex, blend, smooth, 6), x0, y0, x1, y1, u0, v0, u1, v1, color);
+    put_quad(prepare(tex, blend, smooth, 6), x0, y0, x1, y1, u0 + UV_BIAS, v0 + UV_BIAS, u1 + UV_BIAS, v1 + UV_BIAS, color);
 }
 
 void draw(Texture* tex, const Vertex* v, int count, Blend blend, bool smooth) {
@@ -702,7 +703,7 @@ void draw(Texture* tex, const Vertex* v, int count, Blend blend, bool smooth) {
             const Vertex& s = v[done + i];
             float tu = s.u, tv = s.v;
             clamp_uv(tex, smooth, tu, tv);
-            out[i] = {s.x, s.y, tu, tv, s.color};
+            out[i] = {s.x, s.y, tu + UV_BIAS, tv + UV_BIAS, s.color};
         }
         done += n;
     }
