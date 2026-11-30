@@ -33,7 +33,7 @@ struct Particle {
     bool additive = false;
 };
 
-struct Emitter {
+struct PartEmitter {
     bool created = true, zombie = false;
     int type = 0;
     double number = 0;
@@ -48,7 +48,7 @@ struct PartSystem {
     bool auto_update = true, auto_draw = true;
     bool old_to_new = true;
     int element = 0;
-    std::vector<Emitter> emitters;
+    std::vector<PartEmitter> emitters;
 };
 
 static std::vector<PartType> g_types;
@@ -102,7 +102,7 @@ static PartSystem* system_of(const Value& v) {
     return &g_systems[k];
 }
 
-static Emitter* emitter_of(PartSystem* s, const Value& v) {
+static PartEmitter* emitter_of(PartSystem* s, const Value& v) {
     int k = inum(v);
     if (!s || k < 0 || k >= (int)s->emitters.size() || !s->emitters[k].created) return nullptr;
     return &s->emitters[k];
@@ -126,12 +126,12 @@ static Particle make_particle(double x, double y, int type) {
     return p;
 }
 
-static void emit(Emitter& e, double x, double y, int type, int count) {
+static void emit(PartEmitter& e, double x, double y, int type, int count) {
     if (!type_alive(type)) return;
     for (int k = 0; k < count; k++) e.particles.push_back(make_particle(x, y, type));
 }
 
-static void burst(Emitter& e, int type, double number) {
+static void burst(PartEmitter& e, int type, double number) {
     if (number < 0) {
         if ((int)rnd(-number) != 0) return;
         number = 1;
@@ -161,7 +161,7 @@ static void burst(Emitter& e, int type, double number) {
     }
 }
 
-static void handle_life(Emitter& e) {
+static void handle_life(PartEmitter& e) {
     std::vector<Particle>& ps = e.particles;
     size_t keep = 0;
     for (size_t i = 0; i < ps.size(); i++) {
@@ -180,7 +180,7 @@ static void handle_life(Emitter& e) {
     ps.resize(keep);
 }
 
-static void handle_motion(Emitter& e) {
+static void handle_motion(PartEmitter& e) {
     for (Particle& p : e.particles) {
         if (!type_alive(p.type)) continue;
         const PartType& t = g_types[p.type];
@@ -200,7 +200,7 @@ static void handle_motion(Emitter& e) {
     }
 }
 
-static void handle_shape(Emitter& e) {
+static void handle_shape(PartEmitter& e) {
     for (Particle& p : e.particles) {
         if (!type_alive(p.type)) continue;
         const PartType& t = g_types[p.type];
@@ -217,7 +217,7 @@ static void handle_shape(Emitter& e) {
 }
 
 static void update_system(PartSystem& s) {
-    for (Emitter& e : s.emitters) {
+    for (PartEmitter& e : s.emitters) {
         if (!e.created && !e.zombie) continue;
         handle_life(e);
         handle_motion(e);
@@ -237,7 +237,7 @@ static void draw_particle(const Particle& p, uint32_t color, double alpha) {
 
 static void draw_system(PartSystem& s, uint32_t color, double alpha) {
     gfx::Blend base = g_draw.blend;
-    for (const Emitter& e : s.emitters) {
+    for (const PartEmitter& e : s.emitters) {
         size_t n = e.particles.size();
         for (size_t k = 0; k < n; k++) {
             const Particle& p = e.particles[s.old_to_new ? k : n - 1 - k];
@@ -351,13 +351,13 @@ static Value v_part_emitter_create(Frame&, Value* a, int) {
     size_t k = 0;
     while (k < s->emitters.size() && (s->emitters[k].created || s->emitters[k].zombie)) k++;
     if (k == s->emitters.size()) s->emitters.emplace_back();
-    s->emitters[k] = Emitter();
+    s->emitters[k] = PartEmitter();
     return Value((double)k);
 }
 
 static Value v_part_emitter_destroy_all(Frame&, Value* a, int) {
     if (PartSystem* s = system_of(a[0])) {
-        for (Emitter& e : s->emitters) {
+        for (PartEmitter& e : s->emitters) {
             if (!e.created) continue;
             e.created = false;
             e.zombie = true;
@@ -367,7 +367,7 @@ static Value v_part_emitter_destroy_all(Frame&, Value* a, int) {
 }
 
 static Value v_part_emitter_region(Frame&, Value* a, int) {
-    if (Emitter* e = emitter_of(system_of(a[0]), a[1])) {
+    if (PartEmitter* e = emitter_of(system_of(a[0]), a[1])) {
         e->xmin = num(a[2]);
         e->xmax = num(a[3]);
         e->ymin = num(a[4]);
@@ -379,12 +379,12 @@ static Value v_part_emitter_region(Frame&, Value* a, int) {
 }
 
 static Value v_part_emitter_burst(Frame&, Value* a, int) {
-    if (Emitter* e = emitter_of(system_of(a[0]), a[1])) burst(*e, inum(a[2]), num(a[3]));
+    if (PartEmitter* e = emitter_of(system_of(a[0]), a[1])) burst(*e, inum(a[2]), num(a[3]));
     return Value(0.0);
 }
 
 static Value v_part_emitter_stream(Frame&, Value* a, int) {
-    if (Emitter* e = emitter_of(system_of(a[0]), a[1])) {
+    if (PartEmitter* e = emitter_of(system_of(a[0]), a[1])) {
         e->type = inum(a[2]);
         e->number = num(a[3]);
     }

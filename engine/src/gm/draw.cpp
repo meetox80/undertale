@@ -24,7 +24,7 @@ namespace gm {
 
 DrawState g_draw;
 
-struct Slot {
+struct TexSlot {
     gfx::Texture* tex = nullptr;
     float lw = 0, lh = 0;
     bool dynamic = false;
@@ -45,7 +45,7 @@ struct Xform {
     float cx = 0, cy = 0;
 };
 
-static std::vector<Slot> g_slots;
+static std::vector<TexSlot> g_slots;
 static std::vector<Surface> g_surfaces;
 static std::vector<int> g_target_stack;
 static Xform g_xf;
@@ -219,7 +219,7 @@ static void evict(size_t need) {
     while (over_budget(need)) {
         int best = -1;
         for (size_t i = 0; i < g_slots.size(); i++) {
-            Slot& s = g_slots[i];
+            TexSlot& s = g_slots[i];
             if (!s.tex || s.dynamic || s.used == g_frame) continue;
             if (best < 0 || s.used < g_slots[best].used) best = (int)i;
         }
@@ -238,7 +238,7 @@ static size_t evict_lru(size_t need) {
     while (freed < need) {
         int best = -1;
         for (size_t i = 0; i < g_slots.size(); i++) {
-            Slot& s = g_slots[i];
+            TexSlot& s = g_slots[i];
             if (!s.tex || s.dynamic || s.used == g_frame) continue;
             if (best < 0 || s.used < g_slots[best].used) best = (int)i;
         }
@@ -263,7 +263,7 @@ static void out_of_texture_memory(int page, size_t need) {
 TextureStats texture_stats() {
     TextureStats s;
     s.bytes = g_tex_bytes;
-    for (const Slot& sl : g_slots) {
+    for (const TexSlot& sl : g_slots) {
         if (sl.tex && !sl.dynamic) s.resident++;
     }
     s.loads = g_stat_loads;
@@ -274,7 +274,7 @@ TextureStats texture_stats() {
 }
 
 void texture_page_drop_all() {
-    for (Slot& s : g_slots) {
+    for (TexSlot& s : g_slots) {
         if (s.tex && !s.dynamic) {
             g_tex_bytes -= gfx::texture_bytes(s.tex);
             drop(s.tex);
@@ -286,7 +286,7 @@ void texture_page_drop_all() {
 void texture_cache_trim() { evict(0); }
 
 void texture_slots_reset() {
-    for (Slot& s : g_slots) {
+    for (TexSlot& s : g_slots) {
         if (s.tex) {
             g_tex_bytes -= std::min(g_tex_bytes, gfx::texture_bytes(s.tex));
             drop(s.tex);
@@ -360,7 +360,7 @@ static gfx::Texture* load_page(int index) {
     return t;
 }
 
-static Slot* slot(int page) {
+static TexSlot* slot(int page) {
     if (g_slots.size() < g_game->pages.size()) {
         size_t old = g_slots.size();
         g_slots.resize(g_game->pages.size());
@@ -370,7 +370,7 @@ static Slot* slot(int page) {
         }
     }
     if (page < 0 || page >= (int)g_slots.size()) return nullptr;
-    Slot& s = g_slots[page];
+    TexSlot& s = g_slots[page];
     if (!s.tex && !s.dynamic) {
         double t0 = plat::time_seconds();
         s.tex = load_page(page);
@@ -411,7 +411,7 @@ static int add_dynamic_page(gfx::Texture* t, float lw, float lh) {
             return (int)i;
         }
     }
-    Slot s;
+    TexSlot s;
     s.tex = t;
     s.lw = lw;
     s.lh = lh;
@@ -960,7 +960,7 @@ static void put_quad(gfx::Texture* tex, float u0, float v0, float u1, float v1, 
     put(tex, q, 6, smooth);
 }
 
-static void textured(Slot* s, float u0, float v0, float u1, float v1, float lx0, float ly0, float lx1, float ly1, double x, double y, double xs,
+static void textured(TexSlot* s, float u0, float v0, float u1, float v1, float lx0, float ly0, float lx1, float ly1, double x, double y, double xs,
                      double ys, double angle, uint32_t color) {
     float pu = (float)gfx::texture_width(s->tex) / s->lw, pv = (float)gfx::texture_height(s->tex) / s->lh;
     u0 *= pu;
@@ -1001,7 +1001,7 @@ static void draw_region(const TexItem* t, float ix0, float iy0, float ix1, float
                         double xs, double ys, double angle, uint32_t color) {
     if (ix1 <= ix0 || iy1 <= iy0) return;
     if (t->page >= 0) {
-        Slot* s = slot(t->page);
+        TexSlot* s = slot(t->page);
         if (s) textured(s, t->sx + ix0, t->sy + iy0, t->sx + ix1, t->sy + iy1, lx0, ly0, lx1, ly1, x, y, xs, ys, angle, color);
         return;
     }
@@ -1012,7 +1012,7 @@ static void draw_region(const TexItem* t, float ix0, float iy0, float ix1, float
         float a0 = std::max(ix0, (float)p.x), b0 = std::max(iy0, (float)p.y);
         float a1 = std::min(ix1, (float)(p.x + p.w)), b1 = std::min(iy1, (float)(p.y + p.h));
         if (a1 <= a0 || b1 <= b0) continue;
-        Slot* s = slot(p.page);
+        TexSlot* s = slot(p.page);
         if (!s) continue;
         textured(s, p.sx + (a0 - p.x), p.sy + (b0 - p.y), p.sx + (a1 - p.x), p.sy + (b1 - p.y), lx0 + (a0 - ix0) * kx, ly0 + (b0 - iy0) * ky,
                  lx0 + (a1 - ix0) * kx, ly0 + (b1 - iy0) * ky, x, y, xs, ys, angle, color);
@@ -1631,7 +1631,7 @@ void surface_reset_target() {
 void draw_surface(int id, double x, double y, double xs, double ys, double angle, uint32_t color, double alpha) {
     Surface* s = surf(id);
     if (!s) return;
-    Slot tmp;
+    TexSlot tmp;
     tmp.tex = s->tex;
     tmp.lw = (float)s->w;
     tmp.lh = (float)s->h;
@@ -1680,7 +1680,7 @@ void draw_begin_offscreen() {
 void draw_surface_part(int id, double l, double t, double w, double h, double x, double y, double xs, double ys, uint32_t color, double alpha) {
     Surface* s = surf(id);
     if (!s) return;
-    Slot tmp;
+    TexSlot tmp;
     tmp.tex = s->tex;
     tmp.lw = (float)s->w;
     tmp.lh = (float)s->h;
@@ -1800,7 +1800,7 @@ bool sprite_replace_file(int sprite, const std::string& path, int frames, bool r
 
 static gfx::Texture* texture_of(int h) {
     if ((h & ~TEX_INDEX) == TEX_PAGE) {
-        Slot* s = slot(h & TEX_INDEX);
+        TexSlot* s = slot(h & TEX_INDEX);
         return s ? s->tex : nullptr;
     }
     if ((h & ~TEX_INDEX) == TEX_SURF) {
@@ -1924,7 +1924,7 @@ void draw_sprite_quad(int sprite, int frame, double l, double t, double w, doubl
     double kx = it->tw ? (double)it->sw / it->tw : 1, ky = it->th ? (double)it->sh / it->th : 1;
     double ix0 = (x0 - it->tx) * kx, iy0 = (y0 - it->ty) * ky, ix1 = (x1 - it->tx) * kx, iy1 = (y1 - it->ty) * ky;
     auto piece = [&](int page, double a0, double b0, double a1, double b1, double ox, double oy) {
-        Slot* s = slot(page);
+        TexSlot* s = slot(page);
         if (!s || a1 <= a0 || b1 <= b0) return;
         float pu = (float)gfx::texture_width(s->tex) / s->lw, pv = (float)gfx::texture_height(s->tex) / s->lh;
         double fx0 = (it->tx + a0 / kx - l) / w, fx1 = (it->tx + a1 / kx - l) / w;
