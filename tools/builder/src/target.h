@@ -13,6 +13,7 @@ typedef struct {
     int max_tex;
     TexLayout layout;
     int palette;
+    double min_scale;
 } Target;
 
 extern const Target* g_target;

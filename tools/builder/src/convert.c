@@ -137,7 +137,7 @@ int convert_win(const char* path, Buf* out, double* scale_out, int jobs) {
     }
     double scale = g_target->screen_scale * win_view_ratio(&w);
     if (scale > 1) scale = 1;
-    if (scale < 0.5) scale = 0.5;
+    if (scale < g_target->min_scale) scale = g_target->min_scale;
     Atlas a;
     atlas_build(&w, scale, &a, jobs);
     patch_items(&w, &a);
