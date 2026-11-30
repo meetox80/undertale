@@ -435,16 +435,13 @@ void unlock() { LightLock_Unlock(&g_lock); }
 
 }
 
-constexpr size_t LARGE_BLOCK = 64 * 1024;
-
 static void* try_alloc(size_t size) {
-    void* p = nullptr;
-    if (size >= LARGE_BLOCK) {
-        p = gfx::arena_try_alloc(size);
-        if (!p) p = std::malloc(size);
-    } else {
-        p = std::malloc(size);
-        if (!p) p = gfx::arena_try_alloc(size);
+    void* p = std::malloc(size);
+    if (p) return p;
+    p = gfx::arena_try_alloc(size);
+    if (p) {
+        plat::g_linear_fallback += size;
+        plat::log("memory: heap full, %u KB went to linear memory (%u KB so far)", (unsigned)(size >> 10), (unsigned)(plat::g_linear_fallback >> 10));
     }
     return p;
 }
