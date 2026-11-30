@@ -26,7 +26,7 @@ static Logo render_logo(const std::string& dir, const std::string& file, const c
     Logo out;
     gm::Game* g = new gm::Game();
     gm::g_game = g;
-    if (gm::load_game(*g, dir, file)) {
+    if (gm::load_game(*g, dir, file, true)) {
         int s = find_sprite(*g, sprite);
         if (s >= 0) {
             const gm::Sprite& sp = g->sprites[s];
@@ -95,7 +95,7 @@ static Logo render_lines(const std::vector<std::string>& lines) {
 static void render_credit(const std::string& dir, const std::string& file, Logo& text, Logo& prompt, double& gap) {
     gm::Game* g = new gm::Game();
     gm::g_game = g;
-    if (gm::load_game(*g, dir, file)) {
+    if (gm::load_game(*g, dir, file, true)) {
         const char* face = g->gms2() ? "fnt_mainbig" : "fnt_maintext";
         int font = -1;
         for (size_t i = 0; i < g->fonts.size(); i++) {

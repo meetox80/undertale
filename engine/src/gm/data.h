@@ -325,7 +325,7 @@ struct Game {
 
 extern Game* g_game;
 
-bool load_game(Game& g, const std::string& dir, const std::string& file);
+bool load_game(Game& g, const std::string& dir, const std::string& file, bool assets_only = false);
 void close_game(Game& g);
 bool load_room(Game& g, Room& r);
 void unload_room(Room& r);

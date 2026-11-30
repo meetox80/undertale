@@ -571,7 +571,16 @@ static void load_glob(Loader& L, Chunk& c) {
     for (uint32_t i = 0; i < n; i++) L.g.global_init.push_back(c.i32(c.base + 4 + i * 4));
 }
 
-bool load_game(Game& g, const std::string& dir, const std::string& file) {
+static void keep_strings(Loader& L) {
+    Game& g = L.g;
+    g.strings_base = L.strg.base;
+    std::vector<uint32_t> sp = L.strg.list(L.strg.base);
+    g.strings.reserve(sp.size());
+    for (uint32_t p : sp) g.strings.push_back((uint32_t)(p - L.strg.base));
+    g.strings_blob.swap(L.strg.d);
+}
+
+bool load_game(Game& g, const std::string& dir, const std::string& file, bool assets_only) {
     g.dir = dir;
     g.file = file;
     g.stream = fs::open(dir.empty() ? file : dir + "/" + file);
@@ -608,9 +617,16 @@ bool load_game(Game& g, const std::string& dir, const std::string& file) {
     if (L.chunk("TPAG", c)) load_tpag(L, c);
     if (L.chunk("SPRT", c)) load_sprt(L, c);
     if (L.chunk("BGND", c)) load_bgnd(L, c);
+    if (L.chunk("FONT", c, true)) load_font(L, c);
+    if (assets_only) {
+        if (L.chunk("PTEX", c)) load_ptex(L, c);
+        if (L.chunk("PSPL", c)) load_pspl(L, c);
+        else if (L.chunk("TXTR", c)) load_txtr(L, c);
+        keep_strings(L);
+        return true;
+    }
     if (L.chunk("PATH", c)) load_path(L, c);
     if (L.chunk("SCPT", c)) load_scpt(L, c);
-    if (L.chunk("FONT", c, true)) load_font(L, c);
     if (L.chunk("OBJT", c)) load_objt(L, c);
     if (L.chunk("ROOM", c)) load_room_list(L, c);
     if (L.chunk("SOND", c)) load_sond(L, c);
@@ -634,11 +650,7 @@ bool load_game(Game& g, const std::string& dir, const std::string& file) {
         g.func_base = f.base;
         g.func.swap(f.d);
     }
-    g.strings_base = L.strg.base;
-    std::vector<uint32_t> sp = L.strg.list(L.strg.base);
-    g.strings.reserve(sp.size());
-    for (uint32_t p : sp) g.strings.push_back((uint32_t)(p - L.strg.base));
-    g.strings_blob.swap(L.strg.d);
+    keep_strings(L);
     apply_console_ui(g);
     return true;
 }
