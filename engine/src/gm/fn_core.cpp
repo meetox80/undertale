@@ -350,6 +350,13 @@ static Value v_os_get_region(Frame&, Value*, int) { return Value("US"); }
 static Value v_zero(Frame&, Value*, int) { return Value(0.0); }
 static Value v_minus_one(Frame&, Value*, int) { return Value(-1.0); }
 static Value v_false(Frame&, Value*, int) { return Value(false); }
+
+static Value v_window_get_fullscreen(Frame&, Value*, int) { return Value(plat::fullscreen()); }
+
+static Value v_window_set_fullscreen(Frame&, Value* a, int n) {
+    if (n > 0) plat::set_fullscreen(a[0].truthy());
+    return Value(0.0);
+}
 static Value v_window_width(Frame&, Value*, int) { return Value((double)g_game->window_w); }
 static Value v_window_height(Frame&, Value*, int) { return Value((double)g_game->window_h); }
 
@@ -449,8 +456,8 @@ void add_core(std::vector<Native>& out) {
         {"os_get_language", v_os_get_language},
         {"os_get_region", v_os_get_region},
         {"os_is_paused", v_false},
-        {"window_get_fullscreen", v_false},
-        {"window_set_fullscreen", v_zero},
+        {"window_get_fullscreen", v_window_get_fullscreen},
+        {"window_set_fullscreen", v_window_set_fullscreen},
         {"window_set_caption", v_zero},
         {"window_set_position", v_zero},
         {"window_set_size", v_zero},

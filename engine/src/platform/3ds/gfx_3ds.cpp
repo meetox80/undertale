@@ -559,12 +559,15 @@ static void present() {
     apply_blend(COPY);
     set_env(Env::Tex);
     Texture* s = &g_screen;
-    C3D_TexSetFilter(&s->tex, GPU_NEAREST, GPU_NEAREST);
+    bool stretch = plat::fullscreen() && profile::OFFSET_X > 0;
+    GPU_TEXTURE_FILTER_PARAM filter = stretch ? GPU_LINEAR : GPU_NEAREST;
+    C3D_TexSetFilter(&s->tex, filter, filter);
     C3D_TexSetWrap(&s->tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
     C3D_TexBind(0, &s->tex);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, g_loc_scale, 1.0f / s->tw, 1.0f / s->th, 1.0f, 1.0f);
     Vtx* v = g_vtx + g_vtx_used;
-    put_quad(v, 0, 0, (float)SCREEN_W, (float)SCREEN_H, 0, 0, (float)SCREEN_W, (float)SCREEN_H, 0xFFFFFFFFu);
+    float u0 = stretch ? (float)profile::OFFSET_X : 0.0f, u1 = stretch ? (float)(SCREEN_W - profile::OFFSET_X) : (float)SCREEN_W;
+    put_quad(v, 0, 0, (float)SCREEN_W, (float)SCREEN_H, u0, 0, u1, (float)SCREEN_H, 0xFFFFFFFFu);
     C3D_DrawArrays(GPU_TRIANGLES, g_vtx_used, 6);
     g_vtx_used += 6;
     g_batch_start = g_vtx_used;
