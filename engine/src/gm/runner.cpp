@@ -118,14 +118,51 @@ static void run_event(const EventRef* r, Instance* inst, Instance* other, int ty
     g_context.pop_back();
 }
 
+static FrameProfile g_prof;
+static int g_prof_depth = 0;
+
+FrameProfile frame_profile_take() {
+    FrameProfile p = g_prof;
+    g_prof = FrameProfile();
+    return p;
+}
+
+const char* prof_phase_name(int phase) {
+    static const char* const NAMES[PROF_COUNT] = {"begin step", "alarms", "step", "movement+collision", "end step", "world", "draw", "cleanup", "room change"};
+    return phase >= 0 && phase < PROF_COUNT ? NAMES[phase] : "?";
+}
+
+std::string prof_object_name(int object) {
+    if (!R || object < 0 || object >= (int)R->game->objects.size()) return "-";
+    return R->game->objects[object].name;
+}
+
+std::string prof_room_name() {
+    if (!R || R->room < 0 || R->room >= (int)R->game->rooms.size()) return "-";
+    return R->game->rooms[R->room].name;
+}
+
 void perform_event(Instance* inst, Instance* other, int type, int sub) {
     if (!inst || inst->dead) return;
     const EventRef* r = lookup(inst->object, type, sub);
+    bool top = g_prof_depth == 0;
+    double t0 = top ? plat::time_seconds() : 0;
+    g_prof_depth++;
     if (!r) {
         if (type == EV_DRAW && sub == 0) draw_self(inst);
-        return;
+    } else {
+        run_event(r, inst, other ? other : inst, type);
     }
-    run_event(r, inst, other ? other : inst, type);
+    g_prof_depth--;
+    if (top) {
+        double dt = plat::time_seconds() - t0;
+        if (dt > g_prof.worst_event) {
+            g_prof.worst_event = dt;
+            g_prof.worst_object = inst->object;
+            g_prof.worst_type = type;
+            g_prof.worst_sub = sub;
+        }
+    }
 }
 
 bool perform_event_object(Instance* inst, Instance* other, int object, int type, int sub) {
@@ -898,6 +935,13 @@ static void announce_gamepad() {
 }
 
 static void step() {
+    double t = plat::time_seconds();
+    auto lap = [&](int phase) {
+        double now = plat::time_seconds();
+        g_prof.phase[phase] += now - t;
+        t = now;
+    };
+    g_prof.steps++;
     time_sources_step();
     for (Instance* i : R->insts) {
         if (i->dead || !i->active) continue;
@@ -908,18 +952,23 @@ static void step() {
     crumb::phase("step: begin");
     dispatch(EV_STEP, 1);
     for (int group; (group = sound_group_event()) >= 0;) audio_group_loaded(group);
+    lap(PROF_BEGIN);
     crumb::phase("step: alarms");
     alarms();
     keyboard_events();
+    lap(PROF_ALARMS);
     crumb::phase("step");
     dispatch(EV_STEP, 0);
+    lap(PROF_STEP);
     crumb::phase("step: movement");
     move_instances();
     boundary_events();
     crumb::phase("step: collisions");
     collision_events();
+    lap(PROF_MOVE);
     crumb::phase("step: end");
     dispatch(EV_STEP, 2);
+    lap(PROF_END);
     crumb::phase("step: particles");
     particles_step();
     scroll_backgrounds();
@@ -929,11 +978,14 @@ static void step() {
     } else {
         follow_views();
     }
+    lap(PROF_WORLD);
     crumb::phase("draw");
     draw_frame();
+    lap(PROF_DRAW);
     crumb::phase("step: cleanup");
     animate();
     purge();
+    lap(PROF_CLEANUP);
     R->steps++;
 }
 
@@ -1025,7 +1077,9 @@ void run_game() {
                 start();
             } else if (R->next_room >= 0) {
                 crumb::phase("room: change");
+                double t0 = plat::time_seconds();
                 change_room();
+                g_prof.phase[PROF_ROOM] += plat::time_seconds() - t0;
             }
             if (acc > 4) acc = 0;
         }

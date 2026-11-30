@@ -4,6 +4,7 @@
 #include "../common/testing.h"
 #include "../crumb.h"
 #include "../../gm/draw.h"
+#include "../../gm/runtime.h"
 #include "build_info.h"
 #include "sys3ds.h"
 
@@ -284,8 +285,11 @@ static void log_stats(double now) {
     g_worst_frame = 0;
 }
 
+static double g_last_present = 0;
+
 static void frame_stats() {
     double now = time_seconds();
+    gm::FrameProfile prof = gm::frame_profile_take();
     double dt = now - g_last_frame_at;
     g_last_frame_at = now;
     g_worst_frame = std::max(g_worst_frame, dt);
@@ -294,6 +298,14 @@ static void frame_stats() {
         log("slow frame: %d ms, %llu page loads (%llu KB), %llu evictions, %llu failures", (int)(dt * 1000), (unsigned long long)(t.loads - g_frame_tex.loads),
             (unsigned long long)((t.load_bytes - g_frame_tex.load_bytes) >> 10), (unsigned long long)(t.evictions - g_frame_tex.evictions),
             (unsigned long long)(t.failures - g_frame_tex.failures));
+        char phases[256];
+        int n = 0;
+        for (int i = 0; i < gm::PROF_COUNT && n < (int)sizeof(phases); i++) {
+            if (prof.phase[i] >= 0.001) n += std::snprintf(phases + n, sizeof(phases) - n, "%s%s %d", n ? ", " : "", gm::prof_phase_name(i), (int)(prof.phase[i] * 1000));
+        }
+        if (!n) std::snprintf(phases, sizeof(phases), "none");
+        log("slow frame in %s: %d steps, %s ms, gpu+present %d ms; slowest event %d ms in %s (type %d sub %d)", gm::prof_room_name().c_str(), prof.steps, phases,
+            (int)(g_last_present * 1000), (int)(prof.worst_event * 1000), gm::prof_object_name(prof.worst_object).c_str(), prof.worst_type, prof.worst_sub);
     }
     g_frame_tex = t;
     if (now - g_stats_at >= STATS_EVERY) log_stats(now);
@@ -303,7 +315,8 @@ void frame_end() {
     crumb::phase("present");
     double present_at = time_seconds();
     gfx::end_frame();
-    g_worst_present = std::max(g_worst_present, time_seconds() - present_at);
+    g_last_present = time_seconds() - present_at;
+    g_worst_present = std::max(g_worst_present, g_last_present);
     crumb::phase("frame end");
     frame_stats();
     loading::frame();

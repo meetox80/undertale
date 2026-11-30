@@ -293,6 +293,20 @@ void shutdown_game();
 void goto_room(int room);
 void game_restart();
 void run_game();
+
+enum ProfPhase { PROF_BEGIN, PROF_ALARMS, PROF_STEP, PROF_MOVE, PROF_END, PROF_WORLD, PROF_DRAW, PROF_CLEANUP, PROF_ROOM, PROF_COUNT };
+struct FrameProfile {
+    double phase[PROF_COUNT] = {};
+    int steps = 0;
+    double worst_event = 0;
+    int worst_object = -1;
+    int worst_type = -1;
+    int worst_sub = -1;
+};
+FrameProfile frame_profile_take();
+const char* prof_phase_name(int phase);
+std::string prof_object_name(int object);
+std::string prof_room_name();
 bool boot(Game& g);
 
 void instance_activate_all();
