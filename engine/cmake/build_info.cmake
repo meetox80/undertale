@@ -3,7 +3,7 @@ execute_process(COMMAND git rev-parse --short=7 HEAD WORKING_DIRECTORY "${CMAKE_
 if(NOT git_rc EQUAL 0)
   set(commit "")
 endif()
-set(content "#pragma once\n#define PORT_VERSION \"1.0.1-beta.1\"\n#define PORT_COMMIT \"${commit}\"\n")
+set(content "#pragma once\n#define PORT_VERSION \"1.0.1-beta.2\"\n#define PORT_COMMIT \"${commit}\"\n")
 set(old "")
 if(EXISTS "${OUT}")
   file(READ "${OUT}" old)
