@@ -520,6 +520,7 @@ uint32_t audio_starved() { return audio_out::g_starved; }
 }
 
 static void* try_alloc(size_t size) {
+    if (size > (size_t)PTRDIFF_MAX) return nullptr;
     void* p = std::malloc(size);
     if (p) return p;
     p = gfx::arena_try_alloc(size);
