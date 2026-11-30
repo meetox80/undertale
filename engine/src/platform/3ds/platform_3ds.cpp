@@ -186,6 +186,13 @@ void poll() {
     if (!aptMainLoop()) g_running = false;
     hidScanInput();
     u32 k = hidKeysHeld();
+    if (k & KEY_TOUCH) {
+        touchPosition tp;
+        hidTouchRead(&tp);
+        set_touch(true, tp.px, tp.py);
+    } else {
+        set_touch(false, 0, 0);
+    }
     uint32_t b = 0;
     if (k & KEY_DUP) b |= BTN_UP;
     if (k & KEY_DDOWN) b |= BTN_DOWN;

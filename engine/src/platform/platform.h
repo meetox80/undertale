@@ -74,6 +74,8 @@ void sleep_ms(int ms);
 
 void set_fullscreen(bool on);
 bool fullscreen();
+void set_touch(bool down, int x, int y);
+bool touch(int& x, int& y);
 
 void progress_span(float lo, float hi);
 void progress_set(float fraction);

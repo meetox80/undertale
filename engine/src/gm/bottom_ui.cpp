@@ -7,6 +7,7 @@
 
 #include "data.h"
 #include "draw.h"
+#include "input.h"
 #include "runtime.h"
 #include "value.h"
 #include "../platform/platform.h"
@@ -43,6 +44,22 @@ int g_surface = -1;
 int g_capture = -1;
 bool g_captured = false;
 bool g_active = false;
+bool g_native = false;
+
+struct Rect {
+    double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    bool hit(int x, int y) const { return x >= x0 && x < x1 && y >= y0 && y < y1; }
+};
+
+Rect g_tab_rect[5];
+bool g_tab_valid[5];
+
+enum class Goal { None, Tab, Back, Choice, Item, Config };
+Goal g_goal = Goal::None;
+int g_goal_target = 0;
+int g_goal_presses = 0;
+bool g_goal_gap = false;
+bool g_touch_prev = false;
 std::unordered_map<std::string, std::string> g_lang_cache;
 std::string g_lang_cached_for;
 
@@ -188,10 +205,13 @@ void draw_tabs(Instance* dc, int menuno, const std::string& caption) {
         if (spr >= 0 && spr < (int)R->game->sprites.size()) total += R->game->sprites[spr].w * 2;
     }
     double gap = std::floor((W - total) / 5), x = gap;
+    for (bool& v : g_tab_valid) v = false;
     for (int i : TABS) {
         int spr = inst_at(dc, g_ids.msprite, i).as_int();
         if (spr < 0 || spr >= (int)R->game->sprites.size()) continue;
         const Sprite& sp = R->game->sprites[spr];
+        g_tab_rect[i] = {x - gap / 2, 0, x + sp.w * 2 + gap / 2, 40};
+        g_tab_valid[i] = true;
         int frame = sel == i ? 0 : 1;
         if (menuno - 1 == i) frame = 2;
         draw_sprite(spr, frame, x + sp.ox * 2, 2 + sp.oy * 2, 2, 2, 0, WHITE, 1);
@@ -344,7 +364,18 @@ bool native_layout(Instance* dc) {
     return g_ids.msprite >= 0 && inst_at(dc, g_ids.msprite, 0).as_int() >= 0;
 }
 
+void captured_tabs() {
+    static const int TABS[] = {0, 1, 3, 4};
+    for (bool& v : g_tab_valid) v = false;
+    for (int k = 0; k < 4; k++) {
+        double x = 50 + k * 50;
+        g_tab_rect[TABS[k]] = {x, 0, x + 50, 36};
+        g_tab_valid[TABS[k]] = true;
+    }
+}
+
 void render_captured(Instance* dc) {
+    captured_tabs();
     draw_clear(BLACK, 1);
     draw_surface_part(g_capture, 0, 0, 640, 422, 0, 0, 0.5, 0.5, 0xFFFFFF, 1);
     draw_party_line(dc);
@@ -364,6 +395,141 @@ void render(Instance* dc, int menuno) {
 
 }
 
+namespace {
+
+constexpr double LIST_TOP = BOX_TOP + 32;
+
+double list_row_h() { return std::floor((BOX_BOTTOM - 8 - LIST_TOP) / 6); }
+
+double config_row_h() { return std::floor((BOX_BOTTOM - 6 - (BOX_TOP + 8)) / 7); }
+
+void press(uint32_t button) {
+    input_inject(button);
+    g_goal_presses++;
+    g_goal_gap = true;
+}
+
+void set_goal(Goal g, int target) {
+    g_goal = g;
+    g_goal_target = target;
+    g_goal_presses = 0;
+    g_goal_gap = false;
+}
+
+void on_tap(int x, int y, int menuno) {
+    for (int i = 0; i < 5; i++) {
+        if (!g_tab_valid[i] || !g_tab_rect[i].hit(x, y)) continue;
+        set_goal(menuno - 1 == i ? Goal::Back : Goal::Tab, i);
+        return;
+    }
+    if (!g_native) return;
+    if (menuno == 1) {
+        for (int i = 0; i < 3; i++) {
+            Rect r{40.0 + i * 96 - 16, BOX_TOP + 4, 40.0 + i * 96 + 84, BOX_TOP + 28};
+            if (r.hit(x, y)) {
+                set_goal(Goal::Choice, i);
+                return;
+            }
+        }
+        double lh = list_row_h();
+        for (int i = 0; i < 12; i++) {
+            double cx = 28 + (i % 2) * 148, cy = LIST_TOP + (i / 2) * lh;
+            Rect r{cx - 18, cy - 2, cx + 130, cy + lh - 2};
+            if (r.hit(x, y)) {
+                set_goal(Goal::Item, i);
+                return;
+            }
+        }
+    }
+    if (menuno == 5) {
+        double lh = config_row_h(), top = BOX_TOP + 8;
+        for (int i = 0; i < 7; i++) {
+            Rect r{4, top + i * lh - 2, W - 4, top + (i + 1) * lh - 2};
+            if (r.hit(x, y)) {
+                set_goal(Goal::Config, i);
+                return;
+            }
+        }
+    }
+}
+
+void run_goal(int menuno) {
+    if (g_goal == Goal::None) return;
+    if (g_goal_gap) {
+        g_goal_gap = false;
+        return;
+    }
+    if (g_goal_presses > 24) {
+        g_goal = Goal::None;
+        return;
+    }
+    int submenu = (int)global_num(g_ids.submenu);
+    auto coord = [&](int i) { return global_at(g_ids.submenucoord, i).as_int(); };
+    switch (g_goal) {
+        case Goal::Tab: {
+            int cur = global_at(g_ids.menucoord, 0).as_int();
+            if (menuno != 0) press(BTN_CANCEL);
+            else if (cur != g_goal_target) press(g_goal_target > cur ? BTN_RIGHT : BTN_LEFT);
+            else {
+                press(BTN_OK);
+                g_goal = Goal::None;
+            }
+            break;
+        }
+        case Goal::Back:
+            if (menuno != 0) press(BTN_CANCEL);
+            else g_goal = Goal::None;
+            break;
+        case Goal::Choice:
+        case Goal::Item: {
+            if (menuno != 1) {
+                g_goal = Goal::None;
+                break;
+            }
+            int choice = g_goal == Goal::Choice ? g_goal_target : 0;
+            if (g_goal == Goal::Choice && submenu > 1) {
+                press(BTN_CANCEL);
+            } else if (submenu == 1) {
+                int cur = coord(1);
+                if (cur != choice) press(choice > cur ? BTN_RIGHT : BTN_LEFT);
+                else {
+                    press(BTN_OK);
+                    if (g_goal == Goal::Choice) g_goal = Goal::None;
+                }
+            } else if (submenu >= 2 && submenu <= 4) {
+                int cur = coord(2), t = g_goal_target;
+                if (cur == t) {
+                    press(BTN_OK);
+                    g_goal = Goal::None;
+                } else if (t / 2 != cur / 2) {
+                    press(t / 2 > cur / 2 ? BTN_DOWN : BTN_UP);
+                } else {
+                    press(t % 2 > cur % 2 ? BTN_RIGHT : BTN_LEFT);
+                }
+            } else {
+                g_goal = Goal::None;
+            }
+            break;
+        }
+        case Goal::Config: {
+            if (menuno != 5 || submenu != 30) {
+                g_goal = Goal::None;
+                break;
+            }
+            int cur = coord(30);
+            if (cur != g_goal_target) press(g_goal_target > cur ? BTN_DOWN : BTN_UP);
+            else {
+                press(BTN_OK);
+                g_goal = Goal::None;
+            }
+            break;
+        }
+        default: g_goal = Goal::None;
+    }
+}
+
+}
+
 void bottom_ui_reset() {
     g_active = false;
     g_surface = -1;
@@ -377,7 +543,12 @@ void bottom_ui_step() {
     if (g_ids.darkctl < 0 || g_ids.interact < 0) return;
     Instance* dc = first_of(g_ids.darkctl);
     if (!dc) return;
-    if ((int)global_num(g_ids.interact) != 5) return;
+    if ((int)global_num(g_ids.interact) != 5) {
+        g_goal = Goal::None;
+        int tx, ty;
+        g_touch_prev = plat::touch(tx, ty);
+        return;
+    }
     int menuno = (int)global_num(g_ids.menuno);
     if (!surface_exists(g_surface)) g_surface = surface_create_scaled(W, H, 1.0f);
     if (g_surface < 0) return;
@@ -388,12 +559,18 @@ void bottom_ui_step() {
         return;
     }
     bool captured = g_captured && surface_exists(g_capture);
-    if (captured && (menuno == 2 || menuno == 4 || !native_layout(dc))) render_captured(dc);
-    else render(dc, menuno);
+    g_native = !(captured && (menuno == 2 || menuno == 4 || !native_layout(dc)));
+    if (g_native) render(dc, menuno);
+    else render_captured(dc);
     surface_reset_target();
     g_draw = saved;
     g_active = true;
     g_captured = false;
+    int tx = 0, ty = 0;
+    bool down = plat::touch(tx, ty);
+    if (down && !g_touch_prev) on_tap(tx, ty, menuno);
+    g_touch_prev = down;
+    run_goal(menuno);
 }
 
 bool bottom_ui_redirect_begin(Instance* inst) {

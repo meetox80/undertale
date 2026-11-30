@@ -1,8 +1,11 @@
 #pragma once
 
+#include <cstdint>
+
 namespace gm {
 
 void input_frame();
+void input_inject(uint32_t buttons);
 void input_update();
 bool key_down(int k);
 bool key_pressed(int k);

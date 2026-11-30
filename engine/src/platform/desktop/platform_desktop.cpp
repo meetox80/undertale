@@ -134,6 +134,9 @@ void poll() {
         }
     }
     b |= testing::buttons(g_frame);
+    int tx = 0, ty = 0;
+    bool touched = testing::touch(g_frame, tx, ty);
+    set_touch(touched, tx, ty);
     g_buttons = b;
 }
 

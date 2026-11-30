@@ -16,6 +16,13 @@ struct Press {
 };
 
 static std::vector<Press> g_script;
+
+struct Tap {
+    uint64_t frame = 0;
+    int x = 0, y = 0;
+};
+
+static std::vector<Tap> g_taps;
 static std::set<uint64_t> g_shots;
 static uint64_t g_exit_at = UINT64_MAX;
 static std::vector<std::pair<uint64_t, std::string>> g_rooms;
@@ -90,6 +97,12 @@ void setup(const plat::Options& opt) {
                 std::string name;
                 ls >> name;
                 g_calls.push_back({at, name});
+            } else if (word == "tap") {
+                Tap t;
+                t.frame = at;
+                ls >> t.x >> t.y;
+                g_taps.push_back(t);
+                at += 6;
             } else if (word == "shot") {
                 g_shots.insert(at);
             } else {
@@ -107,6 +120,17 @@ void setup(const plat::Options& opt) {
         if (tok[0] == '/') g_shot_every = std::strtoull(tok.c_str() + 1, nullptr, 10);
         else g_shots.insert(std::strtoull(tok.c_str(), nullptr, 10));
     }
+}
+
+bool touch(uint64_t frame, int& x, int& y) {
+    for (const Tap& t : g_taps) {
+        if (frame >= t.frame && frame < t.frame + 4) {
+            x = t.x;
+            y = t.y;
+            return true;
+        }
+    }
+    return false;
 }
 
 uint32_t buttons(uint64_t frame) {

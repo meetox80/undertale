@@ -55,6 +55,8 @@ static const Map MAP[] = {
 
 void input_frame() { g_latched |= plat::buttons(); }
 
+void input_inject(uint32_t buttons) { g_latched |= buttons; }
+
 void input_hold(bool on) { g_hold = on; }
 
 static void pad_update(uint32_t b) {
