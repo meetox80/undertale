@@ -554,7 +554,7 @@ static void load_code(Loader& L, Chunk& c) {
         k.at = (uint32_t)(p + 12 + rel - c.base);
         k.start = c.u32(p + 16);
         auto it = roots.find(k.at);
-        if (it == roots.end()) {
+        if (it == roots.end() || (L.g.codes[it->second].len == 0 && k.len > 0)) {
             k.root = (int)L.g.codes.size();
             roots[k.at] = k.root;
         } else {

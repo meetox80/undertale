@@ -238,7 +238,7 @@ bool link_game(Game& g) {
     for (size_t i = 0; i < g.codes.size(); i++) {
         if (g.codes[i].root == (int)i || g.codes[i].root < 0) roots.push_back((int)i);
     }
-    std::sort(roots.begin(), roots.end(), [&](int a, int b) { return g.codes[a].at < g.codes[b].at; });
+    std::sort(roots.begin(), roots.end(), [&](int a, int b) { return g.codes[a].at != g.codes[b].at ? g.codes[a].at < g.codes[b].at : g.codes[a].len < g.codes[b].len; });
     auto root_at = [&](uint32_t off) {
         auto it = std::upper_bound(roots.begin(), roots.end(), off, [&](uint32_t o, int c) { return o < g.codes[c].at; });
         if (it == roots.begin()) return -1;
