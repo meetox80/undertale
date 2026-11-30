@@ -57,6 +57,7 @@ help:
 	@echo "make 3ds              build the 3DS engine (build/3ds/undertale.3dsx)"
 	@echo "make 3ds DEV=1        build it with the watchdog, crash reports and extra logging"
 	@echo "make nds              build the DS engine (build/nds/undertale.nds)"
+	@echo "make nds DEV=1        build it with the log console on the bottom screen"
 	@echo "make wii              build the Wii engine (build/wii/undertale.dol)"
 	@echo "make wiiu             build the Wii U engine (build/wiiu/undertale.rpx)"
 	@echo "make ps3              build the PS3 engine (build/ps3/EBOOT.BIN)"
@@ -169,7 +170,7 @@ vita: vita-toolchain
 	cmake --build build/3ds -j$(JOBS)
 
 nds: nds-toolchain
-	DEVKITPRO=$(DEVKITPRO_NDS) DEVKITARM=$(DEVKITPRO_NDS)/devkitARM cmake -S engine -B build/nds -DCMAKE_TOOLCHAIN_FILE=$(DEVKITPRO_NDS)/cmake/NDS.cmake -DCMAKE_BUILD_TYPE=Release
+	DEVKITPRO=$(DEVKITPRO_NDS) DEVKITARM=$(DEVKITPRO_NDS)/devkitARM cmake -S engine -B build/nds -DCMAKE_TOOLCHAIN_FILE=$(DEVKITPRO_NDS)/cmake/NDS.cmake -DCMAKE_BUILD_TYPE=Release -DPORT_DEV=$(if $(DEV),ON,OFF)
 	DEVKITPRO=$(DEVKITPRO_NDS) DEVKITARM=$(DEVKITPRO_NDS)/devkitARM cmake --build build/nds -j$(JOBS)
 
 wii: wii-toolchain
