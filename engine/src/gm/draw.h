@@ -103,6 +103,7 @@ int sprite_texture(int sprite, int frame);
 bool sprite_uvs(int sprite, int frame, double* out);
 int surface_texture(int s);
 gfx::Texture* surface_gfx(int s);
+void surface_set_origin(int s, double x, double y);
 int page_texture(int page);
 bool texture_size(int tex, double& w, double& h);
 bool texture_ready(int tex);

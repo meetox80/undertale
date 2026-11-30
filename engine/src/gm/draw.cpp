@@ -36,6 +36,7 @@ struct Surface {
     gfx::Texture* tex = nullptr;
     int w = 0, h = 0;
     float scale = 1;
+    float ox = 0, oy = 0;
 };
 
 struct Xform {
@@ -476,6 +477,14 @@ static void set_view_xform(const ViewState& v) {
 static void set_surface_xform(const Surface& s) {
     g_xf = Xform();
     g_xf.sx = g_xf.sy = s.scale;
+    g_xf.ox = -s.ox * s.scale;
+    g_xf.oy = -s.oy * s.scale;
+}
+
+void surface_set_origin(int id, double x, double y) {
+    if (id < 0 || id >= (int)g_surfaces.size() || !g_surfaces[id].alive) return;
+    g_surfaces[id].ox = (float)x;
+    g_surfaces[id].oy = (float)y;
 }
 
 static gfx::Blend blend_now() { return g_draw.blend_on ? g_draw.blend : gfx::Blend{gfx::F_ONE, gfx::F_ZERO}; }

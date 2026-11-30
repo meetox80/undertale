@@ -40,6 +40,8 @@ struct Ids {
 
 Ids g_ids;
 int g_surface = -1;
+int g_capture = -1;
+bool g_captured = false;
 bool g_active = false;
 std::unordered_map<std::string, std::string> g_lang_cache;
 std::string g_lang_cached_for;
@@ -69,6 +71,8 @@ void refresh_ids() {
     g_ids = Ids();
     g_ids.game = &g;
     g_surface = -1;
+    g_capture = -1;
+    g_captured = false;
     for (size_t i = 0; i < g.objects.size(); i++) {
         if (g.objects[i].name == "obj_darkcontroller") g_ids.darkctl = (int)i;
     }
@@ -303,6 +307,49 @@ void draw_config(Instance* dc) {
     }
 }
 
+void draw_party_line(Instance* dc) {
+    int members[3];
+    int n = 0;
+    for (int i = 0; i < 3; i++) {
+        int c = global_at(g_ids.chr, i).as_int();
+        if (c > 0) members[n++] = c;
+    }
+    if (!n) return;
+    double top = 214, cw = (double)W / n;
+    for (int k = 0; k < n; k++) {
+        int c = members[k];
+        double x0 = std::floor(k * cw) + 6, x1 = std::floor((k + 1) * cw) - 6;
+        uint32_t color = (uint32_t)inst_at(dc, g_ids.hpcolor, c - 1).num();
+        if (!color) color = WHITE;
+        double hp = global_at(g_ids.hp, c).num(), maxhp = global_at(g_ids.maxhp, c).num();
+        set_font(g_ids.font_big, 0);
+        text(x0, top, text_of(global_at(g_ids.charname, c)), WHITE, 0.5, (x1 - x0) * 0.45);
+        uint32_t hpc = hp <= 0 ? 0x0000FF : (maxhp > 0 && hp / maxhp <= 0.25 ? YELLOW : WHITE);
+        set_font(g_ids.font_big, 2);
+        text(x1, top, text_of(global_at(g_ids.hp, c)) + "/" + text_of(global_at(g_ids.maxhp, c)), hpc, 0.5, (x1 - x0) * 0.5);
+        double by = top + 16;
+        draw_rect(x0, by, x1, by + 4, 0x000080, 0x000080, 0x000080, 0x000080, false);
+        if (maxhp > 0 && hp > 0) draw_rect(x0, by, x0 + (x1 - x0) * std::min(1.0, hp / maxhp), by + 4, color, color, color, color, false);
+    }
+}
+
+bool resolved(const std::string& s) { return !s.empty() && s.compare(0, 9, "--missing") != 0; }
+
+bool native_layout(Instance* dc) {
+    static const char* const KEYS[] = {"obj_darkcontroller_slash_Draw_0_gml_47_0", "obj_darkcontroller_slash_Draw_0_gml_807_0",
+                                       "obj_darkcontroller_slash_Draw_0_gml_86_0", "obj_darkcontroller_slash_Draw_0_gml_96_0"};
+    for (const char* k : KEYS) {
+        if (!resolved(lang_string(dc, k))) return false;
+    }
+    return g_ids.msprite >= 0 && inst_at(dc, g_ids.msprite, 0).as_int() >= 0;
+}
+
+void render_captured(Instance* dc) {
+    draw_clear(BLACK, 1);
+    draw_surface_part(g_capture, 0, 0, 640, 422, 0, 0, 0.5, 0.5, 0xFFFFFF, 1);
+    draw_party_line(dc);
+}
+
 void render(Instance* dc, int menuno) {
     draw_clear(BLACK, 1);
     int submenu = (int)global_num(g_ids.submenu);
@@ -340,11 +387,32 @@ void bottom_ui_step() {
         g_draw = saved;
         return;
     }
-    render(dc, menuno);
+    bool captured = g_captured && surface_exists(g_capture);
+    if (captured && (menuno == 2 || menuno == 4 || !native_layout(dc))) render_captured(dc);
+    else render(dc, menuno);
     surface_reset_target();
     g_draw = saved;
     g_active = true;
+    g_captured = false;
 }
+
+bool bottom_ui_redirect_begin(Instance* inst) {
+    if (!R || !R->game || !inst) return false;
+    refresh_ids();
+    if (g_ids.darkctl < 0 || g_ids.interact < 0 || inst->object != g_ids.darkctl) return false;
+    if ((int)global_num(g_ids.interact) != 5) return false;
+    if (!surface_exists(g_capture)) g_capture = surface_create_scaled(640, 480, 0.5f);
+    if (g_capture < 0) return false;
+    double x0, y0, x1, y1;
+    view_bounds(x0, y0, x1, y1);
+    surface_set_origin(g_capture, x0, y0);
+    if (!surface_set_target(g_capture)) return false;
+    draw_clear(BLACK, 0);
+    g_captured = true;
+    return true;
+}
+
+void bottom_ui_redirect_end() { surface_reset_target(); }
 
 gfx::Texture* bottom_ui_texture() { return g_active ? surface_gfx(g_surface) : nullptr; }
 

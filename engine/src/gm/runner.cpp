@@ -149,11 +149,13 @@ void perform_event(Instance* inst, Instance* other, int type, int sub) {
     bool top = g_prof_depth == 0;
     double t0 = top ? plat::time_seconds() : 0;
     g_prof_depth++;
+    bool redirect = type == EV_DRAW && sub == 0 && bottom_ui_redirect_begin(inst);
     if (!r) {
         if (type == EV_DRAW && sub == 0) draw_self(inst);
     } else {
         run_event(r, inst, other ? other : inst, type);
     }
+    if (redirect) bottom_ui_redirect_end();
     g_prof_depth--;
     if (top) {
         double dt = plat::time_seconds() - t0;
