@@ -2,6 +2,7 @@
 #include "../gfx.h"
 #include "../platform.h"
 #include "../common/testing.h"
+#include "../crumb.h"
 #include "../../gm/draw.h"
 #include "build_info.h"
 #include "sys3ds.h"
@@ -56,10 +57,12 @@ static Options g_opt;
 static volatile bool g_running = true;
 static uint32_t g_buttons = 0;
 static uint64_t g_frame = 0;
-static FILE* g_log = nullptr;
 static aptHookCookie g_apt_cookie;
 static bool g_new3ds = false;
 static s32 g_main_prio = 0x30;
+static volatile bool g_suspended = false;
+static double g_worst_present = 0;
+static bool g_ptmu = false;
 static u64 g_start_tick = 0;
 static LightLock g_log_lock = 1;
 static char g_last_line[512];
@@ -82,12 +85,15 @@ static void apt_hook(APT_HookType hook, void*) {
     if (hook >= 0 && hook < (int)(sizeof(NAMES) / sizeof(NAMES[0]))) log("apt: %s", NAMES[hook]);
     if (hook == APTHOOK_ONEXIT) g_running = false;
     if (hook == APTHOOK_ONSUSPEND || hook == APTHOOK_ONSLEEP) {
+        g_suspended = true;
+        logfile::flush();
         loading::pause(true);
         APT_SetAppCpuTimeLimit(CPU_LIMIT_SUSPENDED);
     }
     if (hook == APTHOOK_ONRESTORE || hook == APTHOOK_ONWAKEUP) {
         APT_SetAppCpuTimeLimit(CPU_LIMIT_RUNNING);
         loading::pause(false);
+        g_suspended = false;
     }
 }
 
@@ -136,7 +142,7 @@ bool init(int argc, char** argv) {
     g_opt.data_root = base + "/undertale.pak";
     g_opt.save_root = base + "/saves";
     make_dir(g_opt.save_root);
-    g_log = std::fopen((base + "/log.txt").c_str(), "w");
+    logfile::open(base);
     g_opt.shot_prefix = base + "/shot";
     std::vector<std::string> args = read_args(base + "/args.txt");
     for (auto& a : args) {
@@ -144,7 +150,14 @@ bool init(int argc, char** argv) {
     }
     testing::parse_args(g_opt, args);
     testing::setup(g_opt);
-    log("undertale for 3ds %s %s: %s, heap %u KB, linear %u KB", PORT_VERSION, PORT_COMMIT, g_new3ds ? "new 3ds" : "old 3ds", (unsigned)(__ctru_heap_size / 1024),
+#if defined(PORT_DEV)
+    logfile::start_dev();
+    g_ptmu = R_SUCCEEDED(ptmuInit());
+    static const char BUILD[] = " dev";
+#else
+    static const char BUILD[] = "";
+#endif
+    log("undertale for 3ds %s %s%s: %s, heap %u KB, linear %u KB", PORT_VERSION, PORT_COMMIT, BUILD, g_new3ds ? "new 3ds" : "old 3ds", (unsigned)(__ctru_heap_size / 1024),
         (unsigned)(__ctru_linear_heap_size / 1024));
     gfx::init();
     log("gfx: ready, vram free %u KB, linear free %u KB", (unsigned)(vramSpaceFree() >> 10), (unsigned)(gfx::arena_free_bytes() >> 10));
@@ -157,8 +170,8 @@ void shutdown() {
     audio_out::stop();
     loading::stop();
     gfx::shutdown();
-    if (g_log) std::fclose(g_log);
-    g_log = nullptr;
+    if (g_ptmu) ptmuExit();
+    logfile::close();
     aptUnhook(&g_apt_cookie);
     std::exit(0);
 }
@@ -167,6 +180,7 @@ bool running() { return g_running; }
 void request_exit() { g_running = false; }
 
 void poll() {
+    crumb::phase("poll");
     if (!aptMainLoop()) g_running = false;
     hidScanInput();
     u32 k = hidKeysHeld();
@@ -250,6 +264,21 @@ static void log_stats(double now) {
         (unsigned)(__ctru_heap_size >> 10), (unsigned)(gfx::arena_free_bytes() >> 10), (unsigned)(gfx::arena_largest_block() >> 10),
         (unsigned)(g_linear_fallback >> 10), (unsigned)(vramSpaceFree() >> 10), (unsigned)(t.bytes >> 10), t.resident, (unsigned long long)t.loads,
         (unsigned long long)(t.load_bytes >> 10), (unsigned long long)t.evictions, (unsigned long long)t.failures);
+#if defined(PORT_DEV)
+    static uint32_t starved_seen = 0;
+    uint32_t starved = audio_starved();
+    u32 cpu = 0;
+    APT_GetAppCpuTimeLimit(&cpu);
+    char battery[64] = "unavailable";
+    u8 level = 0, charging = 0;
+    bool adapter = false;
+    if (g_ptmu && R_SUCCEEDED(PTMU_GetBatteryLevel(&level)) && R_SUCCEEDED(PTMU_GetBatteryChargeState(&charging)) && R_SUCCEEDED(PTMU_GetAdapterState(&adapter)))
+        std::snprintf(battery, sizeof(battery), "%u/5%s%s", (unsigned)level, charging ? ", charging" : "", adapter ? ", plugged in" : "");
+    log("dev stats: worst present %d ms | audio ran dry %u times | battery %s | cpu limit %u%%", (int)(g_worst_present * 1000), (unsigned)(starved - starved_seen),
+        battery, (unsigned)cpu);
+    starved_seen = starved;
+    g_worst_present = 0;
+#endif
     g_stats_at = now;
     g_stats_frame = g_frame;
     g_worst_frame = 0;
@@ -271,7 +300,11 @@ static void frame_stats() {
 }
 
 void frame_end() {
+    crumb::phase("present");
+    double present_at = time_seconds();
     gfx::end_frame();
+    g_worst_present = std::max(g_worst_present, time_seconds() - present_at);
+    crumb::phase("frame end");
     frame_stats();
     loading::frame();
     if (testing::shot_due(g_frame)) write_shot();
@@ -286,27 +319,44 @@ const std::string& save_root() { return g_opt.save_root; }
 
 bool make_dir(const std::string& path) { return mkdir(path.c_str(), 0777) == 0; }
 
-void log(const char* fmt, ...) {
-    if (!g_log) return;
+static void emit(bool force, const char* fmt, va_list ap) {
     char line[512];
-    va_list ap;
-    va_start(ap, fmt);
     std::vsnprintf(line, sizeof(line), fmt, ap);
-    va_end(ap);
     double t = g_start_tick ? (double)(svcGetSystemTick() - g_start_tick) / (double)SYSCLOCK_ARM11 : 0.0;
+    char out[600];
     LightLock_Lock(&g_log_lock);
     if (std::strcmp(line, g_last_line) == 0) {
         g_repeats++;
         LightLock_Unlock(&g_log_lock);
         return;
     }
-    if (g_repeats) std::fprintf(g_log, "[%9.3f f%llu] (previous line repeated %d more times)\n", t, (unsigned long long)g_frame, g_repeats);
-    std::fprintf(g_log, "[%9.3f f%llu] %s\n", t, (unsigned long long)g_frame, line);
-    std::fflush(g_log);
+    if (g_repeats) {
+        int n = std::snprintf(out, sizeof(out), "[%9.3f f%llu] (previous line repeated %d more times)\n", t, (unsigned long long)g_frame, g_repeats);
+        logfile::write(out, (size_t)std::clamp(n, 0, (int)sizeof(out) - 1), force);
+    }
+    int n = std::snprintf(out, sizeof(out), "[%9.3f f%llu] %s\n", t, (unsigned long long)g_frame, line);
+    if (n >= (int)sizeof(out)) out[sizeof(out) - 2] = '\n';
+    logfile::write(out, (size_t)std::clamp(n, 0, (int)sizeof(out) - 1), force);
     std::memcpy(g_last_line, line, sizeof(line));
     g_repeats = 0;
     LightLock_Unlock(&g_log_lock);
 }
+
+void log(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    emit(false, fmt, ap);
+    va_end(ap);
+}
+
+void log_always(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    emit(true, fmt, ap);
+    va_end(ap);
+}
+
+bool suspended() { return g_suspended; }
 
 bool circle_confirms() { return false; }
 
@@ -319,20 +369,35 @@ static void thread_entry(void* arg) {
     if (fn) fn();
 }
 
-bool spawn(void (*entry)(void*), void* arg, size_t stack, int prio, bool prefer_far_core) {
+struct ThreadStart {
+    void (*entry)(void*);
+    void* arg;
+    const char* name;
+};
+
+static void thread_start(void* p) {
+    ThreadStart s = *(ThreadStart*)p;
+    delete (ThreadStart*)p;
+    logfile::guard_thread(s.name);
+    s.entry(s.arg);
+}
+
+bool spawn(void (*entry)(void*), void* arg, size_t stack, int prio, bool prefer_far_core, const char* name) {
     int cores[3];
     int n = 0;
     if (prefer_far_core && g_new3ds) cores[n++] = 2;
     cores[n++] = 1;
     cores[n++] = -2;
     prio = std::clamp(prio, 0x18, 0x3F);
+    ThreadStart* start = new ThreadStart{entry, arg, name};
     for (int i = 0; i < n; i++) {
-        if (threadCreate(entry, arg, stack, prio, cores[i], true)) return true;
+        if (threadCreate(thread_start, start, stack, prio, cores[i], true)) return true;
     }
+    delete start;
     return false;
 }
 
-bool start_thread(ThreadFn fn) { return spawn(thread_entry, (void*)fn, 64 * 1024, g_main_prio + 1, false); }
+bool start_thread(ThreadFn fn) { return spawn(thread_entry, (void*)fn, 64 * 1024, g_main_prio + 1, false, "worker"); }
 
 int main_priority() { return g_main_prio; }
 
@@ -373,11 +438,22 @@ static void fill(ndspWaveBuf& wb) {
     ndspChnWaveBufAdd(0, &wb);
 }
 
+static volatile uint32_t g_beat = 0;
+static volatile uint32_t g_starved = 0;
+
 static void audio_thread(void*) {
+    bool primed = false;
     while (g_run) {
+        int refilled = 0;
         for (auto& wb : g_wave) {
-            if (wb.status == NDSP_WBUF_DONE || wb.status == NDSP_WBUF_FREE) fill(wb);
+            if (wb.status == NDSP_WBUF_DONE || wb.status == NDSP_WBUF_FREE) {
+                fill(wb);
+                refilled++;
+            }
         }
+        if (primed && refilled == BUFFERS) g_starved = g_starved + 1;
+        primed = true;
+        g_beat = g_beat + 1;
         LightEvent_Wait(&g_event);
     }
     g_done = true;
@@ -409,7 +485,7 @@ bool start(MixFn fn) {
     ndspSetCallback(ndsp_callback, nullptr);
     g_run = true;
     g_done = false;
-    if (!plat::spawn(audio_thread, nullptr, 32 * 1024, plat::main_priority() - 2, true)) {
+    if (!plat::spawn(audio_thread, nullptr, 32 * 1024, plat::main_priority() - 2, true, "audio")) {
         g_run = false;
         g_done = true;
         plat::log("audio: cannot start the mixing thread");
@@ -432,6 +508,14 @@ void stop() {
 
 void lock() { LightLock_Lock(&g_lock); }
 void unlock() { LightLock_Unlock(&g_lock); }
+
+}
+
+namespace plat {
+
+uint32_t audio_beat() { return audio_out::g_beat; }
+bool audio_running() { return audio_out::g_run && audio_out::g_ndsp; }
+uint32_t audio_starved() { return audio_out::g_starved; }
 
 }
 

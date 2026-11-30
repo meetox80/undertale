@@ -11,6 +11,7 @@
 #include "../platform.h"
 #include "sprite_shbin.h"
 #include "sys3ds.h"
+#include "../crumb.h"
 
 extern "C" {
 extern u32 __ctru_linear_heap;
@@ -360,6 +361,7 @@ static void free_garbage() {
 }
 
 static void frame_begin(u8 flags) {
+    crumb::Scope at("gpu: begin frame");
     drop_targets();
     C3D_FrameBegin(flags);
     g_in_frame = true;
@@ -385,6 +387,7 @@ static void flush_vertices() {
 
 static void sync_gpu() {
     if (!g_in_frame) return;
+    crumb::Scope at("gpu: sync");
     flush();
     flush_vertices();
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
@@ -569,6 +572,7 @@ static void present() {
 }
 
 void end_frame() {
+    crumb::Scope at("gpu: end frame");
     open_frame();
     flush();
     present();
@@ -594,6 +598,7 @@ static uint32_t* staging(size_t bytes) {
 bool read_pixels(Texture* target, int x, int y, int w, int h, uint32_t* out) {
     Texture* t = target ? target : &g_screen;
     if (!t->data || w <= 0 || h <= 0) return false;
+    crumb::Scope at("gpu: read pixels");
     int y0 = std::clamp(y, 0, t->h - 1), y1 = std::clamp(y + h - 1, 0, t->h - 1);
     int r0 = (t->th - 1 - y1) >> 3, r1 = (t->th - 1 - y0) >> 3;
     size_t row_bytes = (size_t)t->tw * 8 * 4;

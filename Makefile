@@ -12,6 +12,7 @@ JOBS ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 OUT ?= out
 GAME ?=
 TARGET ?= psp
+DEV ?=
 
 export PSPDEV
 export VITASDK
@@ -52,6 +53,7 @@ help:
 	@echo "make psp              build the PSP engine (build/psp/EBOOT.PBP)"
 	@echo "make vita             build the PS Vita engine (build/vita/eboot.bin and param.sfo)"
 	@echo "make 3ds              build the 3DS engine (build/3ds/undertale.3dsx)"
+	@echo "make 3ds DEV=1        build it with the watchdog, crash reports and extra logging"
 	@echo "make wii              build the Wii engine (build/wii/undertale.dol)"
 	@echo "make wiiu             build the Wii U engine (build/wiiu/undertale.rpx)"
 	@echo "make ps3              build the PS3 engine (build/ps3/EBOOT.BIN)"
@@ -154,7 +156,7 @@ vita: vita-toolchain
 	cmake --build build/vita -j$(JOBS)
 
 3ds: 3ds-toolchain
-	cmake -S engine -B build/3ds -DCMAKE_TOOLCHAIN_FILE=$(DEVKITPRO)/cmake/3DS.cmake -DCMAKE_BUILD_TYPE=Release
+	cmake -S engine -B build/3ds -DCMAKE_TOOLCHAIN_FILE=$(DEVKITPRO)/cmake/3DS.cmake -DCMAKE_BUILD_TYPE=Release -DPORT_DEV=$(if $(DEV),ON,OFF)
 	cmake --build build/3ds -j$(JOBS)
 
 wii: wii-toolchain

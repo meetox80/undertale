@@ -7,6 +7,7 @@
 #include "gm/runtime.h"
 #include "gm/sound.h"
 #include "menu.h"
+#include "platform/crumb.h"
 #include "platform/platform.h"
 
 namespace gm {
@@ -73,6 +74,7 @@ static int run_title(const Title& t, const std::string& sub) {
         gm::Game* game = new gm::Game();
         gm::g_game = game;
         plat::progress_span(0.0f, 0.9f);
+        crumb::phase("game: load");
         if (!gm::load_game(*game, dir, file)) {
             plat::log("can't load %s/%s", dir.c_str(), file.c_str());
             return 1;
@@ -82,6 +84,7 @@ static int run_title(const Title& t, const std::string& sub) {
         gm::g_save_dir = t.tag;
         plat::make_dir(fs::save_path(t.tag));
         plat::progress_span(0.9f, 1.0f);
+        crumb::phase("game: boot");
         if (!gm::boot(*game)) return 1;
         plat::progress_set(1.0f);
         gm::sound_init();
@@ -89,6 +92,7 @@ static int run_title(const Title& t, const std::string& sub) {
         gm::run_game();
         std::string next, args;
         bool change = gm::take_game_change(next, args);
+        crumb::phase("game: unload");
         gm::sound_shutdown();
         gm::shutdown_game();
         gm::close_game(*game);

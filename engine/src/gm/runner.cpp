@@ -5,6 +5,7 @@
 #include <map>
 
 #include "../platform/common/testing.h"
+#include "../platform/crumb.h"
 #include "../platform/platform.h"
 #include "draw.h"
 #include "input.h"
@@ -568,6 +569,8 @@ void update_port_extents() {
 static void enter_room(int index) {
     Game& g = *R->game;
     Room& rm = g.rooms[index];
+    crumb::room(rm.name.c_str());
+    crumb::Scope at("room: enter");
     plat::log("room %d %s: entering, heap used %u KB", index, rm.name.c_str(), (unsigned)(plat::heap_used() >> 10));
     load_room(g, rm);
     R->room = index;
@@ -902,15 +905,22 @@ static void step() {
         i->yprevious = i->y;
         i->path_positionprevious = i->path_position;
     }
+    crumb::phase("step: begin");
     dispatch(EV_STEP, 1);
     for (int group; (group = sound_group_event()) >= 0;) audio_group_loaded(group);
+    crumb::phase("step: alarms");
     alarms();
     keyboard_events();
+    crumb::phase("step");
     dispatch(EV_STEP, 0);
+    crumb::phase("step: movement");
     move_instances();
     boundary_events();
+    crumb::phase("step: collisions");
     collision_events();
+    crumb::phase("step: end");
     dispatch(EV_STEP, 2);
+    crumb::phase("step: particles");
     particles_step();
     scroll_backgrounds();
     if (R->game->gms2()) {
@@ -919,7 +929,9 @@ static void step() {
     } else {
         follow_views();
     }
+    crumb::phase("draw");
     draw_frame();
+    crumb::phase("step: cleanup");
     animate();
     purge();
     R->steps++;
@@ -962,12 +974,15 @@ void run_game() {
     double acc = 0;
     while (plat::running() && !R->end_game) {
         plat::poll();
+        crumb::phase("input");
         input_frame();
         acc += R->room_speed / 60.0;
         while (acc >= 1.0 && plat::running()) {
             acc -= 1.0;
             input_update();
+            crumb::phase("sound");
             sound_update();
+            crumb::phase("video");
             video_step();
             step();
             announce_gamepad();
@@ -978,6 +993,7 @@ void run_game() {
                 reset_state();
                 start();
             } else if (R->next_room >= 0) {
+                crumb::phase("room: change");
                 change_room();
             }
             if (acc > 4) acc = 0;

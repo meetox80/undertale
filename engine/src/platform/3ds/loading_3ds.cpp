@@ -156,7 +156,7 @@ void start() {
     g_last = now_ms();
     g_quit = false;
     g_done = false;
-    if (!plat::spawn(run, nullptr, 16 * 1024, plat::main_priority() - 1, false)) g_done = true;
+    if (!plat::spawn(run, nullptr, 16 * 1024, plat::main_priority() - 1, false, "loading screen")) g_done = true;
 }
 
 void stop() {

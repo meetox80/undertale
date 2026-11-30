@@ -4,6 +4,7 @@
 #include <unordered_set>
 
 #include "../core/bytes.h"
+#include "../platform/crumb.h"
 #include "../platform/platform.h"
 #include "runtime.h"
 
@@ -739,6 +740,7 @@ Value run_code(int code, Instance* self, Instance* other, Value* args, int argc)
         return Value();
     }
     const Code& c = g_game->codes[code];
+    crumb::Code running(c.name.c_str());
     if (plat::options().trace) log_once("run " + c.name);
     const Code& root = g_game->codes[c.root >= 0 ? c.root : code];
     const uint8_t* base = g_game->code_blob.data() + c.at;
