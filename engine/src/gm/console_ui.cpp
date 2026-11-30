@@ -59,6 +59,11 @@ static int find_code(const Game& g, const char* name) {
     return -1;
 }
 
+static void patch_word(Game& g, uint8_t* at, uint32_t v) {
+    bytes::put_le32(at, v);
+    g.code_patches.emplace_back((uint32_t)(at - g.code_blob.data()), v);
+}
+
 static void trim_instruction_lines(Game& g) {
     int c = find_code(g, "gml_Script_scr_namingscreen");
     if (c < 0) return;
@@ -75,7 +80,7 @@ static void trim_instruction_lines(Game& g) {
         hits++;
     }
     if (hits != 1) return;
-    bytes::put_le32(hit, (bytes::le32(hit) & 0xFFFF0000u) | 3);
+    patch_word(g, hit, (bytes::le32(hit) & 0xFFFF0000u) | 3);
 }
 
 static void swap_default_buttons(Game& g) {
@@ -88,8 +93,8 @@ static void swap_default_buttons(Game& g) {
         bool first = (bytes::le32(p + off) >> 24) == OP_PUSH && bytes::le32(p + off + 4) == PAD_FACE1;
         bool second = (bytes::le32(p + off + 16) >> 24) == OP_PUSH && bytes::le32(p + off + 20) == PAD_FACE2;
         if (!first || !second) continue;
-        bytes::put_le32(p + off + 4, PAD_FACE2);
-        bytes::put_le32(p + off + 20, PAD_FACE1);
+        patch_word(g, p + off + 4, PAD_FACE2);
+        patch_word(g, p + off + 20, PAD_FACE1);
         return;
     }
 }

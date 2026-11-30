@@ -7,6 +7,7 @@
 #include "detect.h"
 #include "games.h"
 #include "pak.h"
+#include "plnk.h"
 #include "package.h"
 #include "progress.h"
 #include "target.h"
@@ -65,6 +66,7 @@ static int pak_win(Walk* w, const char* src, const char* prefix) {
     char* name = str_fmt("%s/game.win", prefix);
     int ok = convert_win(src, &out, NULL, w->jobs);
     if (!ok) fprintf(stderr, "error: can't convert %s\n", src);
+    if (ok && g_target->id == TARGET_NDS) ok = pak_align(w->pak, PLNK_PAGE);
     ok = ok && pak_add(w->pak, name, out.data, out.len);
     buf_free(&out);
     free(name);

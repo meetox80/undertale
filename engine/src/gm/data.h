@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../core/fs.h"
@@ -316,6 +317,8 @@ struct Game {
     int64_t vari_base = 0;
     std::vector<uint8_t> func;
     int64_t func_base = 0;
+    std::vector<uint8_t> plnk;
+    std::vector<std::pair<uint32_t, uint32_t>> code_patches;
     std::vector<int> global_init;
     bool v2022_8 = false;
     bool lts = true;

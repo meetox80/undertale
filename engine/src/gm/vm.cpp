@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "../core/bytes.h"
@@ -227,13 +229,164 @@ void unlink_game() {
     g_consts.clear();
 }
 
-bool link_game(Game& g) {
+namespace {
+
+struct Plnk {
+    const uint8_t* d = nullptr;
+    size_t n = 0;
+    uint32_t at(size_t o) const { return o + 4 <= n ? bytes::le32(d + o) : 0; }
+};
+
+bool plnk_names(const Plnk& p, uint32_t count, uint32_t at, bool flagged, std::vector<std::string>& names, std::vector<uint8_t>* flags) {
+    size_t o = at;
+    names.resize(count);
+    if (flags) flags->resize(count);
+    for (uint32_t i = 0; i < count; i++) {
+        if (flagged) {
+            if (o + 1 > p.n) return false;
+            if (flags) (*flags)[i] = p.d[o];
+            o++;
+        }
+        if (o + 2 > p.n) return false;
+        size_t len = (size_t)p.d[o] | ((size_t)p.d[o + 1] << 8);
+        o += 2;
+        if (o + len > p.n) return false;
+        names[i].assign((const char*)p.d + o, len);
+        o += len;
+    }
+    return true;
+}
+
+}
+
+static bool link_prelinked(Game& g) {
+    Plnk p{g.plnk.data(), g.plnk.size()};
+    if (p.n < 64 || p.at(0) != 1) return false;
+    if (p.at(4) != g.code_blob.size() || p.at(8) != g.vari.size() || p.at(12) != g.func.size() || p.at(16) != g.codes.size()) return false;
+    std::vector<std::string> names, funcs;
+    std::vector<uint8_t> flags;
+    if (!plnk_names(p, p.at(24), p.at(28), true, names, &flags) || !plnk_names(p, p.at(32), p.at(36), false, funcs, nullptr)) return false;
+    uint32_t nroots = p.at(40), roots = p.at(44);
+    if ((size_t)roots + (size_t)nroots * 32 > p.n || (size_t)p.at(20) + g.codes.size() * 2 > p.n) return false;
+    for (uint32_t r = 0; r < nroots; r++) {
+        size_t e = roots + (size_t)r * 32;
+        uint32_t code = p.at(e), at = p.at(e + 4), len = p.at(e + 8);
+        if (code >= g.codes.size() || (size_t)at + len > g.code_blob.size() || (size_t)p.at(e + 12) + len > p.n) return false;
+        if ((size_t)p.at(e + 16) + (size_t)p.at(e + 20) * 8 > p.n || (size_t)p.at(e + 24) + (size_t)p.at(e + 28) * 8 > p.n) return false;
+    }
+    for (size_t i = 0; i < funcs.size(); i++) {
+        int idx = function_index(funcs[i]);
+        if (idx < 0) {
+            log_once("missing function " + funcs[i]);
+            FuncRef f;
+            f.name = funcs[i];
+            idx = (int)g_funcs.size();
+            g_funcs.push_back(f);
+            g_func_index[funcs[i]] = idx;
+        }
+        if (idx != (int)i) return false;
+    }
+    std::vector<int> ids(names.size());
+    for (size_t k = 0; k < names.size(); k++) {
+        ids[k] = var_id(names[k]);
+        int bid = g_vars.builtin[ids[k]];
+        if ((flags[k] & 1) && bid >= 0) {
+            if ((int)g_builtin_var.size() <= bid) g_builtin_var.resize(bid + 1, -1);
+            g_builtin_var[bid] = ids[k];
+        }
+    }
+    uint32_t slots = p.at(20);
+    for (size_t c = 0; c < g.codes.size(); c++) g.codes[c].slots = (int)(p.d[slots + c * 2] | (p.d[slots + c * 2 + 1] << 8));
+    g_local_ids.assign(g.codes.size(), {});
+    uint8_t* code = g.code_blob.data();
+    for (uint32_t r = 0; r < nroots; r++) {
+        size_t e = roots + (size_t)r * 32;
+        uint32_t c = p.at(e), at = p.at(e + 4), len = p.at(e + 8);
+        std::memcpy(code + at, p.d + p.at(e + 12), len);
+        size_t fix = p.at(e + 16);
+        for (uint32_t i = 0; i < p.at(e + 20); i++) {
+            uint32_t off = p.at(fix + i * 8), key = p.at(fix + i * 8 + 4);
+            uint32_t k = key & 0x7FFFFFFFu;
+            if (k >= ids.size() || (size_t)off + 8 > len) continue;
+            int bid = g_vars.builtin[ids[k]];
+            uint32_t v = (key >> 31) && bid >= 0 ? ((VC_BUILTIN << 24) | (uint32_t)bid) : (uint32_t)ids[k];
+            uint8_t* w = code + at + off + 4;
+            bytes::put_le32(w, (bytes::le32(w) & 0xF8000000u) | (v & 0x07FFFFFFu));
+        }
+        size_t loc = p.at(e + 24);
+        for (uint32_t i = 0; i < p.at(e + 28); i++) {
+            uint32_t k = p.at(loc + i * 8);
+            if (k < ids.size()) g_local_ids[c][ids[k]] = (int)p.at(loc + i * 8 + 4);
+        }
+    }
+    for (auto& w : g.code_patches) {
+        if ((size_t)w.first + 4 <= g.code_blob.size()) bytes::put_le32(code + w.first, w.second);
+    }
+    return true;
+}
+
+static void link_setup(Game& g) {
     unlink_game();
     g_flat_arrays = g.gml23();
     g_consts.assign(g.strings.size(), nullptr);
     g_statics.assign(g.codes.size(), nullptr);
     g_static_ok.assign(g.codes.size(), 0);
     find_native("");
+}
+
+static bool link_runtime(Game& g);
+
+static bool plnk_matches(Game& g) {
+    std::vector<uint8_t> blob = g.code_blob, vari = g.vari, func = g.func;
+    link_setup(g);
+    link_runtime(g);
+    std::vector<uint8_t> want_code = g.code_blob;
+    std::vector<int> want_slots;
+    for (auto& c : g.codes) want_slots.push_back(c.slots);
+    std::vector<std::unordered_map<int, int>> want_locals = g_local_ids;
+    std::vector<int> want_builtin = g_builtin_var;
+    std::vector<std::string> want_funcs;
+    for (auto& f : g_funcs) want_funcs.push_back(f.name);
+    g.code_blob = blob;
+    g.vari = vari;
+    g.func = func;
+    link_setup(g);
+    if (!link_prelinked(g)) {
+        plat::log("plnk check: the prelinked tables were rejected");
+        return false;
+    }
+    std::vector<std::string> got_funcs;
+    for (auto& f : g_funcs) got_funcs.push_back(f.name);
+    size_t diff = 0;
+    for (size_t i = 0; i < want_code.size(); i++) diff += want_code[i] != g.code_blob[i];
+    bool slots_ok = true;
+    for (size_t c = 0; c < g.codes.size(); c++) slots_ok = slots_ok && g.codes[c].slots == want_slots[c];
+    bool ok = !diff && slots_ok && g_local_ids == want_locals && g_builtin_var == want_builtin && got_funcs == want_funcs;
+    plat::log("plnk check: %s (code bytes differing %zu, slots %s, locals %s, builtins %s, functions %s)", ok ? "identical" : "different", diff,
+              slots_ok ? "ok" : "differ", g_local_ids == want_locals ? "ok" : "differ", g_builtin_var == want_builtin ? "ok" : "differ",
+              got_funcs == want_funcs ? "ok" : "differ");
+    return ok;
+}
+
+bool link_game(Game& g) {
+#ifndef __NDS__
+    if (!g.plnk.empty() && std::getenv("UNDERTALE_PLNK_CHECK")) plnk_matches(g);
+#endif
+    link_setup(g);
+    if (!g.plnk.empty()) {
+        if (link_prelinked(g)) {
+            std::vector<uint8_t>().swap(g.vari);
+            std::vector<uint8_t>().swap(g.func);
+            std::vector<uint8_t>().swap(g.plnk);
+            return true;
+        }
+        plat::log("prelinked code doesn't match this data, linking at load instead");
+        link_setup(g);
+    }
+    return link_runtime(g);
+}
+
+static bool link_runtime(Game& g) {
     std::vector<int> roots;
     for (size_t i = 0; i < g.codes.size(); i++) {
         if (g.codes[i].root == (int)i || g.codes[i].root < 0) roots.push_back((int)i);

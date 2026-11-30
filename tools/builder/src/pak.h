@@ -22,6 +22,7 @@ typedef struct {
 } Pak;
 
 int pak_open(Pak* p, FILE* f);
+int pak_align(Pak* p, uint32_t to);
 int pak_add(Pak* p, const char* name, const void* data, size_t len);
 int pak_add_file(Pak* p, const char* name, const char* path);
 int pak_finish(Pak* p, uint64_t* total);

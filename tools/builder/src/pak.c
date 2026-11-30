@@ -40,6 +40,15 @@ static PakEntry* add_entry(Pak* p, const char* name, uint64_t size) {
     return e;
 }
 
+int pak_align(Pak* p, uint32_t to) {
+    static const uint8_t zero[4096];
+    while (p->pos % to) {
+        uint64_t n = to - p->pos % to;
+        if (!sink_write(p, zero, n < sizeof zero ? (size_t)n : sizeof zero)) return 0;
+    }
+    return 1;
+}
+
 int pak_add(Pak* p, const char* name, const void* data, size_t len) {
     add_entry(p, name, len);
     return sink_write(p, data, len);

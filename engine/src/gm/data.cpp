@@ -650,6 +650,8 @@ bool load_game(Game& g, const std::string& dir, const std::string& file, bool as
         g.func_base = f.base;
         g.func.swap(f.d);
     }
+    Chunk pl;
+    if (L.chunk("PLNK", pl, true)) g.plnk.swap(pl.d);
     keep_strings(L);
     apply_console_ui(g);
     return true;

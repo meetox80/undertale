@@ -1,4 +1,5 @@
 #include "audio.h"
+#include "plnk.h"
 #include "convert.h"
 
 #include <stdlib.h>
@@ -132,6 +133,25 @@ static void write_audio(Buf* out, const Win* w, const WinChunk* c) {
     free(ptrs);
 }
 
+static void write_plnk(Buf* out, const Win* w, const char* path) {
+    Buf plnk = {0};
+    if (!plnk_build(w, &plnk)) {
+        log_msg("%s: bytecode %d can't be linked ahead of time, so the DS links it while loading", path, w->bytecode);
+        return;
+    }
+    size_t data_at = out->len + 8;
+    if (data_at % PLNK_PAGE) {
+        size_t pad = (PLNK_PAGE - (data_at + 8) % PLNK_PAGE) % PLNK_PAGE;
+        buf_put(out, "PADD", 4);
+        buf_u32(out, (uint32_t)pad);
+        buf_zero(out, pad);
+    }
+    buf_put(out, "PLNK", 4);
+    buf_u32(out, (uint32_t)plnk.len);
+    buf_put(out, plnk.data, plnk.len);
+    buf_free(&plnk);
+}
+
 int convert_win(const char* path, Buf* out, double* scale_out, int jobs) {
     Win w;
     if (!win_load(path, &w)) return 0;
@@ -154,6 +174,7 @@ int convert_win(const char* path, Buf* out, double* scale_out, int jobs) {
     write_pages(out, &a);
     write_splits(out, &a);
     if (audo) write_audio(out, &w, audo);
+    if (g_target->id == TARGET_NDS) write_plnk(out, &w, path);
     put32(out, 4, (uint32_t)(out->len - 8));
     if (scale_out) *scale_out = scale;
     log_msg("%s: %d pages into %d sheets, %d split, scale %.2f", path, w.npages, a.nsheets, a.nsplits, scale);
