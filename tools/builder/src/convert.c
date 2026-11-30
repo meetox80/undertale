@@ -152,6 +152,51 @@ static void write_plnk(Buf* out, const Win* w, const char* path) {
     buf_free(&plnk);
 }
 
+typedef struct {
+    uint32_t font;
+    int sheet;
+    int x, y;
+} MenuFont;
+
+static int menu_fonts(const Win* w, Atlas* a, MenuFont* out, int cap) {
+    static const char* const NAMES[] = {"fnt_maintext", "fnt_mainbig"};
+    const WinChunk* fc = win_chunk(w, "FONT");
+    if (!fc) return 0;
+    uint32_t n;
+    uint32_t* fonts = win_list(w, fc->at, &n);
+    int count = 0;
+    for (uint32_t i = 0; i < n && count < cap; i++) {
+        uint32_t np = win_u32(w, fonts[i]);
+        if (np < 4 || np >= w->data.len) continue;
+        uint32_t len = win_u32(w, np - 4);
+        int wanted = 0;
+        for (size_t k = 0; k < sizeof NAMES / sizeof NAMES[0]; k++) wanted |= len == strlen(NAMES[k]) && !memcmp(w->data.data + np, NAMES[k], len);
+        if (!wanted) continue;
+        uint32_t item = win_u32(w, fonts[i] + 28);
+        for (int t = 0; t < w->nitems; t++) {
+            const WinItem* it = &w->items[t];
+            if (it->at != item) continue;
+            int sheet = atlas_add_unscaled(w, a, it->page, (int)it->sx, (int)it->sy, (int)it->sw, (int)it->sh);
+            if (sheet >= 0) out[count++] = (MenuFont){i, sheet, 0, 0};
+            break;
+        }
+    }
+    free(fonts);
+    return count;
+}
+
+static void write_menu_fonts(Buf* out, const MenuFont* f, int n) {
+    buf_put(out, "PFNT", 4);
+    buf_u32(out, 4 + (uint32_t)n * 12);
+    buf_u32(out, (uint32_t)n);
+    for (int i = 0; i < n; i++) {
+        buf_u32(out, f[i].font);
+        buf_u32(out, (uint32_t)f[i].sheet);
+        buf_u16(out, (uint16_t)f[i].x);
+        buf_u16(out, (uint16_t)f[i].y);
+    }
+}
+
 int convert_win(const char* path, Buf* out, double* scale_out, int jobs) {
     Win w;
     if (!win_load(path, &w)) return 0;
@@ -170,9 +215,12 @@ int convert_win(const char* path, Buf* out, double* scale_out, int jobs) {
     Atlas a;
     atlas_build(&w, scale, &a, jobs);
     patch_items(&w, &a);
+    MenuFont fonts[2];
+    int nfonts = g_target->id == TARGET_NDS && scale < 1 ? menu_fonts(&w, &a, fonts, 2) : 0;
     buf_put(out, w.data.data, tail);
     write_pages(out, &a);
     write_splits(out, &a);
+    if (nfonts) write_menu_fonts(out, fonts, nfonts);
     if (audo) write_audio(out, &w, audo);
     if (g_target->id == TARGET_NDS) write_plnk(out, &w, path);
     put32(out, 4, (uint32_t)(out->len - 8));

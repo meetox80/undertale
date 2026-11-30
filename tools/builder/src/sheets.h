@@ -46,6 +46,7 @@ typedef struct {
 } Atlas;
 
 int atlas_build(const Win* w, double scale, Atlas* a, int jobs);
+int atlas_add_unscaled(const Win* w, Atlas* a, int page, int sx, int sy, int sw, int sh);
 void atlas_free(Atlas* a);
 
 #endif

@@ -624,6 +624,26 @@ int atlas_build(const Win* w, double scale, Atlas* a, int jobs) {
     return 1;
 }
 
+int atlas_add_unscaled(const Win* w, Atlas* a, int page, int sx, int sy, int sw, int sh) {
+    if (page < 0 || page >= w->npages || sw <= 0 || sh <= 0 || sw > g_target->max_tex || sh > g_target->max_tex) return -1;
+    const WinPage* pg = &w->pages[page];
+    int pw, ph;
+    uint8_t* src = gm_texture_decode(w->data.data + pg->data_at, pg->size, &pw, &ph);
+    if (!src) fatal("can't decode texture page %d", page);
+    a->sheets = xrealloc(a->sheets, sizeof(Sheet) * (size_t)(a->nsheets + 1));
+    Sheet* s = &a->sheets[a->nsheets];
+    memset(s, 0, sizeof *s);
+    s->page = page;
+    s->lw = s->w = pow2_at_least(sw, 16);
+    s->lh = s->h = pow2_at_least(sh, 16);
+    uint8_t* px = xcalloc((size_t)s->w * s->h, 4);
+    copy_box(px, s->w, s->h, src, pw, ph, sx, sy, sw, sh, 0, 0, 0);
+    encode(s, px);
+    free(px);
+    free(src);
+    return a->nsheets++;
+}
+
 void atlas_free(Atlas* a) {
     for (int i = 0; i < a->nsheets; i++) buf_free(&a->sheets[i].data);
     free(a->sheets);

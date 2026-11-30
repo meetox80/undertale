@@ -618,6 +618,18 @@ bool load_game(Game& g, const std::string& dir, const std::string& file, bool as
     if (L.chunk("SPRT", c)) load_sprt(L, c);
     if (L.chunk("BGND", c)) load_bgnd(L, c);
     if (L.chunk("FONT", c, true)) load_font(L, c);
+    if (L.chunk("PFNT", c, true)) {
+        uint32_t n = c.u32(c.base);
+        for (uint32_t i = 0; i < n; i++) {
+            int64_t q = c.base + 4 + (int64_t)i * 12;
+            MenuFont m;
+            m.font = (int)c.u32(q);
+            m.sheet = (int)c.u32(q + 4);
+            m.x = c.u16(q + 8);
+            m.y = c.u16(q + 10);
+            g.menu_fonts.push_back(m);
+        }
+    }
     if (assets_only) {
         if (L.chunk("PTEX", c)) load_ptex(L, c);
         if (L.chunk("PSPL", c)) load_pspl(L, c);

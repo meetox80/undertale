@@ -227,6 +227,12 @@ struct Code {
     int slots = 0;
 };
 
+struct MenuFont {
+    int font = -1;
+    int sheet = -1;
+    int x = 0, y = 0;
+};
+
 struct Page {
     int lw = 0, lh = 0;
     int w = 0, h = 0;
@@ -299,6 +305,7 @@ struct Game {
     std::vector<Object> objects;
     std::vector<Room> rooms;
     std::vector<Page> pages;
+    std::vector<MenuFont> menu_fonts;
     std::vector<std::vector<Piece>> splits;
     std::vector<AudioBlob> audio;
     std::vector<std::string> audio_groups;

@@ -63,9 +63,35 @@ static Logo render_logo(const std::string& dir, const std::string& file, const c
     return out;
 }
 
-static Logo render_lines(const std::vector<std::string>& lines) {
+static std::vector<std::string> wrap_lines(const std::vector<std::string>& lines, double max_w) {
+    std::vector<std::string> out;
+    for (const std::string& line : lines) {
+        if (gm::text_width(line, -1, -1) <= max_w) {
+            out.push_back(line);
+            continue;
+        }
+        std::string cur;
+        size_t at = 0;
+        while (at < line.size()) {
+            size_t end = line.find(' ', at);
+            if (end == std::string::npos) end = line.size();
+            std::string word = line.substr(at, end - at);
+            std::string next = cur.empty() ? word : cur + " " + word;
+            if (!cur.empty() && gm::text_width(next, -1, -1) > max_w) {
+                out.push_back(cur);
+                cur = word;
+            } else {
+                cur = next;
+            }
+            at = end + 1;
+        }
+        out.push_back(cur);
+    }
+    return out;
+}
+
+static Logo render_lines(const std::vector<std::string>& lines, float k) {
     Logo out;
-    float k = std::max(1.0f, 1.0f / profile::SCALE);
     double tw = 0, lh = 0;
     for (const std::string& line : lines) {
         tw = std::max(tw, gm::text_width(line, -1, -1));
@@ -110,9 +136,39 @@ static void render_credit(const std::string& dir, const std::string& file, Logo&
             lines.push_back("");
             lines.push_back("");
             lines.push_back("PLEASE REPORT ALL ISSUES ON meetox80/undertale");
-            text = render_lines(lines);
-            prompt = render_lines({"Press any button to continue"});
-            gap = gm::text_height("A", -1, -1) * std::max(1.0f, 1.0f / profile::SCALE) * 2;
+            std::vector<std::string> prompt_lines = {"Press any button to continue"};
+            float k = std::max(1.0f, 1.0f / profile::SCALE);
+#if defined(__NDS__)
+            double texel = 1.0;
+            const gm::Font& f = g->fonts[font];
+            for (const gm::MenuFont& m : g->menu_fonts) {
+                if (m.font != font || f.tex < 0 || f.tex >= (int)g->items.size()) continue;
+                gm::TexItem& it = g->items[f.tex];
+                it.sx = (uint16_t)m.x;
+                it.sy = (uint16_t)m.y;
+                it.page = (int16_t)m.sheet;
+            }
+            if (f.tex >= 0 && f.tex < (int)g->items.size()) {
+                int page = g->items[f.tex].page;
+                if (page >= 0 && page < (int)g->pages.size() && g->pages[page].lw > 0) texel = (double)g->pages[page].w / g->pages[page].lw;
+            }
+            double lh = gm::text_height("A", -1, -1);
+            int most = std::max(1, (int)std::floor(k * profile::SCALE / texel + 1e-6));
+            for (int n = most; n >= 1; n--) {
+                k = (float)(n * texel / profile::SCALE);
+                double room = gfx::SCREEN_W * 0.96 / (k * profile::SCALE);
+                std::vector<std::string> body = wrap_lines(lines, room), ask = wrap_lines(prompt_lines, room);
+                double rows = (double)(body.size() + 1) + 2 + (double)(ask.size() + 1);
+                if (lh * k * rows * profile::SCALE <= gfx::SCREEN_H * 0.96 || n == 1) {
+                    lines = body;
+                    prompt_lines = ask;
+                    break;
+                }
+            }
+#endif
+            text = render_lines(lines, k);
+            prompt = render_lines(prompt_lines, k);
+            gap = gm::text_height("A", -1, -1) * k * 2;
             gm::g_draw = gm::DrawState();
         }
         gm::texture_slots_reset();
@@ -148,7 +204,12 @@ void show_credit(const MenuEntry& entry) {
             float sw = (float)gfx::SCREEN_W, sh = (float)gfx::SCREEN_H;
             float px = profile::SCALE < 1 ? profile::SCALE : 1.0f;
             float total = (float)(text.h + gap + prompt.h);
-            float fit = std::min(sw * 0.96f / (text.w * px), sh * 0.6f / (total * px));
+#if defined(__NDS__)
+            float tall = 0.96f;
+#else
+            float tall = 0.6f;
+#endif
+            float fit = std::min(sw * 0.96f / (text.w * px), sh * tall / (total * px));
             float k = (fit >= 1 ? std::floor(fit) : fit) * px;
             float w = text.w * k, h = total * k;
             float x = std::floor((sw - w) / 2), y = std::floor((sh - h) / 2);
