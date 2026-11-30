@@ -72,4 +72,9 @@ void mutex_lock(Mutex* m);
 void mutex_unlock(Mutex* m);
 void sleep_ms(int ms);
 
+void progress_span(float lo, float hi);
+void progress_set(float fraction);
+void progress_clear();
+float progress();
+
 }

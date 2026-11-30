@@ -1,7 +1,9 @@
+#include "../platform.h"
 #include "sys3ds.h"
 
 #include <3ds.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -31,24 +33,11 @@ static constexpr int HEART_W = 13;
 static constexpr int HEART_H = 11;
 static constexpr int HEART_SCALE = 4;
 
-struct Glyph {
-    char c;
-    const char* rows[9];
-};
-
-static const Glyph FONT[] = {
-    {'L', {"#....", "#....", "#....", "#....", "#....", "#....", "#####", ".....", "....."}},
-    {'o', {".....", ".....", ".###.", "#...#", "#...#", "#...#", ".###.", ".....", "....."}},
-    {'a', {".....", ".....", ".###.", "....#", ".####", "#...#", ".####", ".....", "....."}},
-    {'d', {"....#", "....#", ".##.#", "#..##", "#...#", "#...#", ".####", ".....", "....."}},
-    {'i', {"..#..", ".....", ".##..", "..#..", "..#..", "..#..", ".###.", ".....", "....."}},
-    {'n', {".....", ".....", "#.##.", "##..#", "#...#", "#...#", "#...#", ".....", "....."}},
-    {'g', {".....", ".....", ".####", "#...#", "#...#", "#...#", ".####", "....#", ".###."}},
-    {'.', {".....", ".....", ".....", ".....", ".....", ".....", "..#..", ".....", "....."}},
-};
-static constexpr int GLYPH_W = 5;
-static constexpr int GLYPH_ADVANCE = 6;
-static constexpr int TEXT_SCALE = 3;
+static constexpr int BAR_W = 200;
+static constexpr int BAR_H = 14;
+static constexpr int BAR_Y = 150;
+static constexpr int BAR_LINE = 2;
+static constexpr int BAR_GAP = 2;
 
 static LightLock g_lock = 1;
 static volatile u32 g_last = 0;
@@ -73,26 +62,26 @@ static void block(u8* fb, int fw, int x, int y, int s, u8 r, u8 g, u8 b) {
     }
 }
 
-static const Glyph* glyph(char c) {
-    for (const Glyph& g : FONT) {
-        if (g.c == c) return &g;
-    }
-    return nullptr;
-}
-
-static void text(u8* fb, int fw, int x, int y, const char* s) {
-    for (; *s; s++, x += GLYPH_ADVANCE * TEXT_SCALE) {
-        const Glyph* g = glyph(*s);
-        if (!g) continue;
-        for (int row = 0; row < 9; row++) {
-            for (int col = 0; col < GLYPH_W; col++) {
-                if (g->rows[row][col] == '#') block(fb, fw, x + col * TEXT_SCALE, y + row * TEXT_SCALE, TEXT_SCALE, 255, 255, 255);
-            }
+static void rect(u8* fb, int fw, int x, int y, int w, int h, u8 v) {
+    for (int px = std::max(0, x); px < std::min(W, x + w); px++) {
+        u8* col = fb + (size_t)px * fw * 3;
+        for (int py = std::max(0, y); py < std::min(H, y + h); py++) {
+            u8* p = col + (size_t)(fw - 1 - py) * 3;
+            p[0] = p[1] = p[2] = v;
         }
     }
 }
 
-static void draw(u8* fb, int fw, u32 ms) {
+static void bar(u8* fb, int fw, float fraction) {
+    int x = (W - BAR_W) / 2;
+    rect(fb, fw, x, BAR_Y, BAR_W, BAR_H, 255);
+    rect(fb, fw, x + BAR_LINE, BAR_Y + BAR_LINE, BAR_W - 2 * BAR_LINE, BAR_H - 2 * BAR_LINE, 0);
+    int inner = BAR_LINE + BAR_GAP;
+    int fill = (int)std::lround((BAR_W - 2 * inner) * std::clamp(fraction, 0.0f, 1.0f));
+    rect(fb, fw, x + inner, BAR_Y + inner, fill, BAR_H - 2 * inner, 255);
+}
+
+static void draw(u8* fb, int fw, u32 ms, float fraction) {
     double t = ms / 1000.0;
     double beat = std::fmod(t, 1.1);
     int pulse = beat < 0.12 ? 1 : (beat > 0.2 && beat < 0.3 ? 1 : 0);
@@ -104,18 +93,16 @@ static void draw(u8* fb, int fw, u32 ms) {
             if (HEART[row][col] == '#') block(fb, fw, hx + col * s, hy + row * s, s, 255, 0, 0);
         }
     }
-    static const char* const FRAMES[] = {"Loading", "Loading.", "Loading..", "Loading..."};
-    int full = (int)std::strlen(FRAMES[3]) * GLYPH_ADVANCE * TEXT_SCALE - TEXT_SCALE;
-    text(fb, fw, (W - full) / 2, 150, FRAMES[(ms / 400) % 4]);
+    if (fraction >= 0) bar(fb, fw, fraction);
 }
 
-static void present(bool shown, u32 ms) {
+static void present(bool shown, u32 ms, float fraction) {
     u16 fw = 0, fh = 0;
     u8* fb = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &fw, &fh);
     if (!fb || fw != H || fh != W) return;
     size_t bytes = (size_t)fw * fh * 3;
     std::memset(fb, 0, bytes);
-    if (shown) draw(fb, fw, ms);
+    if (shown) draw(fb, fw, ms, fraction);
     GSPGPU_FlushDataCache(fb, (u32)bytes);
     gfxScreenSwapBuffers(GFX_BOTTOM, false);
 }
@@ -123,6 +110,7 @@ static void present(bool shown, u32 ms) {
 static void run(void*) {
     bool shown = false;
     u32 shown_at = 0;
+    float eased = -1.0f;
     int clears = 0;
     while (!g_quit) {
         LightLock_Lock(&g_lock);
@@ -132,13 +120,20 @@ static void run(void*) {
             if (!shown && idle >= SHOW_AFTER_MS) {
                 shown = true;
                 shown_at = now;
+                eased = -1.0f;
+                plat::log("loading screen: shown after %u ms without a frame", (unsigned)idle);
             } else if (shown && idle < RESUMED_MS && now - shown_at >= MIN_SHOWN_MS) {
                 shown = false;
                 clears = 2;
+                plat::log("loading screen: hidden after %u ms", (unsigned)(now - shown_at));
             }
-            if (shown) present(true, now - shown_at);
+            float target = plat::progress();
+            if (target < 0) eased = -1.0f;
+            else if (eased < 0 || target < eased) eased = target;
+            else eased += (target - eased) * 0.35f;
+            if (shown) present(true, now - shown_at, eased);
             else if (clears > 0) {
-                present(false, 0);
+                present(false, 0, -1.0f);
                 clears--;
             }
         }
@@ -148,9 +143,9 @@ static void run(void*) {
     if (shown || clears > 0) {
         LightLock_Lock(&g_lock);
         if (!g_paused) {
-            present(false, 0);
+            present(false, 0, -1.0f);
             svcSleepThread(TICK_NS);
-            present(false, 0);
+            present(false, 0, -1.0f);
         }
         LightLock_Unlock(&g_lock);
     }
@@ -169,7 +164,10 @@ void stop() {
     for (int i = 0; i < 50 && !g_done; i++) svcSleepThread(10000000LL);
 }
 
-void frame() { g_last = now_ms(); }
+void frame() {
+    g_last = now_ms();
+    plat::progress_clear();
+}
 
 void pause(bool paused) {
     LightLock_Lock(&g_lock);

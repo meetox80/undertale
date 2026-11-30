@@ -89,7 +89,11 @@ struct Loader {
         c.whole = whole;
         if (!whole) return true;
         c.d.resize((size_t)c.len);
-        return read_range(g, c.base, c.d.data(), c.d.size());
+        constexpr size_t PIECE = 256u << 10;
+        for (size_t done = 0; done < c.d.size(); done += PIECE) {
+            if (!read_range(g, c.base + (int64_t)done, c.d.data() + done, std::min(PIECE, c.d.size() - done))) return false;
+        }
+        return true;
     }
 
     bool has_chunk(const char* name) {
@@ -111,9 +115,17 @@ struct Loader {
     }
 };
 
+static int64_t g_load_total = 0;
+static int64_t g_load_done = 0;
+
 bool read_range(Game& g, int64_t at, void* dst, size_t size) {
     if (!g.stream || !fs::seek(g.stream, at)) return false;
-    return fs::read(g.stream, dst, size) == size;
+    if (fs::read(g.stream, dst, size) != size) return false;
+    if (g_load_total > 0) {
+        g_load_done += (int64_t)size;
+        plat::progress_set((float)((double)g_load_done / (double)g_load_total));
+    }
+    return true;
 }
 
 const Glyph* Font::find(uint32_t ch) const {
@@ -570,6 +582,14 @@ bool load_game(Game& g, const std::string& dir, const std::string& file) {
     uint8_t h[8];
     if (!read_range(g, 0, h, 8) || std::memcmp(h, "FORM", 4) != 0) return false;
     Loader L(g);
+    g_load_total = 0;
+    g_load_done = 0;
+    struct LoadDone {
+        ~LoadDone() {
+            g_load_total = 0;
+            plat::progress_set(1.0f);
+        }
+    } load_done;
     int64_t end = 8 + (int64_t)bytes::le32(h + 4);
     for (int64_t p = 8; p + 8 <= end;) {
         if (!read_range(g, p, h, 8)) return false;
@@ -577,6 +597,7 @@ bool load_game(Game& g, const std::string& dir, const std::string& file) {
         std::memcpy(&key, h, 4);
         uint32_t len = bytes::le32(h + 4);
         L.dir[key] = {p + 8, len};
+        if (std::memcmp(h, "TXTR", 4) != 0 && std::memcmp(h, "AUDO", 4) != 0) g_load_total += len;
         p += 8 + (int64_t)len;
     }
     if (!L.chunk("STRG", L.strg, true)) return false;

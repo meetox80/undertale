@@ -127,6 +127,7 @@ static constexpr uint32_t ANY_BUTTON = BTN_UP | BTN_DOWN | BTN_LEFT | BTN_RIGHT 
 void show_credit(const MenuEntry& entry) {
     Logo text, prompt;
     double gap = 0;
+    plat::progress_span(0.0f, 1.0f);
     render_credit(entry.logo_dir, entry.logo_file, text, prompt, gap);
     double start = plat::time_seconds();
     uint64_t frames = 0;
@@ -168,7 +169,10 @@ void show_credit(const MenuEntry& entry) {
 int choose_title(const MenuEntry* entries, int count) {
     if (count <= 1) return 0;
     std::vector<Logo> logos;
-    for (int i = 0; i < count; i++) logos.push_back(render_logo(entries[i].logo_dir, entries[i].logo_file, entries[i].logo_sprite));
+    for (int i = 0; i < count; i++) {
+        plat::progress_span((float)i / count, (float)(i + 1) / count);
+        logos.push_back(render_logo(entries[i].logo_dir, entries[i].logo_file, entries[i].logo_sprite));
+    }
     int pick = 0;
     uint32_t prev = ~0u;
     int chosen = -1;

@@ -72,6 +72,7 @@ static int run_title(const Title& t, const std::string& sub) {
     for (;;) {
         gm::Game* game = new gm::Game();
         gm::g_game = game;
+        plat::progress_span(0.0f, 0.9f);
         if (!gm::load_game(*game, dir, file)) {
             plat::log("can't load %s/%s", dir.c_str(), file.c_str());
             return 1;
@@ -80,7 +81,9 @@ static int run_title(const Title& t, const std::string& sub) {
                   game->build, (unsigned)game->rooms.size(), (unsigned)game->objects.size(), (unsigned)game->codes.size());
         gm::g_save_dir = t.tag;
         plat::make_dir(fs::save_path(t.tag));
+        plat::progress_span(0.9f, 1.0f);
         if (!gm::boot(*game)) return 1;
+        plat::progress_set(1.0f);
         gm::sound_init();
         gm::random_seed((uint32_t)std::time(nullptr));
         gm::run_game();
