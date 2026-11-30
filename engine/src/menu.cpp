@@ -26,12 +26,21 @@ static bool load_menu_logo(const std::string& dir, Logo& out) {
     auto u32 = [&](size_t at) { return (uint32_t)f[at] | ((uint32_t)f[at + 1] << 8) | ((uint32_t)f[at + 2] << 16) | ((uint32_t)f[at + 3] << 24); };
     uint32_t w = u32(4), h = u32(8), stride = u32(12), rows = u32(16), raw = u32(20), packed = u32(24);
     if (!w || !h || raw != stride * rows || f.size() < 28 + 1024 + (size_t)packed) return false;
-    std::vector<uint32_t> palette(256);
+    uint32_t* palette = (uint32_t*)gfx::alloc(256 * sizeof(uint32_t));
+    uint8_t* px = (uint8_t*)gfx::alloc(raw);
+    if (!palette || !px) {
+        gfx::release(palette);
+        gfx::release(px);
+        return false;
+    }
     for (int i = 0; i < 256; i++) palette[i] = u32(28 + (size_t)i * 4);
-    std::vector<uint8_t> px(raw);
     uLongf len = raw;
-    if (uncompress(px.data(), &len, f.data() + 28 + 1024, packed) != Z_OK || len != raw) return false;
-    out.tex = gfx::texture_create((int)w, (int)h, (int)stride, (int)rows, gfx::Format::T8, px.data(), palette.data());
+    if (uncompress(px, &len, f.data() + 28 + 1024, packed) != Z_OK || len != raw) {
+        gfx::release(palette);
+        gfx::release(px);
+        return false;
+    }
+    out.tex = gfx::texture_create((int)w, (int)h, (int)stride, (int)rows, gfx::Format::T8, px, palette);
     out.w = (int)w;
     out.h = (int)h;
     return out.tex != nullptr;
