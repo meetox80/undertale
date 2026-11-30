@@ -40,6 +40,8 @@ static int find_region(Atlas* a, const WinItem* it) {
     return -1;
 }
 
+static int sheet_side(int used, int den) { return (den & (den - 1)) ? round_up(used > den ? used : den, den) : pow2_at_least(used, 16); }
+
 static void place(Atlas* a, Box* boxes, int nboxes, int page, int limit, int gutter, int align) {
     qsort(boxes, (size_t)nboxes, sizeof(Box), cmp_box);
     int sheet = -1, cx = 0, cy = 0, shelf = 0, used_w = 0, used_h = 0;
@@ -57,8 +59,8 @@ static void place(Atlas* a, Box* boxes, int nboxes, int page, int limit, int gut
         if (i == nboxes || sheet < 0 || cy + bh > limit) {
             if (sheet >= 0) {
                 Sheet* s = &a->sheets[sheet];
-                s->lw = pow2_at_least(used_w, 16);
-                s->lh = pow2_at_least(used_h, 16);
+                s->lw = sheet_side(used_w, a->den);
+                s->lh = sheet_side(used_h, a->den);
             }
             if (i == nboxes) break;
             a->sheets = xrealloc(a->sheets, sizeof(Sheet) * (size_t)(a->nsheets + 1));
@@ -126,6 +128,43 @@ static uint8_t* halve(const uint8_t* px, int w, int h) {
                 o[2] = (uint8_t)((sum[2] + sum[3] / 2) / sum[3]);
             }
             o[3] = (uint8_t)((sum[3] + 2) / 4);
+        }
+    }
+    return out;
+}
+
+static int overlap(int i, int num, int o, int den) {
+    int lo = i * num > o * den ? i * num : o * den;
+    int hi = (i + 1) * num < (o + 1) * den ? (i + 1) * num : (o + 1) * den;
+    return hi > lo ? hi - lo : 0;
+}
+
+static uint8_t* shrink(const uint8_t* px, int w, int h, int num, int den) {
+    int ow = w * num / den, oh = h * num / den;
+    uint8_t* out = xcalloc((size_t)ow * oh, 4);
+    for (int oy = 0; oy < oh; oy++) {
+        int y0 = oy * den / num, y1 = ((oy + 1) * den - 1) / num;
+        for (int ox = 0; ox < ow; ox++) {
+            int x0 = ox * den / num, x1 = ((ox + 1) * den - 1) / num;
+            double sw = 0, sa = 0, sc[3] = {0, 0, 0};
+            for (int y = y0; y <= y1 && y < h; y++) {
+                int wy = overlap(y, num, oy, den);
+                for (int x = x0; x <= x1 && x < w; x++) {
+                    double wt = (double)wy * overlap(x, num, ox, den);
+                    const uint8_t* s = px + ((size_t)y * w + x) * 4;
+                    double wa = wt * s[3];
+                    sw += wt;
+                    sa += wa;
+                    sc[0] += wa * s[0];
+                    sc[1] += wa * s[1];
+                    sc[2] += wa * s[2];
+                }
+            }
+            uint8_t* o = out + ((size_t)oy * ow + ox) * 4;
+            if (sa > 0) {
+                for (int c = 0; c < 3; c++) o[c] = (uint8_t)lrint(sc[c] / sa);
+            }
+            o[3] = sw > 0 ? (uint8_t)lrint(sa / sw) : 0;
         }
     }
     return out;
@@ -217,7 +256,185 @@ static int try_palette(Sheet* s, const uint8_t* px, uint8_t** out) {
     return 1;
 }
 
+#define NDS_ALPHA_CUT 102
+
+typedef struct {
+    uint16_t color;
+    uint32_t count;
+} Swatch;
+
+typedef struct {
+    int first, n;
+} Bin;
+
+static int chan(uint16_t c, int k) { return (c >> (5 * k)) & 31; }
+
+static int cmp_on(const void* a, const void* b, int k) {
+    uint16_t x = ((const Swatch*)a)->color, y = ((const Swatch*)b)->color;
+    int d = chan(x, k) - chan(y, k);
+    return d ? d : (int)x - (int)y;
+}
+
+static int cmp_red(const void* a, const void* b) { return cmp_on(a, b, 0); }
+
+static int cmp_green(const void* a, const void* b) { return cmp_on(a, b, 1); }
+
+static int cmp_blue(const void* a, const void* b) { return cmp_on(a, b, 2); }
+
+static int (*const CMP_CHAN[3])(const void*, const void*) = {cmp_red, cmp_green, cmp_blue};
+
+static int bin_range(const Swatch* sw, const Bin* b, int* axis) {
+    int best = -1;
+    for (int k = 0; k < 3; k++) {
+        int lo = 31, hi = 0;
+        for (int i = b->first; i < b->first + b->n; i++) {
+            int v = chan(sw[i].color, k);
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+        if (hi - lo > best) {
+            best = hi - lo;
+            *axis = k;
+        }
+    }
+    return best;
+}
+
+static int median_cut(Swatch* sw, int n, uint16_t* pal, int want) {
+    Bin bins[256];
+    int nb = 1;
+    bins[0] = (Bin){0, n};
+    while (nb < want) {
+        int pick = -1, axis = 0;
+        double score = 0;
+        for (int i = 0; i < nb; i++) {
+            if (bins[i].n < 2) continue;
+            int ax = 0;
+            int range = bin_range(sw, &bins[i], &ax);
+            double pop = 0;
+            for (int k = bins[i].first; k < bins[i].first + bins[i].n; k++) pop += sw[k].count;
+            double sc = range * sqrt(pop);
+            if (range > 0 && sc > score) {
+                score = sc;
+                pick = i;
+                axis = ax;
+            }
+        }
+        if (pick < 0) break;
+        Bin* b = &bins[pick];
+        qsort(sw + b->first, (size_t)b->n, sizeof(Swatch), CMP_CHAN[axis]);
+        double total = 0, run = 0;
+        for (int k = b->first; k < b->first + b->n; k++) total += sw[k].count;
+        int cut = b->first + 1;
+        for (int k = b->first; k < b->first + b->n - 1; k++) {
+            run += sw[k].count;
+            cut = k + 1;
+            if (run * 2 >= total) break;
+        }
+        bins[nb++] = (Bin){cut, b->first + b->n - cut};
+        b->n = cut - b->first;
+    }
+    for (int i = 0; i < nb; i++) {
+        double sum[3] = {0, 0, 0}, total = 0;
+        for (int k = bins[i].first; k < bins[i].first + bins[i].n; k++) {
+            for (int c = 0; c < 3; c++) sum[c] += chan(sw[k].color, c) * (double)sw[k].count;
+            total += sw[k].count;
+        }
+        uint16_t c = 0;
+        for (int ch = 0; ch < 3; ch++) c |= (uint16_t)((int)lrint(sum[ch] / total) << (5 * ch));
+        pal[i] = c;
+    }
+    return nb;
+}
+
+static uint32_t expand555(uint16_t c) {
+    uint32_t out = 0xFF000000u;
+    for (int k = 0; k < 3; k++) {
+        uint32_t v = (uint32_t)chan(c, k);
+        out |= ((v << 3) | (v >> 2)) << (8 * k);
+    }
+    return out;
+}
+
+static void encode_nds(Sheet* s, const uint8_t* px) {
+    size_t n = (size_t)s->w * s->h;
+    uint16_t* c15 = xmalloc(n * sizeof(uint16_t));
+    uint32_t* counts = xcalloc(32768, sizeof(uint32_t));
+    for (size_t i = 0; i < n; i++) {
+        const uint8_t* p = px + i * 4;
+        if (p[3] < NDS_ALPHA_CUT) {
+            c15[i] = 0xFFFF;
+            continue;
+        }
+        uint16_t c = 0;
+        for (int k = 0; k < 3; k++) c |= (uint16_t)(((p[k] * 31 + 127) / 255) << (5 * k));
+        c15[i] = c;
+        counts[c]++;
+    }
+    int unique = 0;
+    for (int c = 0; c < 32768; c++) unique += counts[c] != 0;
+    Swatch* sw = xmalloc((size_t)(unique ? unique : 1) * sizeof(Swatch));
+    int k = 0;
+    for (int c = 0; c < 32768; c++) {
+        if (counts[c]) sw[k++] = (Swatch){(uint16_t)c, counts[c]};
+    }
+    uint16_t pal[255];
+    int npal;
+    if (unique <= 255) {
+        for (int i = 0; i < unique; i++) pal[i] = sw[i].color;
+        npal = unique;
+    } else {
+        npal = median_cut(sw, unique, pal, 255);
+    }
+    uint8_t* map = xcalloc(32768, 1);
+    for (int c = 0; c < 32768; c++) {
+        if (!counts[c]) continue;
+        int best = 0, gap = 1 << 30;
+        for (int i = 0; i < npal; i++) {
+            int d = 0;
+            for (int ch = 0; ch < 3; ch++) {
+                int e = chan((uint16_t)c, ch) - chan(pal[i], ch);
+                d += e * e;
+            }
+            if (d < gap) {
+                gap = d;
+                best = i;
+            }
+        }
+        map[c] = (uint8_t)(best + 1);
+    }
+    s->palette[0] = 0;
+    for (int i = 0; i < 255; i++) s->palette[i + 1] = i < npal ? expand555(pal[i]) : 0;
+    s->format = 4;
+    s->has_palette = 1;
+    s->stride = pow2_at_least(s->w, 8);
+    s->rows = pow2_at_least(s->h, 8);
+    size_t raw_len = (size_t)s->stride * s->rows;
+    uint8_t* raw = xcalloc(raw_len, 1);
+    for (int r = 0; r < s->h; r++) {
+        for (int c = 0; c < s->w; c++) {
+            uint16_t v = c15[(size_t)r * s->w + c];
+            raw[(size_t)r * s->stride + c] = v == 0xFFFF ? 0 : map[v];
+        }
+    }
+    free(map);
+    free(sw);
+    free(counts);
+    free(c15);
+    mz_ulong cap = mz_compressBound((mz_ulong)raw_len);
+    buf_reserve(&s->data, cap);
+    mz_ulong clen = cap;
+    if (mz_compress2(s->data.data, &clen, raw, (mz_ulong)raw_len, 6) != MZ_OK) fatal("texture compression failed");
+    s->data.len = clen;
+    s->raw_len = (uint32_t)raw_len;
+    free(raw);
+}
+
 static void encode(Sheet* s, const uint8_t* px) {
+    if (g_target->layout == TEX_NDS) {
+        encode_nds(s, px);
+        return;
+    }
     uint8_t* idx = NULL;
     size_t raw_len;
     uint8_t* raw;
@@ -294,7 +511,7 @@ static void page_job(void* ctx, int page) {
     int pw, ph;
     uint8_t* src = gm_texture_decode(w->data.data + pg->data_at, pg->size, &pw, &ph);
     if (!src) fatal("can't decode texture page %d", page);
-    int gutter = a->scale < 1 ? 2 : 1;
+    int gutter = a->scale < 1 ? (a->den > 2 ? a->den : 2) : 1;
     for (int si = first; si < a->nsheets && a->sheets[si].page == page; si++) {
         Sheet* s = &a->sheets[si];
         uint8_t* px = xcalloc((size_t)s->lw * s->lh, 4);
@@ -310,12 +527,18 @@ static void page_job(void* ctx, int page) {
                 if (p->sheet == si) copy_box(px, s->lw, s->lh, src, pw, ph, rg->sx + p->x, rg->sy + p->y, p->w, p->h, p->dx, p->dy, gutter);
             }
         }
-        if (a->scale < 1) {
+        if (a->num == 1 && a->den == 2) {
             uint8_t* half = halve(px, s->lw, s->lh);
             free(px);
             px = half;
             s->w = s->lw / 2;
             s->h = s->lh / 2;
+        } else if (a->num < a->den) {
+            uint8_t* small = shrink(px, s->lw, s->lh, a->num, a->den);
+            free(px);
+            px = small;
+            s->w = s->lw * a->num / a->den;
+            s->h = s->lh * a->num / a->den;
         } else {
             s->w = s->lw;
             s->h = s->lh;
@@ -329,6 +552,15 @@ static void page_job(void* ctx, int page) {
 int atlas_build(const Win* w, double scale, Atlas* a, int jobs) {
     memset(a, 0, sizeof *a);
     a->scale = scale;
+    a->num = 0;
+    for (int d = 1; d <= 64 && !a->num; d++) {
+        double n = scale * d;
+        if (fabs(n - floor(n + 0.5)) < 1e-6) {
+            a->num = (int)floor(n + 0.5);
+            a->den = d;
+        }
+    }
+    if (!a->num) fatal("texture scale %.4f isn't a simple fraction", scale);
     a->item_region = xcalloc((size_t)(w->nitems ? w->nitems : 1), sizeof(int));
     for (int i = 0; i < w->nitems; i++) {
         const WinItem* it = &w->items[i];
@@ -351,9 +583,10 @@ int atlas_build(const Win* w, double scale, Atlas* a, int jobs) {
         }
         a->item_region[i] = r;
     }
-    int limit = (int)(g_target->max_tex / scale);
-    int gutter = scale < 1 ? 2 : 1;
-    int align = scale < 1 ? 2 : 1;
+    int limit = (int)(g_target->max_tex / scale + 1e-6);
+    limit -= limit % a->den;
+    int gutter = scale < 1 ? (a->den > 2 ? a->den : 2) : 1;
+    int align = scale < 1 ? a->den : 1;
     int span = limit - gutter * 2 - 2;
     for (int page = 0; page < w->npages; page++) {
         Box* boxes = NULL;

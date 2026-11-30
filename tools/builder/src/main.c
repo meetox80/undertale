@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "audio.h"
 #include "convert.h"
 #include "detect.h"
 #include "games.h"
@@ -47,6 +48,11 @@ typedef struct {
     int files;
     int done;
     const char* movies;
+    char** sound_name;
+    char** sound_src;
+    Buf* sound_out;
+    int* sound_ok;
+    int sounds;
 } Walk;
 
 static int keep_file(const char* name) {
@@ -94,7 +100,60 @@ static int pak_ready_movie(Walk* w, const char* name) {
     return ok;
 }
 
+static int is_sound(const char* name) { return str_ends_with_ci(name, ".ogg") || str_ends_with_ci(name, ".wav"); }
+
+static void sound_job(void* ctx, int i) {
+    Walk* w = ctx;
+    Buf in = {0};
+    memset(&w->sound_out[i], 0, sizeof(Buf));
+    w->sound_ok[i] = file_read(w->sound_src[i], &in) && audio_to_nds(in.data, in.len, 0, &w->sound_out[i]);
+    buf_free(&in);
+}
+
+static int flush_sounds(Walk* w) {
+    if (!w->sounds) return 1;
+    w->sound_out = xcalloc((size_t)w->sounds, sizeof(Buf));
+    w->sound_ok = xcalloc((size_t)w->sounds, sizeof(int));
+    run_jobs_quiet(sound_job, w, w->sounds, w->jobs);
+    int ok = 1;
+    for (int i = 0; i < w->sounds; i++) {
+        if (ok && !w->sound_ok[i]) {
+            fprintf(stderr, "error: can't decode the sound %s\n", w->sound_src[i]);
+            ok = 0;
+        }
+        ok = ok && pak_add(w->pak, w->sound_name[i], w->sound_out[i].data, w->sound_out[i].len);
+        buf_free(&w->sound_out[i]);
+        free(w->sound_name[i]);
+        free(w->sound_src[i]);
+    }
+    free(w->sound_out);
+    free(w->sound_ok);
+    free(w->sound_name);
+    free(w->sound_src);
+    w->sound_out = NULL;
+    w->sound_ok = NULL;
+    w->sound_name = NULL;
+    w->sound_src = NULL;
+    w->sounds = 0;
+    return ok;
+}
+
+static int pak_file(Walk* w, const char* name, const char* src) {
+    if (g_target->id != TARGET_NDS || !is_sound(name)) return pak_add_file(w->pak, name, src);
+    w->sound_name = xrealloc(w->sound_name, sizeof(char*) * (size_t)(w->sounds + 1));
+    w->sound_src = xrealloc(w->sound_src, sizeof(char*) * (size_t)(w->sounds + 1));
+    w->sound_name[w->sounds] = xstrdup(name);
+    w->sound_src[w->sounds] = xstrdup(src);
+    w->sounds++;
+    return w->sounds < w->jobs * 4 ? 1 : flush_sounds(w);
+}
+
 static int pak_movie(Walk* w, const char* name, const char* src) {
+    if (g_target->id == TARGET_NDS) {
+        static int told = 0;
+        if (!told++) log_msg("the DS has no movie player, so the movies are left out");
+        return 1;
+    }
     if (w->movies) return pak_ready_movie(w, name);
     if (!movies_possible()) return 1;
     Buf utv = {0}, ogg = {0};
@@ -139,7 +198,7 @@ static int walk(Walk* w, const char* dir, const char* prefix, int depth) {
         } else if (keep_file(files[i])) {
             if (w->pass == PASS_COUNT) w->files++;
             else if (w->pass == PASS_FILES) {
-                ok = pak_add_file(w->pak, name, full);
+                ok = pak_file(w, name, full);
                 progress_items(++w->done, w->files);
             }
         }
@@ -299,6 +358,7 @@ static int build(const Games* g, const char* out, const Options* o, char** targe
     log_msg("audio");
     progress_phase("audio", NULL);
     ok = ok && walk_games(&w, g, PASS_FILES);
+    ok = flush_sounds(&w) && ok;
     log_msg("write");
     progress_phase("write", package_write_text(pkg));
     if (opened) ok = pak_finish(&pak, &pak_len) && ok;

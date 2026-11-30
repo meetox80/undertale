@@ -36,6 +36,8 @@ extern const unsigned char embedded_ps3_eboot[];
 extern const size_t embedded_ps3_eboot_size;
 extern const unsigned char embedded_ps2_elf[];
 extern const size_t embedded_ps2_elf_size;
+extern const unsigned char embedded_nds_engine[];
+extern const size_t embedded_nds_engine_size;
 extern const unsigned char embedded_xenon_elf[];
 extern const size_t embedded_xenon_elf_size;
 
@@ -49,6 +51,7 @@ static Blob embedded(TargetId id) {
         case TARGET_PS3: return (Blob){embedded_ps3_eboot, embedded_ps3_eboot_size};
         case TARGET_PS2: return (Blob){embedded_ps2_elf, embedded_ps2_elf_size};
         case TARGET_XENON: return (Blob){embedded_xenon_elf, embedded_xenon_elf_size};
+        case TARGET_NDS: return (Blob){embedded_nds_engine, embedded_nds_engine_size};
         default: return (Blob){NULL, 0};
     }
 }
@@ -95,6 +98,7 @@ struct Package {
     Buf icon_icn;
     Buf rpx;
     Wuhb wuhb;
+    Buf nds;
     uint64_t pak_len;
 };
 
@@ -369,9 +373,53 @@ static char* data_path(TargetId id, const char* out, const char* title, int usb)
             if (usb) return str_fmt("%s/undertale/undertale.pak", out);
             return str_ends_with_ci(out, ".iso") ? xstrdup(out) : str_fmt("%s/%s.iso", out, title);
         case TARGET_XENON: return str_fmt("%s/undertale/undertale.pak", out);
+        case TARGET_NDS: return str_fmt("%s/undertale/undertale.pak", out);
         case TARGET_DESKTOP: return str_ends_with_ci(out, ".pak") ? xstrdup(out) : path_join(out, "undertale.pak");
         default: return NULL;
     }
+}
+
+static uint32_t rd32le(const uint8_t* p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+
+static void wr32le(uint8_t* p, uint32_t v) {
+    for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
+
+static uint16_t nds_crc16(const uint8_t* p, size_t n) {
+    uint16_t crc = 0xFFFF;
+    for (size_t i = 0; i < n; i++) {
+        crc ^= p[i];
+        for (int k = 0; k < 8; k++) crc = (uint16_t)(crc & 1 ? (crc >> 1) ^ 0xA001 : crc >> 1);
+    }
+    return crc;
+}
+
+static int nds_brand(Buf* rom, const Games* g) {
+    if (rom->len < 0x200 || nds_crc16(rom->data, 0x15E) != (uint16_t)(rom->data[0x15E] | (rom->data[0x15F] << 8))) {
+        fprintf(stderr, "error: the DS engine is not a valid .nds\n");
+        return 0;
+    }
+    uint8_t banner[0x840];
+    assets_build_nds_banner(g, banner);
+    uint32_t at = rd32le(rom->data + 0x68);
+    if (!at || (size_t)at + sizeof banner > rom->len) {
+        while (rom->len % 0x200) buf_put(rom, "\0", 1);
+        at = (uint32_t)rom->len;
+        buf_zero(rom, sizeof banner);
+        wr32le(rom->data + 0x68, at);
+        wr32le(rom->data + 0x80, (uint32_t)rom->len);
+        uint16_t crc = nds_crc16(rom->data, 0x15E);
+        rom->data[0x15E] = (uint8_t)crc;
+        rom->data[0x15F] = (uint8_t)(crc >> 8);
+    }
+    memcpy(rom->data + at, banner, sizeof banner);
+    const char* name = g->root[GAME_UNDERTALE] ? "Undertale" : "Deltarune";
+    memset(rom->data, 0, 12);
+    memcpy(rom->data, name, strlen(name));
+    uint16_t crc = nds_crc16(rom->data, 0x15E);
+    rom->data[0x15E] = (uint8_t)crc;
+    rom->data[0x15F] = (uint8_t)(crc >> 8);
+    return 1;
 }
 
 Package* package_open(const char* out, const char* engine_path, const Games* g, int usb) {
@@ -434,6 +482,9 @@ Package* package_open(const char* out, const char* engine_path, const Games* g, 
                 fprintf(stderr, "error: the Xbox 360 engine is not a valid XeLL ELF\n");
                 ok = 0;
             }
+            break;
+        case TARGET_NDS:
+            ok = ok && read_engine(TARGET_NDS, engine_path, &p->nds) && nds_brand(&p->nds, g);
             break;
         case TARGET_DESKTOP: break;
         default: ok = 0; break;
@@ -538,6 +589,14 @@ int package_finish(Package* p) {
         free(elf);
         return ok;
     }
+    if (p->id == TARGET_NDS) {
+        char* rom = path_join(p->out, "undertale.nds");
+        int ok = file_write(rom, p->nds.data, p->nds.len);
+        if (!ok) fprintf(stderr, "error: cannot write %s\n", rom);
+        p->summary = str_fmt("%s and %s", rom, p->data_path);
+        free(rom);
+        return ok;
+    }
     p->summary = xstrdup(p->data_path);
     return 1;
 }
@@ -571,6 +630,7 @@ void package_free(Package* p) {
     buf_free(&p->icon_sys);
     buf_free(&p->icon_icn);
     buf_free(&p->rpx);
+    buf_free(&p->nds);
     buf_free(&p->wuhb.meta);
     buf_free(&p->wuhb.icon);
     buf_free(&p->wuhb.tv);
@@ -594,6 +654,7 @@ const char* package_finish_text(const Package* p) {
         case TARGET_PS3: return "Sealing the PS3 package";
         case TARGET_PS2: return p->usb ? "Writing " PS2_ELF_NAME : "Finishing up";
         case TARGET_XENON: return "Writing xenon.elf";
+        case TARGET_NDS: return "Writing undertale.nds";
         default: return "Finishing up";
     }
 }
@@ -744,6 +805,7 @@ const char* package_out_prompt(int usb) {
             if (usb) return "Choose where to save it: a USB drive formatted as FAT32, or any folder (an undertale folder will be created inside)";
             return "Choose where to save it: the DVD folder of your Open PS2 Loader drive, or any folder (an .iso file will be created inside)";
         case TARGET_XENON: return "Choose where to save it: a USB drive formatted as FAT32, or any folder (xenon.elf and an undertale folder will be created inside)";
+        case TARGET_NDS: return "Choose where to save it: the root of your flashcart's or DSi's SD card, or any folder (undertale.nds and an undertale folder will be created inside)";
         default: return "Choose where to save it: your memory stick, or any folder (a PSP folder will be created inside)";
     }
 }
@@ -782,6 +844,11 @@ char* package_done_message(const char* out, const char* title, int usb) {
             return str_fmt("Done!\n\nIn %s you will find xenon.elf and an undertale folder.\n\n1. Copy both to the root of a FAT32 USB drive, if they are "
                            "not on one already.\n2. Plug the drive into an Xbox 360 with RGH or JTAG and boot XeLL. It loads xenon.elf from the drive "
                            "and %s starts. Saves go to the undertale folder on the drive.",
+                           out, title);
+        case TARGET_NDS:
+            return str_fmt("Done!\n\nIn %s you will find undertale.nds and an undertale folder.\n\nIf you picked the root of your SD card, %s is ready to "
+                           "start from your flashcart's menu or TWiLight Menu++. Otherwise copy both to the root of the card, so the game data ends up at "
+                           "/undertale/undertale.pak.",
                            out, title);
         case TARGET_3DS: {
             char* cia = str_fmt("%s/3ds/undertale/undertale.cia", out);

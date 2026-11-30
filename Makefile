@@ -1,6 +1,7 @@
 PSPDEV ?= $(CURDIR)/_deps/pspdev
 VITASDK ?= $(CURDIR)/_deps/vitasdk
 DEVKITPRO ?= $(CURDIR)/_deps/devkitpro
+DEVKITPRO_NDS ?= $(CURDIR)/_deps/devkitpro-nds
 PS3DEV ?= $(CURDIR)/_deps/ps3dev
 PS2DEV ?= $(CURDIR)/_deps/ps2dev
 DEVKITXENON ?= $(CURDIR)/_deps/xenon
@@ -32,6 +33,7 @@ CONSOLES := psp vita 3ds wii wiiu ps3 ps2 xbox360
 PLAY_psp := PSP/GAME/UNDERTALE/undertale.pak
 PLAY_vita := data/undertale/undertale.pak
 PLAY_3ds := 3ds/undertale/undertale.pak
+PLAY_nds := undertale/undertale.pak
 PLAY_wii := apps/undertale/undertale.pak
 PLAY_wiiu := wiiu/apps/undertale/undertale.pak
 PLAY_ps3 := undertale.pak
@@ -41,7 +43,7 @@ PROFILE_xbox360 := xenon
 RUN_ps3 := --pak "$(OUT)/undertale.pak"
 RUN_ps2 := --pak "$(OUT)/undertale.pak"
 
-.PHONY: all help engines $(CONSOLES) psp-toolchain vita-toolchain 3ds-toolchain wii-toolchain wiiu-toolchain ps3-toolchain ps2-toolchain \
+.PHONY: all help engines $(CONSOLES) nds nds-toolchain psp-toolchain vita-toolchain 3ds-toolchain wii-toolchain wiiu-toolchain ps3-toolchain ps2-toolchain \
 	xbox360-toolchain vita3k cemu zig tailwind vita-shaders wiiu-shaders ps3-shaders xbox360-shaders desktop builder test run play release web \
 	web-serve clean
 
@@ -54,6 +56,7 @@ help:
 	@echo "make vita             build the PS Vita engine (build/vita/eboot.bin and param.sfo)"
 	@echo "make 3ds              build the 3DS engine (build/3ds/undertale.3dsx)"
 	@echo "make 3ds DEV=1        build it with the watchdog, crash reports and extra logging"
+	@echo "make nds              build the DS engine (build/nds/undertale.nds)"
 	@echo "make wii              build the Wii engine (build/wii/undertale.dol)"
 	@echo "make wiiu             build the Wii U engine (build/wiiu/undertale.rpx)"
 	@echo "make ps3              build the PS3 engine (build/ps3/EBOOT.BIN)"
@@ -62,6 +65,7 @@ help:
 	@echo "make psp-toolchain    download the pspdev toolchain into _deps/pspdev"
 	@echo "make vita-toolchain   download vitasdk into _deps/vitasdk"
 	@echo "make 3ds-toolchain    download devkitARM, libctru, citro3d and the 3DS portlibs into _deps/devkitpro"
+	@echo "make nds-toolchain    download devkitARM, libnds, calico, libfat and maxmod into _deps/devkitpro-nds"
 	@echo "make wii-toolchain    download devkitPPC, libogc and the Wii portlibs into _deps/devkitpro"
 	@echo "make wiiu-toolchain   download devkitPPC, wut and the Wii U portlibs into _deps/devkitpro"
 	@echo "make ps3-toolchain    download the ps3dev toolchain and build PSL1GHT, zlib, libogg and libvorbis into _deps/ps3dev"
@@ -99,6 +103,11 @@ $(VITASDK)/bin/arm-vita-eabi-gcc:
 
 $(DEVKITPRO)/.complete-3ds:
 	./scripts/setup-devkitpro.sh 3ds
+
+nds-toolchain: $(DEVKITPRO_NDS)/.complete-nds
+
+$(DEVKITPRO_NDS)/.complete-nds:
+	./scripts/setup-devkitpro.sh nds
 
 wii-toolchain: $(DEVKITPRO)/.complete-wii
 
@@ -158,6 +167,10 @@ vita: vita-toolchain
 3ds: 3ds-toolchain
 	cmake -S engine -B build/3ds -DCMAKE_TOOLCHAIN_FILE=$(DEVKITPRO)/cmake/3DS.cmake -DCMAKE_BUILD_TYPE=Release -DPORT_DEV=$(if $(DEV),ON,OFF)
 	cmake --build build/3ds -j$(JOBS)
+
+nds: nds-toolchain
+	DEVKITPRO=$(DEVKITPRO_NDS) DEVKITARM=$(DEVKITPRO_NDS)/devkitARM cmake -S engine -B build/nds -DCMAKE_TOOLCHAIN_FILE=$(DEVKITPRO_NDS)/cmake/NDS.cmake -DCMAKE_BUILD_TYPE=Release
+	DEVKITPRO=$(DEVKITPRO_NDS) DEVKITARM=$(DEVKITPRO_NDS)/devkitARM cmake --build build/nds -j$(JOBS)
 
 wii: wii-toolchain
 	cmake -S engine -B build/wii -DCMAKE_TOOLCHAIN_FILE=$(DEVKITPRO)/cmake/Wii.cmake -DCMAKE_BUILD_TYPE=Release

@@ -11,6 +11,7 @@ static const Target TARGETS[TARGET_COUNT] = {
     {TARGET_PS3, "ps3", "PS3", 1.0, 2048, TEX_ARGB, 0, 0.5},
     {TARGET_PS2, "ps2", "PS2", 0.5, 512, TEX_GS, 0, 0.5},
     {TARGET_XENON, "xbox360", "Xbox 360", 1.0, 2048, TEX_ARGB, 0, 0.5},
+    {TARGET_NDS, "nds", "DS", 0.4, 256, TEX_NDS, 1, 0},
     {TARGET_DESKTOP, "desktop", "desktop", 1.0, 2048, TEX_LINEAR, 0, 0.5},
 };
 

@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "atrac3.h"
+#include "audio.h"
 #include "util.h"
 
 #define STB_VORBIS_HEADER_ONLY
@@ -15,33 +16,11 @@
 #define FADE_SECONDS 3.0
 #define PEAK 0.8
 #define MAX_GAIN 2.0
-#define CUTOFF 0.485
-#define ZEROS 32
-#define KAISER_BETA 9.0
 
 static const char* const MENU_MUSIC[GAME_COUNT] = {"mus_menu0.ogg", "mus/AUDIO_DRONE.ogg"};
 static const char* const TITLE_NOISE[GAME_COUNT] = {"mus_intronoise.ogg", "chapter1_windows/AUDIO_INTRONOISE.ogg"};
 
 static const double PI = 3.14159265358979323846;
-
-static double bessel_i0(double x) {
-    double sum = 1, term = 1;
-    for (int k = 1; k < 64 && term > sum * 1e-15; k++) {
-        double h = x / (2.0 * k);
-        term *= h * h;
-        sum += term;
-    }
-    return sum;
-}
-
-static uint32_t gcd(uint32_t a, uint32_t b) {
-    while (b) {
-        uint32_t t = a % b;
-        a = b;
-        b = t;
-    }
-    return a;
-}
 
 static float* decode(const Buf* ogg, uint32_t to, size_t limit, uint32_t* rate, size_t* frames) {
     int err = 0;
@@ -72,47 +51,6 @@ static float* decode(const Buf* ogg, uint32_t to, size_t limit, uint32_t* rate, 
     return pcm;
 }
 
-static float* resample(const float* in, size_t frames, uint32_t from, uint32_t to, size_t count) {
-    uint32_t g = gcd(to, from);
-    uint32_t up = to / g, down = from / g;
-    double fc = CUTOFF * (from > to ? (double)to / from : 1.0);
-    int half = (int)ceil(ZEROS / (2.0 * fc));
-    int taps = half * 2;
-    float* kernel = xmalloc((size_t)up * (size_t)taps * sizeof(float));
-    double norm = bessel_i0(KAISER_BETA);
-    for (uint32_t p = 0; p < up; p++) {
-        float* k = kernel + (size_t)p * (size_t)taps;
-        double sum = 0;
-        for (int j = 0; j < taps; j++) {
-            double t = (double)p / up + half - 1 - j;
-            double u = t / half;
-            double w = fabs(u) < 1 ? bessel_i0(KAISER_BETA * sqrt(1 - u * u)) / norm : 0;
-            double a = 2 * fc * t;
-            double s = fabs(a) < 1e-12 ? 1 : sin(PI * a) / (PI * a);
-            k[j] = (float)(2 * fc * s * w);
-            sum += k[j];
-        }
-        for (int j = 0; j < taps; j++) k[j] = (float)(k[j] / sum);
-    }
-    float* out = xmalloc(count * 2 * sizeof(float));
-    for (size_t m = 0; m < count; m++) {
-        uint64_t pos = (uint64_t)m * down;
-        int64_t base = (int64_t)(pos / up) - half + 1;
-        const float* k = kernel + (size_t)(pos % up) * (size_t)taps;
-        float l = 0, r = 0;
-        for (int j = 0; j < taps; j++) {
-            int64_t at = base + j;
-            if (at < 0 || at >= (int64_t)frames) continue;
-            l += in[at * 2] * k[j];
-            r += in[at * 2 + 1] * k[j];
-        }
-        out[m * 2] = l;
-        out[m * 2 + 1] = r;
-    }
-    free(kernel);
-    return out;
-}
-
 static float* game_pcm(const Games* g, const char* const* names, uint32_t rate, size_t limit, size_t* count) {
     for (int k = 0; k < GAME_COUNT; k++) {
         if (!g->root[k]) continue;
@@ -130,7 +68,7 @@ static float* game_pcm(const Games* g, const char* const* names, uint32_t rate, 
         }
         *count = (size_t)((uint64_t)frames * rate / from);
         if (*count > limit) *count = limit;
-        float* wave = resample(pcm, frames, from, rate, *count);
+        float* wave = audio_resample(pcm, frames, 2, from, rate, *count);
         free(pcm);
         return wave;
     }

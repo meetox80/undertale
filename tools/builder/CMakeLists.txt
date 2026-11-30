@@ -17,7 +17,7 @@ file(MAKE_DIRECTORY ${GEN})
 set(ENGINE_BLOBS)
 foreach(pair "psp/EBOOT.PBP:embedded_psp_eboot" "vita/eboot.bin:embedded_vita_eboot" "vita/param.sfo:embedded_vita_sfo"
              "3ds/undertale.3dsx:embedded_3ds_engine" "3ds/undertale-forwarder.elf:embedded_3ds_forwarder" "wii/undertale.dol:embedded_wii_dol"
-             "wiiu/undertale.rpx:embedded_wiiu_rpx" "ps3/EBOOT.BIN:embedded_ps3_eboot" "ps2/UNDERTALE.ELF:embedded_ps2_elf" "xenon/xenon.elf:embedded_xenon_elf")
+             "wiiu/undertale.rpx:embedded_wiiu_rpx" "ps3/EBOOT.BIN:embedded_ps3_eboot" "ps2/UNDERTALE.ELF:embedded_ps2_elf" "xenon/xenon.elf:embedded_xenon_elf" "nds/undertale.nds:embedded_nds_engine")
   string(REPLACE ":" ";" parts ${pair})
   list(GET parts 0 engine_file)
   list(GET parts 1 engine_sym)

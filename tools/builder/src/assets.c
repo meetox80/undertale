@@ -260,6 +260,80 @@ int assets_build_smdh(const Games* g, Buf* out) {
     return 1;
 }
 
+static uint16_t bgr555(const uint8_t* p) { return (uint16_t)((p[0] >> 3) | ((p[1] >> 3) << 5) | ((p[2] >> 3) << 10)); }
+
+static int nearest555(const uint16_t* pal, int n, uint16_t c) {
+    int best = 0, gap = 1 << 30;
+    for (int i = 0; i < n; i++) {
+        int d = 0;
+        for (int k = 0; k < 3; k++) {
+            int e = ((c >> (5 * k)) & 31) - ((pal[i] >> (5 * k)) & 31);
+            d += e * e;
+        }
+        if (d < gap) {
+            gap = d;
+            best = i;
+        }
+    }
+    return best;
+}
+
+static uint16_t crc16_modbus(const uint8_t* p, size_t n) {
+    uint16_t crc = 0xFFFF;
+    for (size_t i = 0; i < n; i++) {
+        crc ^= p[i];
+        for (int k = 0; k < 8; k++) crc = (uint16_t)(crc & 1 ? (crc >> 1) ^ 0xA001 : crc >> 1);
+    }
+    return crc;
+}
+
+int assets_build_nds_banner(const Games* g, uint8_t* b) {
+    memset(b, 0, 0x840);
+    b[0] = 1;
+    const char* title = games_title(g);
+    char* text = str_fmt("%s\nunofficial DS port\nkotwicha", title);
+    for (int i = 0; i < 6; i++) put_utf16(b + 0x240 + (size_t)i * 0x100, 0x100, text);
+    free(text);
+    Art a;
+    int have = art_load(g, &a);
+    if (have) {
+        Image* icon = emblem(&a, 32, 32);
+        art_free(&a);
+        static uint32_t counts[32768];
+        memset(counts, 0, sizeof counts);
+        for (int i = 0; i < 32 * 32; i++) counts[bgr555(icon->px + (size_t)i * 4)]++;
+        uint16_t pal[15];
+        int n = 0;
+        for (; n < 15; n++) {
+            int best = -1;
+            for (int c = 0; c < 32768; c++) {
+                if (counts[c] && (best < 0 || counts[c] > counts[best])) best = c;
+            }
+            if (best < 0) break;
+            pal[n] = (uint16_t)best;
+            counts[best] = 0;
+        }
+        for (int i = 0; i < n; i++) {
+            b[0x222 + i * 2] = (uint8_t)pal[i];
+            b[0x223 + i * 2] = (uint8_t)(pal[i] >> 8);
+        }
+        for (int y = 0; y < 32; y++) {
+            for (int x = 0; x < 32; x++) {
+                int idx = 1 + nearest555(pal, n, bgr555(icon->px + ((size_t)y * 32 + x) * 4));
+                size_t at = 0x20 + (size_t)((y >> 3) * 4 + (x >> 3)) * 32 + (size_t)(y & 7) * 4 + (size_t)((x & 7) >> 1);
+                b[at] |= (uint8_t)(x & 1 ? idx << 4 : idx);
+            }
+        }
+        img_free(icon);
+    } else {
+        log_msg("  warning: the title art is missing, the DS menu will show no icon");
+    }
+    uint16_t crc = crc16_modbus(b + 0x20, 0x820);
+    b[2] = (uint8_t)crc;
+    b[3] = (uint8_t)(crc >> 8);
+    return have;
+}
+
 int assets_build_hbc_icon(const Games* g, Buf* png) {
     Art a;
     if (!art_load(g, &a)) return 0;

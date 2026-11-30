@@ -42,6 +42,7 @@ typedef struct {
     int nsheets;
     int nsplits;
     double scale;
+    int num, den;
 } Atlas;
 
 int atlas_build(const Win* w, double scale, Atlas* a, int jobs);

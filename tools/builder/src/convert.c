@@ -1,3 +1,4 @@
+#include "audio.h"
 #include "convert.h"
 
 #include <stdlib.h>
@@ -116,6 +117,14 @@ static void write_audio(Buf* out, const Win* w, const WinChunk* c) {
         align4(out);
         uint32_t len = win_u32(w, ptrs[i]);
         put32(out, table + i * 4, (uint32_t)out->len);
+        if (g_target->id == TARGET_NDS && len) {
+            Buf wav = {0};
+            if (!audio_to_nds(w->data.data + ptrs[i] + 4, len, NDS_RAM_SECONDS, &wav)) fatal("can't decode embedded sound %u", i);
+            buf_u32(out, (uint32_t)wav.len);
+            buf_put(out, wav.data, wav.len);
+            buf_free(&wav);
+            continue;
+        }
         buf_put(out, w->data.data + ptrs[i], (size_t)len + 4);
     }
     align4(out);
