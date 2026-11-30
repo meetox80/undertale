@@ -59,10 +59,19 @@ static aptHookCookie g_apt_cookie;
 static bool g_new3ds = false;
 static s32 g_main_prio = 0x30;
 
+static constexpr u32 CPU_LIMIT_RUNNING = 80;
+static constexpr u32 CPU_LIMIT_SUSPENDED = 5;
+
 static void apt_hook(APT_HookType hook, void*) {
     if (hook == APTHOOK_ONEXIT) g_running = false;
-    if (hook == APTHOOK_ONSUSPEND || hook == APTHOOK_ONSLEEP) loading::pause(true);
-    if (hook == APTHOOK_ONRESTORE || hook == APTHOOK_ONWAKEUP) loading::pause(false);
+    if (hook == APTHOOK_ONSUSPEND || hook == APTHOOK_ONSLEEP) {
+        loading::pause(true);
+        APT_SetAppCpuTimeLimit(CPU_LIMIT_SUSPENDED);
+    }
+    if (hook == APTHOOK_ONRESTORE || hook == APTHOOK_ONWAKEUP) {
+        APT_SetAppCpuTimeLimit(CPU_LIMIT_RUNNING);
+        loading::pause(false);
+    }
 }
 
 size_t heap_limit() { return (size_t)__ctru_heap_size + (size_t)__ctru_linear_heap_size; }
@@ -95,7 +104,7 @@ static std::vector<std::string> read_args(const std::string& path) {
 
 bool init(int argc, char** argv) {
     osSetSpeedupEnable(true);
-    APT_SetAppCpuTimeLimit(80);
+    APT_SetAppCpuTimeLimit(CPU_LIMIT_RUNNING);
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
     g_new3ds = n3ds;
