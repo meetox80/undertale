@@ -86,6 +86,8 @@ static int g_mask = GPU_WRITE_COLOR;
 
 static std::vector<Texture*> g_garbage;
 static std::vector<uint32_t> g_frame_px;
+static uint32_t* g_staging = nullptr;
+static size_t g_staging_bytes = 0;
 
 static uint8_t g_morton_x[64];
 static uint8_t g_morton_y[64];
@@ -213,43 +215,33 @@ Texture* texture_rgba(int w, int h, const uint32_t* px) {
     return t;
 }
 
-static bool g_vram_cpu = false;
-
-static bool vram_cpu_access() {
-    const u32 want = MEMPERM_READ | MEMPERM_WRITE;
-    for (u32 addr = OS_VRAM_VADDR; addr < OS_VRAM_VADDR + OS_VRAM_SIZE;) {
-        MemInfo info;
-        PageInfo page;
-        if (R_FAILED(svcQueryMemory(&info, &page, addr))) return false;
-        if (info.state == MEMSTATE_FREE || (info.perm & want) != want || info.size == 0) return false;
-        addr = info.base_addr + info.size;
+static void gpu_fill(C3D_RenderTarget* rt, uint32_t color) {
+    if (g_in_frame) {
+        C3D_RenderTargetClear(rt, C3D_CLEAR_COLOR, color, 0);
+        return;
     }
-    return true;
+    C3D_FrameBegin(0);
+    C3D_RenderTargetClear(rt, C3D_CLEAR_COLOR, color, 0);
+    C3D_FrameEnd(0);
 }
 
 static bool setup_target(Texture* t, int w, int h, uint32_t fill) {
     int tw = pow2(w), th = pow2(h);
     if (tw > TEX_LIMIT || th > TEX_LIMIT) return false;
+    if (!C3D_TexInitVRAM(&t->tex, (u16)tw, (u16)th, GPU_RGBA8)) return false;
     t->w = w;
     t->h = h;
-    if (g_vram_cpu && C3D_TexInitVRAM(&t->tex, (u16)tw, (u16)th, GPU_RGBA8)) {
-        t->vram = true;
-        t->data = (uint32_t*)t->tex.data;
-        t->tw = tw;
-        t->th = th;
-    } else {
-        uint32_t* data = (uint32_t*)alloc((size_t)tw * th * 4);
-        if (!data) return false;
-        tex_setup(t, data, tw, th);
-    }
+    t->vram = true;
+    t->data = (uint32_t*)t->tex.data;
+    t->tw = tw;
+    t->th = th;
     t->bytes = (size_t)tw * th * 4;
-    std::fill(t->data, t->data + (size_t)tw * th, fill);
-    flush_cache(t->data, t->bytes);
     t->rt = C3D_RenderTargetCreateFromTex(&t->tex, GPU_TEXFACE_2D, 0, C3D_DEPTHTYPE(-1));
     if (!t->rt) {
         free_memory(t);
         return false;
     }
+    gpu_fill(t->rt, fill);
     Mtx_Ortho(&t->proj, 0.0f, (float)tw, 0.0f, (float)th, -1.0f, 1.0f, true);
     return true;
 }
@@ -459,8 +451,6 @@ void init() {
     C3D_Init(CMDBUF_BYTES);
     g_top = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, C3D_DEPTHTYPE(-1));
     C3D_RenderTargetSetOutput(g_top, GFX_TOP, GFX_LEFT, DISPLAY_FLAGS);
-    g_vram_cpu = vram_cpu_access();
-    if (!g_vram_cpu) plat::log("gfx: vram is not writable here, render targets go in main memory");
     if (!setup_target(&g_screen, SCREEN_W, SCREEN_H, 0x000000FFu)) plat::log("gfx: no memory for the screen");
     Mtx_OrthoTilt(&g_top_proj, 0.0f, 400.0f, 240.0f, 0.0f, -1.0f, 1.0f, true);
     g_dvlb = DVLB_ParseFile((u32*)sprite_shbin, sprite_shbin_size);
@@ -514,6 +504,9 @@ void shutdown() {
     free_memory(&g_screen);
     if (g_top) C3D_RenderTargetDelete(g_top);
     release(g_vtx);
+    release(g_staging);
+    g_staging = nullptr;
+    g_staging_bytes = 0;
     shaderProgramFree(&g_program);
     if (g_dvlb) DVLB_Free(g_dvlb);
     C3D_Fini();
@@ -572,17 +565,40 @@ const uint32_t* framebuffer() {
     return g_frame_px.data();
 }
 
+static uint32_t* staging(size_t bytes) {
+    if (bytes <= g_staging_bytes) return g_staging;
+    release(g_staging);
+    g_staging = (uint32_t*)alloc(bytes);
+    g_staging_bytes = g_staging ? bytes : 0;
+    return g_staging;
+}
+
 bool read_pixels(Texture* target, int x, int y, int w, int h, uint32_t* out) {
     Texture* t = target ? target : &g_screen;
-    if (!t->data) return false;
-    if (g_cur == t) flush();
-    if (!g_in_frame) open_frame();
-    else if (t->drawn == g_serial) sync_gpu();
-    GSPGPU_InvalidateDataCache(t->data, t->bytes);
+    if (!t->data || w <= 0 || h <= 0) return false;
+    int y0 = std::clamp(y, 0, t->h - 1), y1 = std::clamp(y + h - 1, 0, t->h - 1);
+    int r0 = (t->th - 1 - y1) >> 3, r1 = (t->th - 1 - y0) >> 3;
+    size_t row_bytes = (size_t)t->tw * 8 * 4;
+    size_t bytes = (size_t)(r1 - r0 + 1) * row_bytes;
+    uint32_t* buf = staging(bytes);
+    if (!buf) return false;
+    bool reopen = g_in_frame;
+    if (g_in_frame) {
+        flush();
+        flush_vertices();
+        C3D_FrameEnd(GX_CMDLIST_FLUSH);
+        g_in_frame = false;
+    }
+    GSPGPU_FlushDataCache(buf, bytes);
+    u32 dim = GX_BUFFER_DIM((u32)(row_bytes >> 4), 0);
+    C3D_SyncTextureCopy((u32*)((uint8_t*)t->data + (size_t)r0 * row_bytes), dim, (u32*)buf, dim, (u32)bytes, GX_TRANSFER_RAW_COPY(1));
+    GSPGPU_InvalidateDataCache(buf, bytes);
+    if (reopen) frame_begin(0);
+    size_t base = (size_t)r0 * (t->tw >> 3) * 64;
     for (int j = 0; j < h; j++) {
         for (int i = 0; i < w; i++) {
             int sx = x + i, sy = y + j;
-            out[(size_t)j * w + i] = (sx >= 0 && sy >= 0 && sx < t->w && sy < t->h) ? to_pica(t->data[tiled_index(sx, sy, t->tw, t->th)]) : 0;
+            out[(size_t)j * w + i] = (sx >= 0 && sy >= 0 && sx < t->w && sy < t->h) ? to_pica(buf[tiled_index(sx, sy, t->tw, t->th) - base]) : 0;
         }
     }
     return true;
