@@ -76,14 +76,28 @@ int64_t Value::integer() const {
 
 const std::string& Value::str() const { return k == Kind::Str ? s->s : g_empty; }
 
+int whole_text(double d, char* out) {
+    if (!(d == std::floor(d) && std::fabs(d) < 1e15)) return 0;
+    int64_t v = (int64_t)d;
+    uint64_t u = v < 0 ? (uint64_t)(-v) : (uint64_t)v;
+    char tmp[24];
+    int n = 0;
+    do {
+        tmp[n++] = (char)('0' + u % 10);
+        u /= 10;
+    } while (u);
+    int len = 0;
+    if (v < 0 || (v == 0 && std::signbit(d))) out[len++] = '-';
+    while (n) out[len++] = tmp[--n];
+    out[len] = 0;
+    return len;
+}
+
 std::string real_string(double d) {
     char buf[64];
     if (std::isnan(d)) return "NaN";
     if (std::isinf(d)) return d < 0 ? "-inf" : "inf";
-    if (d == std::floor(d) && std::fabs(d) < 1e15) {
-        std::snprintf(buf, sizeof buf, "%.0f", d == 0 ? 0.0 : d);
-        return buf;
-    }
+    if (int n = whole_text(d == 0 ? 0.0 : d, buf)) return std::string(buf, (size_t)n);
     std::snprintf(buf, sizeof buf, "%.2f", d);
     if (std::strcmp(buf, "-0.00") == 0) return "0.00";
     return buf;

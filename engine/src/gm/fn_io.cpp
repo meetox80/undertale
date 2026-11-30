@@ -148,9 +148,12 @@ static Value v_file_text_write_real(Frame&, Value* a, int) {
     if (TextFile* f = file_of(a[0])) {
         char buf[64];
         double d = a[1].num();
-        if (d == std::floor(d) && std::fabs(d) < 1e15) std::snprintf(buf, sizeof buf, "%.0f", d);
-        else std::snprintf(buf, sizeof buf, "%.15g", d);
-        f->data += buf;
+        int n = whole_text(d, buf);
+        if (n) f->data.append(buf, (size_t)n);
+        else {
+            std::snprintf(buf, sizeof buf, "%.15g", d);
+            f->data += buf;
+        }
     }
     return Value(0.0);
 }

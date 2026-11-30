@@ -179,6 +179,7 @@ inline void Value::retain() {
 Method* new_method(int fn, const Value& bound);
 std::string to_string(const Value& v);
 std::string real_string(double d);
+int whole_text(double d, char* out);
 std::string struct_string(Instance* o);
 std::string method_string(Method* m);
 double to_real(const Value& v);
