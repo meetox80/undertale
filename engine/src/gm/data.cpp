@@ -589,7 +589,7 @@ bool load_game(Game& g, const std::string& dir, const std::string& file) {
     if (L.chunk("BGND", c)) load_bgnd(L, c);
     if (L.chunk("PATH", c)) load_path(L, c);
     if (L.chunk("SCPT", c)) load_scpt(L, c);
-    if (L.chunk("FONT", c)) load_font(L, c);
+    if (L.chunk("FONT", c, true)) load_font(L, c);
     if (L.chunk("OBJT", c)) load_objt(L, c);
     if (L.chunk("ROOM", c)) load_room_list(L, c);
     if (L.chunk("SOND", c)) load_sond(L, c);
