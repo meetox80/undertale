@@ -88,6 +88,11 @@ static int g_mask = GPU_WRITE_COLOR;
 
 static std::vector<Texture*> g_garbage;
 static std::vector<uint32_t> g_frame_px;
+static Texture* g_bottom_tex = nullptr;
+static C3D_RenderTarget* g_bottom = nullptr;
+static C3D_Mtx g_bottom_proj;
+static bool g_bottom_linked = false;
+static int g_bottom_clears = 0;
 static uint32_t* g_staging = nullptr;
 static size_t g_staging_bytes = 0;
 
@@ -524,6 +529,10 @@ void shutdown() {
     g_screen.rt = nullptr;
     free_garbage();
     free_memory(&g_screen);
+    if (g_bottom_linked) C3D_RenderTargetSetOutput(nullptr, GFX_BOTTOM, GFX_LEFT, 0);
+    if (g_bottom) C3D_RenderTargetDelete(g_bottom);
+    g_bottom = nullptr;
+    g_bottom_linked = false;
     if (g_top) C3D_RenderTargetDelete(g_top);
     release(g_vtx);
     release(g_staging);
@@ -575,14 +584,74 @@ static void present() {
     apply_mask(g_mask);
 }
 
+void set_bottom(Texture* t) { g_bottom_tex = t; }
+
+static void present_bottom() {
+    if (!g_bottom_tex) {
+        if (g_bottom_linked) {
+            C3D_RenderTargetSetOutput(nullptr, GFX_BOTTOM, GFX_LEFT, 0);
+            g_bottom_linked = false;
+            g_bottom_clears = 2;
+        }
+        return;
+    }
+    if (!g_bottom) {
+        g_bottom = C3D_RenderTargetCreate(240, 320, GPU_RB_RGBA8, C3D_DEPTHTYPE(-1));
+        if (!g_bottom) {
+            plat::log("gfx: no vram for the bottom screen menu");
+            g_bottom_tex = nullptr;
+            return;
+        }
+        Mtx_OrthoTilt(&g_bottom_proj, 0.0f, 320.0f, 240.0f, 0.0f, -1.0f, 1.0f, true);
+    }
+    if (!g_bottom_linked) {
+        loading::block(true);
+        C3D_RenderTargetSetOutput(g_bottom, GFX_BOTTOM, GFX_LEFT, DISPLAY_FLAGS);
+        g_bottom_linked = true;
+    }
+    if (g_vtx_used + 6 > VTX_MAX) sync_gpu();
+    C3D_FrameDrawOn(g_bottom);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_loc_proj, &g_bottom_proj);
+    C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    apply_mask(GPU_WRITE_COLOR);
+    apply_blend(COPY);
+    set_env(Env::Tex);
+    Texture* s = g_bottom_tex;
+    C3D_TexSetFilter(&s->tex, GPU_NEAREST, GPU_NEAREST);
+    C3D_TexSetWrap(&s->tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    C3D_TexBind(0, &s->tex);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, g_loc_scale, 1.0f / s->tw, 1.0f / s->th, 1.0f, 1.0f);
+    Vtx* v = g_vtx + g_vtx_used;
+    put_quad(v, 0, 0, 320.0f, 240.0f, 0, 0, 320.0f, 240.0f, 0xFFFFFFFFu);
+    C3D_DrawArrays(GPU_TRIANGLES, g_vtx_used, 6);
+    g_vtx_used += 6;
+    g_batch_start = g_vtx_used;
+    reset_bound();
+    apply_mask(g_mask);
+}
+
+static void clear_bottom() {
+    if (!g_bottom_clears) return;
+    u16 fw = 0, fh = 0;
+    u8* fb = gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, &fw, &fh);
+    if (fb) {
+        std::memset(fb, 0, (size_t)fw * fh * 3);
+        GSPGPU_FlushDataCache(fb, (u32)fw * fh * 3);
+        gfxScreenSwapBuffers(GFX_BOTTOM, false);
+    }
+    if (--g_bottom_clears == 0) loading::block(false);
+}
+
 void end_frame() {
     crumb::Scope at("gpu: end frame");
     open_frame();
     flush();
     present();
+    present_bottom();
     flush_vertices();
     C3D_FrameEnd(GX_CMDLIST_FLUSH);
     g_in_frame = false;
+    clear_bottom();
 }
 
 const uint32_t* framebuffer() {

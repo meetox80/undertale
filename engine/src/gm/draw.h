@@ -102,6 +102,7 @@ void draw_surface_quad(int s, double l, double t, double w, double h, const doub
 int sprite_texture(int sprite, int frame);
 bool sprite_uvs(int sprite, int frame, double* out);
 int surface_texture(int s);
+gfx::Texture* surface_gfx(int s);
 int page_texture(int page);
 bool texture_size(int tex, double& w, double& h);
 bool texture_ready(int tex);

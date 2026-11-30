@@ -2,6 +2,7 @@
 #include "../audio_out.h"
 #include "../gfx.h"
 #include "../platform.h"
+#include "../../gm/bottom_ui.h"
 #include "../common/testing.h"
 
 #include <SDL.h>
@@ -156,6 +157,16 @@ static void write_shot(uint64_t frame) {
     for (auto& p : px) p |= 0xFF000000u;
     stbi_write_png(path.c_str(), gfx::SCREEN_W, gfx::SCREEN_H, 4, px.data(), gfx::SCREEN_W * 4);
     std::printf("shot %s\n", path.c_str());
+    if (gfx::Texture* bottom = gm::bottom_ui_texture()) {
+        int bw = gfx::texture_width(bottom), bh = gfx::texture_height(bottom);
+        std::vector<uint32_t> bpx((size_t)bw * bh);
+        if (gfx::read_pixels(bottom, 0, 0, bw, bh, bpx.data())) {
+            for (auto& p : bpx) p |= 0xFF000000u;
+            std::string bpath = path.substr(0, path.size() - 4) + "_bottom.png";
+            stbi_write_png(bpath.c_str(), bw, bh, 4, bpx.data(), bw * 4);
+            std::printf("shot %s\n", bpath.c_str());
+        }
+    }
     std::fflush(stdout);
 }
 

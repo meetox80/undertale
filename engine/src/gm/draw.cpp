@@ -2025,6 +2025,11 @@ void texture_fetch(int tex) {
     if ((tex & ~TEX_INDEX) == TEX_PAGE) slot(tex & TEX_INDEX);
 }
 
+gfx::Texture* surface_gfx(int id) {
+    Surface* s = surf(id);
+    return s ? s->tex : nullptr;
+}
+
 int surface_current() {
     if (!g_target_stack.empty()) return g_target_stack.back();
     if (!g_base_target) return -1;

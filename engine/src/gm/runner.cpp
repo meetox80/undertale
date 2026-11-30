@@ -7,6 +7,7 @@
 #include "../platform/common/testing.h"
 #include "../platform/crumb.h"
 #include "../platform/platform.h"
+#include "bottom_ui.h"
 #include "draw.h"
 #include "input.h"
 #include "natives.h"
@@ -981,6 +982,7 @@ static void step() {
     lap(PROF_WORLD);
     crumb::phase("draw");
     draw_frame();
+    bottom_ui_step();
     lap(PROF_DRAW);
     crumb::phase("step: cleanup");
     animate();

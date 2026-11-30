@@ -44,6 +44,7 @@ static volatile u32 g_last = 0;
 static volatile bool g_quit = false;
 static volatile bool g_done = true;
 static bool g_paused = false;
+static volatile bool g_blocked = false;
 
 static u32 now_ms() { return (u32)(svcGetSystemTick() / (SYSCLOCK_ARM11 / 1000)); }
 
@@ -114,7 +115,7 @@ static void run(void*) {
     int clears = 0;
     while (!g_quit) {
         LightLock_Lock(&g_lock);
-        if (!g_paused) {
+        if (!g_paused && !g_blocked) {
             u32 now = now_ms();
             u32 idle = now - g_last;
             if (!shown && idle >= SHOW_AFTER_MS) {
@@ -167,6 +168,13 @@ void stop() {
 void frame() {
     g_last = now_ms();
     plat::progress_clear();
+}
+
+void block(bool blocked) {
+    LightLock_Lock(&g_lock);
+    g_blocked = blocked;
+    g_last = now_ms();
+    LightLock_Unlock(&g_lock);
 }
 
 void pause(bool paused) {

@@ -9,6 +9,9 @@ size_t arena_free_bytes();
 void* arena_try_alloc(size_t bytes);
 size_t arena_largest_block();
 
+struct Texture;
+void set_bottom(Texture* t);
+
 }
 
 namespace plat {
@@ -29,6 +32,7 @@ void start();
 void stop();
 void frame();
 void pause(bool paused);
+void block(bool blocked);
 
 }
 

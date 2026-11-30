@@ -5,6 +5,7 @@
 #include "../crumb.h"
 #include "../../gm/draw.h"
 #include "../../gm/runtime.h"
+#include "../../gm/bottom_ui.h"
 #include "build_info.h"
 #include "sys3ds.h"
 
@@ -314,6 +315,7 @@ static void frame_stats() {
 void frame_end() {
     crumb::phase("present");
     double present_at = time_seconds();
+    gfx::set_bottom(gm::bottom_ui_texture());
     gfx::end_frame();
     g_last_present = time_seconds() - present_at;
     g_worst_present = std::max(g_worst_present, g_last_present);
