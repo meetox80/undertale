@@ -78,6 +78,15 @@ int application_surface_id();
 bool sprite_replace_file(int sprite, const std::string& path, int frames, bool remove_back, bool smooth, int ox, int oy);
 
 void texture_cache_trim();
+struct TextureStats {
+    size_t bytes = 0;
+    int resident = 0;
+    uint64_t loads = 0;
+    uint64_t load_bytes = 0;
+    uint64_t evictions = 0;
+    uint64_t failures = 0;
+};
+TextureStats texture_stats();
 void texture_page_drop_all();
 void draw_shutdown();
 void texture_slots_reset();

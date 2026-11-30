@@ -51,6 +51,10 @@ static std::vector<int> g_target_stack;
 static Xform g_xf;
 static uint64_t g_frame = 1;
 static size_t g_tex_bytes = 0;
+static uint64_t g_stat_loads = 0;
+static uint64_t g_stat_load_bytes = 0;
+static uint64_t g_stat_evictions = 0;
+static uint64_t g_stat_failures = 0;
 static size_t g_tex_budget = 256u << 20;
 static float g_win_ox = 0, g_win_oy = 0;
 static gfx::Texture* g_base_target = nullptr;
@@ -220,10 +224,53 @@ static void evict(size_t need) {
             if (best < 0 || s.used < g_slots[best].used) best = (int)i;
         }
         if (best < 0) return;
-        g_tex_bytes -= gfx::texture_bytes(g_slots[best].tex);
+        size_t bytes = gfx::texture_bytes(g_slots[best].tex);
+        plat::log("texture page %d evicted for budget: %u KB, idle %u frames", best, (unsigned)(bytes >> 10), (unsigned)(g_frame - g_slots[best].used));
+        g_stat_evictions++;
+        g_tex_bytes -= bytes;
         drop(g_slots[best].tex);
         g_slots[best].tex = nullptr;
     }
+}
+
+static size_t evict_lru(size_t need) {
+    size_t freed = 0;
+    while (freed < need) {
+        int best = -1;
+        for (size_t i = 0; i < g_slots.size(); i++) {
+            Slot& s = g_slots[i];
+            if (!s.tex || s.dynamic || s.used == g_frame) continue;
+            if (best < 0 || s.used < g_slots[best].used) best = (int)i;
+        }
+        if (best < 0) break;
+        size_t bytes = gfx::texture_bytes(g_slots[best].tex);
+        plat::log("texture page %d evicted for memory: %u KB, idle %u frames", best, (unsigned)(bytes >> 10), (unsigned)(g_frame - g_slots[best].used));
+        g_stat_evictions++;
+        g_tex_bytes -= bytes;
+        freed += bytes;
+        drop(g_slots[best].tex);
+        g_slots[best].tex = nullptr;
+    }
+    return freed;
+}
+
+static void out_of_texture_memory(int page, size_t need) {
+    size_t freed = evict_lru(need);
+    plat::log("texture page %d: no memory for %u KB (textures %u KB, heap used %u KB), freed %u KB for the next frame", page, (unsigned)(need >> 10),
+              (unsigned)(g_tex_bytes >> 10), (unsigned)(plat::heap_used() >> 10), (unsigned)(freed >> 10));
+}
+
+TextureStats texture_stats() {
+    TextureStats s;
+    s.bytes = g_tex_bytes;
+    for (const Slot& sl : g_slots) {
+        if (sl.tex && !sl.dynamic) s.resident++;
+    }
+    s.loads = g_stat_loads;
+    s.load_bytes = g_stat_load_bytes;
+    s.evictions = g_stat_evictions;
+    s.failures = g_stat_failures;
+    return s;
 }
 
 void texture_page_drop_all() {
@@ -284,6 +331,10 @@ static gfx::Texture* load_page(int index) {
         uint32_t* pal = nullptr;
         if (p.pal_at) {
             pal = (uint32_t*)gfx::alloc(1024);
+            if (!pal) {
+                out_of_texture_memory(index, (size_t)p.raw + 1024);
+                return nullptr;
+            }
             if (!read_range(g, p.pal_at, pal, 1024)) {
                 gfx::release(pal);
                 return nullptr;
@@ -292,8 +343,13 @@ static gfx::Texture* load_page(int index) {
         }
         evict((size_t)p.raw + (pal ? 1024 : 0));
         void* buf = gfx::alloc((size_t)p.raw);
+        if (!buf) {
+            gfx::release(pal);
+            out_of_texture_memory(index, (size_t)p.raw + (pal ? 1024 : 0));
+            return nullptr;
+        }
         uLongf len = (uLongf)p.raw;
-        if (!buf || uncompress((Bytef*)buf, &len, packed.data(), (uLong)packed.size()) != Z_OK) {
+        if (uncompress((Bytef*)buf, &len, packed.data(), (uLong)packed.size()) != Z_OK) {
             gfx::release(buf);
             gfx::release(pal);
             return nullptr;
@@ -315,7 +371,20 @@ static Slot* slot(int page) {
     }
     if (page < 0 || page >= (int)g_slots.size()) return nullptr;
     Slot& s = g_slots[page];
-    if (!s.tex && !s.dynamic) s.tex = load_page(page);
+    if (!s.tex && !s.dynamic) {
+        double t0 = plat::time_seconds();
+        s.tex = load_page(page);
+        if (s.tex) {
+            size_t bytes = gfx::texture_bytes(s.tex);
+            g_stat_loads++;
+            g_stat_load_bytes += bytes;
+            plat::log("texture page %d loaded: %u KB in %d ms, textures now %u KB", page, (unsigned)(bytes >> 10), (int)((plat::time_seconds() - t0) * 1000),
+                      (unsigned)(g_tex_bytes >> 10));
+        } else {
+            g_stat_failures++;
+            plat::log("texture page %d failed to load", page);
+        }
+    }
     if (!s.tex) return nullptr;
     s.used = g_frame;
     return &s;
