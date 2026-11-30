@@ -64,10 +64,17 @@ static int pak_win(Walk* w, const char* src, const char* prefix) {
     progress_span((double)w->done / w->wins, (double)(w->done + 1) / w->wins);
     Buf out = {0};
     char* name = str_fmt("%s/game.win", prefix);
-    int ok = convert_win(src, &out, NULL, w->jobs);
+    Buf logo = {0};
+    int ok = convert_win(src, &out, &logo, w->jobs);
     if (!ok) fprintf(stderr, "error: can't convert %s\n", src);
     if (ok && g_target->id == TARGET_NDS) ok = pak_align(w->pak, PLNK_PAGE);
     ok = ok && pak_add(w->pak, name, out.data, out.len);
+    if (ok && logo.len) {
+        char* logo_name = str_fmt("%s/menu_logo.bin", prefix);
+        ok = pak_add(w->pak, logo_name, logo.data, logo.len);
+        free(logo_name);
+    }
+    buf_free(&logo);
     buf_free(&out);
     free(name);
     w->done++;

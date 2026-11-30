@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <vector>
+
+#include <zlib.h>
 
 #include "build_info.h"
 
@@ -13,7 +16,27 @@
 struct Logo {
     int surface = -1;
     int x = 0, y = 0, w = 0, h = 0;
+    gfx::Texture* tex = nullptr;
 };
+
+#if defined(__NDS__)
+static bool load_menu_logo(const std::string& dir, Logo& out) {
+    std::vector<uint8_t> f;
+    if (!fs::read(dir + "/menu_logo.bin", f) || f.size() < 28 + 1024 || std::memcmp(f.data(), "MLGO", 4) != 0) return false;
+    auto u32 = [&](size_t at) { return (uint32_t)f[at] | ((uint32_t)f[at + 1] << 8) | ((uint32_t)f[at + 2] << 16) | ((uint32_t)f[at + 3] << 24); };
+    uint32_t w = u32(4), h = u32(8), stride = u32(12), rows = u32(16), raw = u32(20), packed = u32(24);
+    if (!w || !h || raw != stride * rows || f.size() < 28 + 1024 + (size_t)packed) return false;
+    std::vector<uint32_t> palette(256);
+    for (int i = 0; i < 256; i++) palette[i] = u32(28 + (size_t)i * 4);
+    std::vector<uint8_t> px(raw);
+    uLongf len = raw;
+    if (uncompress(px.data(), &len, f.data() + 28 + 1024, packed) != Z_OK || len != raw) return false;
+    out.tex = gfx::texture_create((int)w, (int)h, (int)stride, (int)rows, gfx::Format::T8, px.data(), palette.data());
+    out.w = (int)w;
+    out.h = (int)h;
+    return out.tex != nullptr;
+}
+#endif
 
 static int find_sprite(const gm::Game& g, const char* name) {
     for (size_t i = 0; i < g.sprites.size(); i++) {
@@ -273,6 +296,13 @@ int choose_title(const MenuEntry* entries, int count) {
     std::vector<Logo> logos;
     for (int i = 0; i < count; i++) {
         plat::progress_span((float)i / count, (float)(i + 1) / count);
+#if defined(__NDS__)
+        Logo quick;
+        if (load_menu_logo(entries[i].logo_dir, quick)) {
+            logos.push_back(quick);
+            continue;
+        }
+#endif
         logos.push_back(render_logo(entries[i].logo_dir, entries[i].logo_file, entries[i].logo_sprite, gfx::SCREEN_W * LOGO_W, gfx::SCREEN_H / (float)count * LOGO_H));
     }
     int pick = 0;
@@ -294,6 +324,12 @@ int choose_title(const MenuEntry* entries, int count) {
         float slot = sh / (float)count;
         for (int i = 0; i < count; i++) {
             const Logo& l = logos[i];
+            uint32_t tint = ((i == pick ? 255u : 72u) << 24) | 0xFFFFFFu;
+            if (l.tex) {
+                float x = std::floor((sw - l.w) / 2), y = std::floor(slot * i + (slot - l.h) / 2);
+                gfx::quad(l.tex, 0, 0, (float)l.w, (float)l.h, x, y, x + l.w, y + l.h, tint, gfx::NORMAL, false);
+                continue;
+            }
             if (l.surface < 0) continue;
             float px = profile::SCALE < 1 ? profile::SCALE : 1.0f;
             float fit = std::min(sw * LOGO_W / (l.w * px), slot * LOGO_H / (l.h * px));
@@ -304,6 +340,9 @@ int choose_title(const MenuEntry* entries, int count) {
             gm::draw_surface_screen(l.surface, (float)l.x, (float)l.y, (float)(l.x + l.w), (float)(l.y + l.h), x, y, w, h, (alpha << 24) | 0xFFFFFFu);
         }
         plat::frame_end();
+    }
+    for (Logo& l : logos) {
+        if (l.tex) gfx::texture_destroy(l.tex);
     }
     gm::draw_shutdown();
     return chosen < 0 ? 0 : chosen;

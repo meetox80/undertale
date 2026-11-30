@@ -624,6 +624,8 @@ int atlas_build(const Win* w, double scale, Atlas* a, int jobs) {
     return 1;
 }
 
+void sheet_encode(Sheet* s, const uint8_t* px) { encode(s, px); }
+
 int atlas_opaque_bounds(const Win* w, int page, int sx, int sy, int sw, int sh, int* bx, int* by, int* bw, int* bh) {
     if (page < 0 || page >= w->npages) return 0;
     const WinPage* pg = &w->pages[page];

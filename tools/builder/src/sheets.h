@@ -46,6 +46,7 @@ typedef struct {
 } Atlas;
 
 int atlas_build(const Win* w, double scale, Atlas* a, int jobs);
+void sheet_encode(Sheet* s, const uint8_t* px);
 int atlas_opaque_bounds(const Win* w, int page, int sx, int sy, int sw, int sh, int* bx, int* by, int* bw, int* bh);
 int atlas_add_unscaled(const Win* w, Atlas* a, int page, int sx, int sy, int sw, int sh);
 void atlas_free(Atlas* a);

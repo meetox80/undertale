@@ -1,5 +1,7 @@
 #include "audio.h"
 #include "plnk.h"
+#include "image.h"
+#include "qoi.h"
 #include "sprite.h"
 #include "convert.h"
 
@@ -243,7 +245,107 @@ static void write_menu_fonts(Buf* out, const MenuFont* f, int n) {
     }
 }
 
-int convert_win(const char* path, Buf* out, double* scale_out, int jobs) {
+#define LOGO_MAX_W 230
+#define LOGO_MAX_H 86
+
+static int doubled(const uint8_t* px, int w, int h) {
+    if ((w & 1) || (h & 1)) return 0;
+    for (int y = 0; y < h; y++) {
+        const uint8_t* row = px + (size_t)y * w * 4;
+        const uint8_t* src = px + (size_t)(y & ~1) * w * 4;
+        for (int x = 0; x < w; x++) {
+            if (memcmp(row + (size_t)x * 4, src + (size_t)(x & ~1) * 4, 4)) return 0;
+        }
+    }
+    return 1;
+}
+
+static void menu_logo(const Win* w, Buf* out) {
+    static const char* const NAMES[] = {"spr_undertaletitle", "IMAGE_LOGO"};
+    for (size_t k = 0; k < sizeof NAMES / sizeof NAMES[0]; k++) {
+        int s = sprite_find(w, NAMES[k]);
+        if (s < 0) continue;
+        uint32_t item = sprite_frame_item(w, s, 0);
+        const WinItem* it = NULL;
+        for (int t = 0; t < w->nitems && item; t++) {
+            if (w->items[t].at == item) it = &w->items[t];
+        }
+        if (!it || it->page < 0 || it->page >= w->npages) continue;
+        const WinPage* pg = &w->pages[it->page];
+        int pw, ph;
+        uint8_t* page = gm_texture_decode(w->data.data + pg->data_at, pg->size, &pw, &ph);
+        if (!page) fatal("can't decode texture page %d", it->page);
+        int iw = (int)it->sw, ih = (int)it->sh;
+        uint8_t* full = xcalloc((size_t)iw * ih, 4);
+        for (int y = 0; y < ih && (int)it->sy + y < ph; y++) memcpy(full + (size_t)y * iw * 4, page + ((size_t)((int)it->sy + y) * pw + it->sx) * 4, (size_t)iw * 4);
+        free(page);
+        int bx = iw, by = ih, ex = -1, ey = -1;
+        for (int y = 0; y < ih; y++) {
+            for (int x = 0; x < iw; x++) {
+                const uint8_t* q = full + ((size_t)y * iw + x) * 4;
+                if (!q[3] || !(q[0] | q[1] | q[2])) continue;
+                if (x < bx) bx = x;
+                if (y < by) by = y;
+                if (x > ex) ex = x;
+                if (y > ey) ey = y;
+            }
+        }
+        if (ex < 0) {
+            free(full);
+            continue;
+        }
+        int two = doubled(full, iw, ih);
+        if (two) {
+            bx &= ~1;
+            by &= ~1;
+            ex |= 1;
+            ey |= 1;
+        }
+        Image* crop = img_new(ex - bx + 1, ey - by + 1);
+        for (int y = 0; y < crop->h; y++) memcpy(crop->px + (size_t)y * crop->w * 4, full + ((size_t)(by + y) * iw + bx) * 4, (size_t)crop->w * 4);
+        free(full);
+        Image* fit = NULL;
+        for (int st = 4; st >= 1 && !fit; st--) {
+            if (crop->w * st > LOGO_MAX_W || crop->h * st > LOGO_MAX_H) continue;
+            fit = img_new(crop->w * st, crop->h * st);
+            for (int y = 0; y < fit->h; y++) {
+                for (int x = 0; x < fit->w; x++) memcpy(fit->px + ((size_t)y * fit->w + x) * 4, crop->px + ((size_t)(y / st) * crop->w + x / st) * 4, 4);
+            }
+        }
+        if (!fit && two && crop->w / 2 <= LOGO_MAX_W && crop->h / 2 <= LOGO_MAX_H) {
+            fit = img_new(crop->w / 2, crop->h / 2);
+            for (int y = 0; y < fit->h; y++) {
+                for (int x = 0; x < fit->w; x++) memcpy(fit->px + ((size_t)y * fit->w + x) * 4, crop->px + ((size_t)(y * 2) * crop->w + x * 2) * 4, 4);
+            }
+        }
+        if (!fit) {
+            double r = (double)LOGO_MAX_W / crop->w;
+            if ((double)LOGO_MAX_H / crop->h < r) r = (double)LOGO_MAX_H / crop->h;
+            int fw = (int)(crop->w * r), fh = (int)(crop->h * r + 0.5);
+            fit = img_resize(crop, fw > 0 ? fw : 1, fh > 0 ? fh : 1, FILTER_BOX);
+        }
+        img_free(crop);
+        Sheet sh;
+        memset(&sh, 0, sizeof sh);
+        sh.lw = sh.w = fit->w;
+        sh.lh = sh.h = fit->h;
+        sheet_encode(&sh, fit->px);
+        img_free(fit);
+        buf_put(out, "MLGO", 4);
+        buf_u32(out, (uint32_t)sh.w);
+        buf_u32(out, (uint32_t)sh.h);
+        buf_u32(out, (uint32_t)sh.stride);
+        buf_u32(out, (uint32_t)sh.rows);
+        buf_u32(out, sh.raw_len);
+        buf_u32(out, (uint32_t)sh.data.len);
+        for (int i = 0; i < 256; i++) buf_u32(out, sh.palette[i]);
+        buf_put(out, sh.data.data, sh.data.len);
+        buf_free(&sh.data);
+        return;
+    }
+}
+
+int convert_win(const char* path, Buf* out, Buf* menu_logo_out, int jobs) {
     Win w;
     if (!win_load(path, &w)) return 0;
     const WinChunk* txtr = win_chunk(&w, "TXTR");
@@ -273,7 +375,7 @@ int convert_win(const char* path, Buf* out, double* scale_out, int jobs) {
     if (audo) write_audio(out, &w, audo);
     if (g_target->id == TARGET_NDS) write_plnk(out, &w, path);
     put32(out, 4, (uint32_t)(out->len - 8));
-    if (scale_out) *scale_out = scale;
+    if (menu_logo_out && g_target->id == TARGET_NDS) menu_logo(&w, menu_logo_out);
     log_msg("%s: %d pages into %d sheets, %d split, scale %.2f", path, w.npages, a.nsheets, a.nsplits, scale);
     atlas_free(&a);
     win_free(&w);
