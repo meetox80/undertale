@@ -22,7 +22,7 @@ static int find_sprite(const gm::Game& g, const char* name) {
     return -1;
 }
 
-static Logo render_logo(const std::string& dir, const std::string& file, const char* sprite) {
+static Logo render_logo(const std::string& dir, const std::string& file, const char* sprite, float max_w, float max_h) {
     Logo out;
     gm::Game* g = new gm::Game();
     gm::g_game = g;
@@ -38,6 +38,39 @@ static Logo render_logo(const std::string& dir, const std::string& file, const c
                 b = sp.h - 1;
             }
             float k = std::max(1.0f, 1.0f / profile::SCALE);
+#if defined(__NDS__)
+            double texel = 1.0;
+            if (!sp.frames.empty() && sp.frames[0] >= 0 && sp.frames[0] < (int)g->items.size()) {
+                gm::TexItem& it = g->items[sp.frames[0]];
+                for (const gm::MenuArt& m : g->menu_sprites) {
+                    if (m.index != s || m.w <= 0 || m.h <= 0) continue;
+                    l = it.tx + m.x;
+                    t = it.ty + m.y;
+                    r = l + m.w - 1;
+                    b = t + m.h - 1;
+                    it.sx = 0;
+                    it.sy = 0;
+                    it.sw = it.tw = (uint16_t)m.w;
+                    it.sh = it.th = (uint16_t)m.h;
+                    it.tx = (uint16_t)l;
+                    it.ty = (uint16_t)t;
+                    it.page = (int16_t)m.sheet;
+                }
+                if (it.page >= 0 && it.page < (int)g->pages.size() && g->pages[it.page].lw > 0) texel = (double)g->pages[it.page].w / g->pages[it.page].lw;
+            }
+            static const double STEPS[] = {4, 3, 2, 1, 1.0 / 2, 1.0 / 3, 1.0 / 4};
+            double step = STEPS[6];
+            for (double st : STEPS) {
+                if ((r - l + 1) * texel * st <= max_w && (b - t + 1) * texel * st <= max_h) {
+                    step = st;
+                    break;
+                }
+            }
+            k = (float)(step * texel / profile::SCALE);
+#else
+            (void)max_w;
+            (void)max_h;
+#endif
             out.w = (int)((r - l + 1) * k);
             out.h = (int)((b - t + 1) * k);
             gm::draw_begin_offscreen();
@@ -143,8 +176,8 @@ static void render_credit(const std::string& dir, const std::string& file, Logo&
 #if defined(__NDS__)
             double texel = 1.0;
             const gm::Font& f = g->fonts[font];
-            for (const gm::MenuFont& m : g->menu_fonts) {
-                if (m.font != font || f.tex < 0 || f.tex >= (int)g->items.size()) continue;
+            for (const gm::MenuArt& m : g->menu_fonts) {
+                if (m.index != font || f.tex < 0 || f.tex >= (int)g->items.size()) continue;
                 gm::TexItem& it = g->items[f.tex];
                 it.sx = (uint16_t)m.x;
                 it.sy = (uint16_t)m.y;
@@ -229,12 +262,18 @@ void show_credit(const MenuEntry& entry) {
     gm::draw_shutdown();
 }
 
+#if defined(__NDS__)
+static constexpr float LOGO_W = 0.9f, LOGO_H = 0.9f;
+#else
+static constexpr float LOGO_W = 0.7f, LOGO_H = 0.6f;
+#endif
+
 int choose_title(const MenuEntry* entries, int count) {
     if (count <= 1) return 0;
     std::vector<Logo> logos;
     for (int i = 0; i < count; i++) {
         plat::progress_span((float)i / count, (float)(i + 1) / count);
-        logos.push_back(render_logo(entries[i].logo_dir, entries[i].logo_file, entries[i].logo_sprite));
+        logos.push_back(render_logo(entries[i].logo_dir, entries[i].logo_file, entries[i].logo_sprite, gfx::SCREEN_W * LOGO_W, gfx::SCREEN_H / (float)count * LOGO_H));
     }
     int pick = 0;
     uint32_t prev = ~0u;
@@ -257,7 +296,7 @@ int choose_title(const MenuEntry* entries, int count) {
             const Logo& l = logos[i];
             if (l.surface < 0) continue;
             float px = profile::SCALE < 1 ? profile::SCALE : 1.0f;
-            float fit = std::min(sw * 0.7f / (l.w * px), slot * 0.6f / (l.h * px));
+            float fit = std::min(sw * LOGO_W / (l.w * px), slot * LOGO_H / (l.h * px));
             float k = (fit >= 1 ? std::floor(fit) : fit) * px;
             float w = l.w * k, h = l.h * k;
             float x = std::floor((sw - w) / 2), y = std::floor(slot * i + (slot - h) / 2);

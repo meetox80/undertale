@@ -1,5 +1,6 @@
 #include "audio.h"
 #include "plnk.h"
+#include "sprite.h"
 #include "convert.h"
 
 #include <stdlib.h>
@@ -185,6 +186,51 @@ static int menu_fonts(const Win* w, Atlas* a, MenuFont* out, int cap) {
     return count;
 }
 
+typedef struct {
+    uint32_t sprite;
+    int sheet;
+    int x, y, w, h;
+} MenuLogo;
+
+static int add_item_cropped(const Win* w, Atlas* a, uint32_t item, MenuLogo* m) {
+    for (int t = 0; t < w->nitems; t++) {
+        const WinItem* it = &w->items[t];
+        if (it->at != item) continue;
+        if (!atlas_opaque_bounds(w, it->page, (int)it->sx, (int)it->sy, (int)it->sw, (int)it->sh, &m->x, &m->y, &m->w, &m->h)) return -1;
+        return atlas_add_unscaled(w, a, it->page, (int)it->sx + m->x, (int)it->sy + m->y, m->w, m->h);
+    }
+    return -1;
+}
+
+static int menu_logos(const Win* w, Atlas* a, MenuLogo* out, int cap) {
+    static const char* const NAMES[] = {"spr_undertaletitle", "IMAGE_LOGO"};
+    int count = 0;
+    for (size_t k = 0; k < sizeof NAMES / sizeof NAMES[0] && count < cap; k++) {
+        int s = sprite_find(w, NAMES[k]);
+        if (s < 0) continue;
+        uint32_t item = sprite_frame_item(w, s, 0);
+        MenuLogo m = {(uint32_t)s, -1, 0, 0, 0, 0};
+        m.sheet = item ? add_item_cropped(w, a, item, &m) : -1;
+        if (m.sheet >= 0) out[count++] = m;
+        else log_msg("%s doesn't fit one DS texture, so the menu draws it from the scaled sheets", NAMES[k]);
+    }
+    return count;
+}
+
+static void write_menu_sprites(Buf* out, const MenuLogo* f, int n) {
+    buf_put(out, "PSPR", 4);
+    buf_u32(out, 4 + (uint32_t)n * 16);
+    buf_u32(out, (uint32_t)n);
+    for (int i = 0; i < n; i++) {
+        buf_u32(out, f[i].sprite);
+        buf_u32(out, (uint32_t)f[i].sheet);
+        buf_u16(out, (uint16_t)f[i].x);
+        buf_u16(out, (uint16_t)f[i].y);
+        buf_u16(out, (uint16_t)f[i].w);
+        buf_u16(out, (uint16_t)f[i].h);
+    }
+}
+
 static void write_menu_fonts(Buf* out, const MenuFont* f, int n) {
     buf_put(out, "PFNT", 4);
     buf_u32(out, 4 + (uint32_t)n * 12);
@@ -217,10 +263,13 @@ int convert_win(const char* path, Buf* out, double* scale_out, int jobs) {
     patch_items(&w, &a);
     MenuFont fonts[2];
     int nfonts = g_target->id == TARGET_NDS && scale < 1 ? menu_fonts(&w, &a, fonts, 2) : 0;
+    MenuLogo logos[2];
+    int nlogos = g_target->id == TARGET_NDS && scale < 1 ? menu_logos(&w, &a, logos, 2) : 0;
     buf_put(out, w.data.data, tail);
     write_pages(out, &a);
     write_splits(out, &a);
     if (nfonts) write_menu_fonts(out, fonts, nfonts);
+    if (nlogos) write_menu_sprites(out, logos, nlogos);
     if (audo) write_audio(out, &w, audo);
     if (g_target->id == TARGET_NDS) write_plnk(out, &w, path);
     put32(out, 4, (uint32_t)(out->len - 8));

@@ -68,6 +68,12 @@ static Image* item_image(const Win* w, uint32_t at) {
     return out;
 }
 
+uint32_t sprite_frame_item(const Win* w, int sprite, int frame) {
+    uint32_t p = sprite_at(w, sprite);
+    if (!p || frame < 0 || frame >= sprite_frames(w, sprite)) return 0;
+    return win_u32(w, frame_list(w, p) + 4 + (uint32_t)frame * 4);
+}
+
 Image* sprite_frame(const Win* w, int sprite, int frame) {
     uint32_t p = sprite_at(w, sprite);
     if (!p || frame < 0 || frame >= sprite_frames(w, sprite)) return NULL;

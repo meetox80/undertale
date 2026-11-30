@@ -624,6 +624,32 @@ int atlas_build(const Win* w, double scale, Atlas* a, int jobs) {
     return 1;
 }
 
+int atlas_opaque_bounds(const Win* w, int page, int sx, int sy, int sw, int sh, int* bx, int* by, int* bw, int* bh) {
+    if (page < 0 || page >= w->npages) return 0;
+    const WinPage* pg = &w->pages[page];
+    int pw, ph;
+    uint8_t* src = gm_texture_decode(w->data.data + pg->data_at, pg->size, &pw, &ph);
+    if (!src) fatal("can't decode texture page %d", page);
+    int x0 = sw, y0 = sh, x1 = -1, y1 = -1;
+    for (int y = 0; y < sh && sy + y < ph; y++) {
+        for (int x = 0; x < sw && sx + x < pw; x++) {
+            const uint8_t* q = src + ((size_t)(sy + y) * pw + (sx + x)) * 4;
+            if (!q[3] || !(q[0] | q[1] | q[2])) continue;
+            if (x < x0) x0 = x;
+            if (y < y0) y0 = y;
+            if (x > x1) x1 = x;
+            if (y > y1) y1 = y;
+        }
+    }
+    free(src);
+    if (x1 < 0) return 0;
+    *bx = x0;
+    *by = y0;
+    *bw = x1 - x0 + 1;
+    *bh = y1 - y0 + 1;
+    return 1;
+}
+
 int atlas_add_unscaled(const Win* w, Atlas* a, int page, int sx, int sy, int sw, int sh) {
     if (page < 0 || page >= w->npages || sw <= 0 || sh <= 0 || sw > g_target->max_tex || sh > g_target->max_tex) return -1;
     const WinPage* pg = &w->pages[page];
