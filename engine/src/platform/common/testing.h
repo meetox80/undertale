@@ -13,6 +13,7 @@ uint32_t buttons(uint64_t frame);
 bool exit_due(uint64_t frame);
 bool shot_due(uint64_t frame);
 bool room_due(uint64_t frame, std::string& room);
+bool call_due(uint64_t frame, std::string& script);
 std::string shot_path(const plat::Options& opt, uint64_t frame, const char* ext);
 
 }

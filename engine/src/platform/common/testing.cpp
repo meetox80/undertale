@@ -20,6 +20,8 @@ static std::set<uint64_t> g_shots;
 static uint64_t g_exit_at = UINT64_MAX;
 static std::vector<std::pair<uint64_t, std::string>> g_rooms;
 static size_t g_room_next = 0;
+static std::vector<std::pair<uint64_t, std::string>> g_calls;
+static size_t g_call_next = 0;
 static uint64_t g_shot_every = 0;
 
 static uint32_t parse_buttons(const std::string& s) {
@@ -84,6 +86,10 @@ void setup(const plat::Options& opt) {
                 std::string name;
                 ls >> name;
                 g_rooms.push_back({at, name});
+            } else if (word == "call") {
+                std::string name;
+                ls >> name;
+                g_calls.push_back({at, name});
             } else if (word == "shot") {
                 g_shots.insert(at);
             } else {
@@ -112,6 +118,12 @@ uint32_t buttons(uint64_t frame) {
 }
 
 bool exit_due(uint64_t frame) { return frame > g_exit_at; }
+
+bool call_due(uint64_t frame, std::string& script) {
+    if (g_call_next >= g_calls.size() || g_calls[g_call_next].first > frame) return false;
+    script = g_calls[g_call_next++].second;
+    return true;
+}
 
 bool room_due(uint64_t frame, std::string& room) {
     if (g_room_next >= g_rooms.size() || g_rooms[g_room_next].first > frame) return false;

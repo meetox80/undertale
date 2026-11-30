@@ -954,6 +954,28 @@ static void script_room_step() {
     goto_room(target);
 }
 
+static void script_call_step() {
+    std::string want;
+    if (!testing::call_due(plat::frame_count(), want)) return;
+    const Game& g = *R->game;
+    std::string fn = "gml_Script_" + want;
+    for (size_t c = 0; c < g.codes.size(); c++) {
+        if (g.codes[c].name != fn && g.codes[c].name != want) continue;
+        Instance* self = nullptr;
+        for (Instance* i : R->insts) {
+            if (!i->dead) {
+                self = i;
+                break;
+            }
+        }
+        uint64_t start = plat::time_us();
+        run_code((int)c, self, self);
+        plat::log("call %s took %llu us", want.c_str(), (unsigned long long)(plat::time_us() - start));
+        return;
+    }
+    plat::log("call %s: no such script", want.c_str());
+}
+
 static void tour_step() {
     int every = plat::options().tour;
     if (every <= 0 || plat::frame_count() < (uint64_t)plat::options().tour_start) return;
@@ -987,6 +1009,7 @@ void run_game() {
             step();
             announce_gamepad();
             script_room_step();
+            script_call_step();
             tour_step();
             if (R->restart) {
                 R->restart = false;
