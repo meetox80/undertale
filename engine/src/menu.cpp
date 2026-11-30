@@ -63,6 +63,7 @@ static Logo render_logo(const std::string& dir, const std::string& file, const c
     return out;
 }
 
+#if defined(__NDS__)
 static std::vector<std::string> wrap_lines(const std::vector<std::string>& lines, double max_w) {
     std::vector<std::string> out;
     for (const std::string& line : lines) {
@@ -89,6 +90,7 @@ static std::vector<std::string> wrap_lines(const std::vector<std::string>& lines
     }
     return out;
 }
+#endif
 
 static Logo render_lines(const std::vector<std::string>& lines, float k) {
     Logo out;
