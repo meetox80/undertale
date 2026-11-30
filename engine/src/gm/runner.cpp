@@ -994,11 +994,19 @@ static void tour_step() {
 void run_game() {
     start();
     double acc = 0;
+    const bool realtime = !plat::options().fast && !plat::options().headless;
+    double last = plat::time_seconds();
     while (plat::running() && !R->end_game) {
         plat::poll();
         crumb::phase("input");
         input_frame();
-        acc += R->room_speed / 60.0;
+        if (realtime) {
+            double now = plat::time_seconds();
+            acc += std::min(now - last, 0.1) * R->room_speed;
+            last = now;
+        } else {
+            acc += R->room_speed / 60.0;
+        }
         while (acc >= 1.0 && plat::running()) {
             acc -= 1.0;
             input_update();
