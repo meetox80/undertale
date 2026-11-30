@@ -445,6 +445,7 @@ static Value get_var(Frame& f, const Value& who, uint32_t ref, int index) {
     if (who.is_num()) {
         if (inst == LOCAL) {
             Value* l = local_by_id(f, cls, id);
+            if (!l && f.self) l = var_slot(f, f.self, cls, id, false);
             return l ? index_of(*l, index) : Value();
         }
         if (inst == ARGUMENT) {
@@ -535,6 +536,7 @@ static void set_var(Frame& f, const Value& who, uint32_t ref, int index, const V
         }
         case LOCAL:
             if (Value* l = local_by_id(f, cls, id)) assign(*l, index, v, owner_for(f.locals));
+            else if (f.self) set_on(f, f.self, cls, id, index, v);
             return;
         case NOONE: return;
         default: break;
@@ -561,7 +563,10 @@ static Value* write_slot(Frame& f, const Value& who, uint32_t ref) {
             return &f.args[slot];
         }
         if (inst == GLOBAL && cls != VC_BUILTIN) return &R->global_self.vars.get((int)id);
-        if (inst == LOCAL) return local_by_id(f, cls, id);
+        if (inst == LOCAL) {
+            if (Value* l = local_by_id(f, cls, id)) return l;
+            return f.self ? var_slot(f, f.self, cls, id, true) : nullptr;
+        }
     }
     return var_slot(f, value_target(f, who), cls, id, true);
 }
