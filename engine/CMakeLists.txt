@@ -57,8 +57,9 @@ elseif(NINTENDO_3DS)
   ctr_add_shader_library(undertale_shader OUTPUT sprite.shbin src/platform/3ds/sprite.v.pica)
   dkp_add_embedded_binary_library(undertale_shader_blob undertale_shader)
   add_executable(undertale ${ENGINE_SRC} ${PLATFORM_SRC})
-  target_compile_options(undertale PRIVATE -O2 -fno-strict-aliasing -Wall -Wno-unused-function -Wno-psabi -fexceptions
+  target_compile_options(undertale PRIVATE -O3 -flto=auto -fno-strict-aliasing -Wall -Wno-unused-function -Wno-psabi -fexceptions
     "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include ${CMAKE_SOURCE_DIR}/src/platform/3ds/types_compat.h>")
+  target_link_options(undertale PRIVATE -O3 -flto=auto)
   target_compile_definitions(undertale PRIVATE USE_TREMOR)
   target_link_libraries(undertale PRIVATE undertale_shader_blob vorbisidec ogg z citro3d ctru m)
   add_dependencies(undertale build_info)
