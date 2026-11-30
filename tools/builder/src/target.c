@@ -5,7 +5,7 @@
 static const Target TARGETS[TARGET_COUNT] = {
     {TARGET_PSP, "psp", "PSP", 0.5, 512, TEX_PSP, 1, 0.5},
     {TARGET_VITA, "vita", "PS Vita", 1.0, 2048, TEX_LINEAR, 0, 0.5},
-    {TARGET_3DS, "3ds", "3DS", 0.5, 1024, TEX_PICA, 0, 1.0},
+    {TARGET_3DS, "3ds", "3DS", 0.5, 512, TEX_PICA, 0, 1.0},
     {TARGET_WII, "wii", "Wii", 1.0, 1024, TEX_GX, 0, 0.5},
     {TARGET_WIIU, "wiiu", "Wii U", 1.0, 2048, TEX_LINEAR, 0, 0.5},
     {TARGET_PS3, "ps3", "PS3", 1.0, 2048, TEX_ARGB, 0, 0.5},
