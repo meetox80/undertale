@@ -147,7 +147,19 @@ std::vector<std::string> list(const std::string& prefix) {
 
 std::string save_path(const std::string& rel) { return plat::save_root() + "/" + rel; }
 
-bool read_save(const std::string& rel, std::vector<uint8_t>& out) {
+struct SaveFile {
+    std::vector<uint8_t> data;
+    bool exists = false;
+    bool dirty = false;
+    uint64_t version = 0;
+};
+
+static std::unordered_map<std::string, SaveFile> g_saves;
+static plat::Mutex* g_save_lock = nullptr;
+static volatile bool g_save_thread = false;
+static volatile bool g_save_busy = false;
+
+static bool disk_read(const std::string& rel, std::vector<uint8_t>& out) {
     FILE* f = std::fopen(save_path(rel).c_str(), "rb");
     if (!f) return false;
     std::fseek(f, 0, SEEK_END);
@@ -163,30 +175,164 @@ bool read_save(const std::string& rel, std::vector<uint8_t>& out) {
     return got == (size_t)size;
 }
 
-bool write_save(const std::string& rel, const void* data, size_t size) {
+static bool disk_write(const std::string& rel, const std::vector<uint8_t>& data) {
     std::string path = save_path(rel);
     std::string tmp = path + ".tmp";
     FILE* f = std::fopen(tmp.c_str(), "wb");
-    if (!f) return false;
-    bool ok = std::fwrite(data, 1, size, f) == size;
+    if (!f) {
+        plat::log("save: can't create %s", tmp.c_str());
+        return false;
+    }
+    bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), f) == data.size();
     ok = (std::fclose(f) == 0) && ok;
-    if (!ok) return false;
+    if (!ok) {
+        plat::log("save: writing %s failed", tmp.c_str());
+        return false;
+    }
     std::remove(path.c_str());
-    return std::rename(tmp.c_str(), path.c_str()) == 0;
-}
-
-bool save_exists(const std::string& rel) {
-    FILE* f = std::fopen(save_path(rel).c_str(), "rb");
-    if (!f) return false;
-    std::fclose(f);
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+        plat::log("save: can't rename %s", tmp.c_str());
+        return false;
+    }
     return true;
 }
 
-bool remove_save(const std::string& rel) { return std::remove(save_path(rel).c_str()) == 0; }
+static void lock_saves() {
+    if (!g_save_lock) g_save_lock = plat::mutex_create();
+    plat::mutex_lock(g_save_lock);
+}
+
+static void unlock_saves() { plat::mutex_unlock(g_save_lock); }
+
+static SaveFile& cached(const std::string& rel) {
+    auto it = g_saves.find(rel);
+    if (it != g_saves.end()) return it->second;
+    SaveFile& sf = g_saves[rel];
+    sf.exists = disk_read(rel, sf.data);
+    if (!sf.exists) sf.data.clear();
+    return sf;
+}
+
+static bool flush_one() {
+    std::string rel;
+    std::vector<uint8_t> data;
+    bool exists = false;
+    uint64_t version = 0;
+    lock_saves();
+    for (auto& kv : g_saves) {
+        if (!kv.second.dirty) continue;
+        rel = kv.first;
+        data = kv.second.data;
+        exists = kv.second.exists;
+        version = kv.second.version;
+        break;
+    }
+    g_save_busy = !rel.empty();
+    unlock_saves();
+    if (rel.empty()) return false;
+    uint64_t start = plat::time_us();
+    bool ok = true;
+    if (exists) ok = disk_write(rel, data);
+    else std::remove(save_path(rel).c_str());
+    plat::log("save: %s %s (%u bytes) in %llu ms", exists ? "wrote" : "removed", rel.c_str(), (unsigned)data.size(),
+              (unsigned long long)((plat::time_us() - start) / 1000));
+    lock_saves();
+    auto it = g_saves.find(rel);
+    if (it != g_saves.end() && it->second.version == version && ok) it->second.dirty = false;
+    g_save_busy = false;
+    unlock_saves();
+    return ok;
+}
+
+static void save_worker() {
+    for (;;) {
+        while (flush_one()) {
+        }
+        plat::sleep_ms(15);
+    }
+}
+
+static void mark_dirty(SaveFile& sf) {
+    sf.dirty = true;
+    sf.version++;
+    if (!g_save_thread) g_save_thread = plat::start_thread(save_worker);
+}
+
+void flush_saves() {
+    if (!g_save_thread) {
+        while (flush_one()) {
+        }
+        return;
+    }
+    for (int i = 0; i < 1000; i++) {
+        lock_saves();
+        bool pending = g_save_busy;
+        for (auto& kv : g_saves) pending = pending || kv.second.dirty;
+        unlock_saves();
+        if (!pending) return;
+        plat::sleep_ms(5);
+    }
+}
+
+bool read_save(const std::string& rel, std::vector<uint8_t>& out) {
+    lock_saves();
+    SaveFile& sf = cached(rel);
+    bool ok = sf.exists;
+    if (ok) out = sf.data;
+    unlock_saves();
+    return ok;
+}
+
+bool write_save(const std::string& rel, const void* data, size_t size) {
+    lock_saves();
+    SaveFile& sf = g_saves[rel];
+    sf.data.assign((const uint8_t*)data, (const uint8_t*)data + size);
+    sf.exists = true;
+    mark_dirty(sf);
+    unlock_saves();
+    if (!g_save_thread) flush_saves();
+    return true;
+}
+
+bool save_exists(const std::string& rel) {
+    lock_saves();
+    bool ok = cached(rel).exists;
+    unlock_saves();
+    return ok;
+}
+
+bool remove_save(const std::string& rel) {
+    lock_saves();
+    SaveFile& sf = cached(rel);
+    bool had = sf.exists;
+    if (had) {
+        sf.exists = false;
+        sf.data.clear();
+        mark_dirty(sf);
+    }
+    unlock_saves();
+    if (had && !g_save_thread) flush_saves();
+    return had;
+}
 
 bool rename_save(const std::string& from, const std::string& to) {
-    std::remove(save_path(to).c_str());
-    return std::rename(save_path(from).c_str(), save_path(to).c_str()) == 0;
+    lock_saves();
+    SaveFile& src = cached(from);
+    if (!src.exists) {
+        unlock_saves();
+        return false;
+    }
+    std::vector<uint8_t> data = src.data;
+    src.exists = false;
+    src.data.clear();
+    mark_dirty(src);
+    SaveFile& dst = g_saves[to];
+    dst.data = std::move(data);
+    dst.exists = true;
+    mark_dirty(dst);
+    unlock_saves();
+    if (!g_save_thread) flush_saves();
+    return true;
 }
 
 }

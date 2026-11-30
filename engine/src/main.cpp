@@ -140,6 +140,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     int rc = run_title(titles[pick], sub);
+    fs::flush_saves();
     plat::shutdown();
     return rc;
 }

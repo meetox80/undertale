@@ -25,5 +25,6 @@ bool write_save(const std::string& rel, const void* data, size_t size);
 bool save_exists(const std::string& rel);
 bool remove_save(const std::string& rel);
 bool rename_save(const std::string& from, const std::string& to);
+void flush_saves();
 
 }
