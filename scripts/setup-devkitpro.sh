@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-console="${1:?usage: setup-devkitpro.sh wii|wiiu|3ds}"
+console="${1:?usage: setup-devkitpro.sh wii|wiiu|3ds|nds}"
 dest="$root/_deps/devkitpro"
 cache="$root/_deps/dkp-cache"
 case "$console" in
@@ -20,7 +20,14 @@ case "$console" in
       3ds-libvorbisidec 3ds-libjpeg-turbo general-tools dkp-cmake-common-utils)
     compiler="$dest/devkitARM/bin/arm-none-eabi-gcc"
     ;;
-  *) echo "unknown console $console (use wii, wiiu or 3ds)" >&2; exit 1 ;;
+  nds)
+    want=(devkitARM devkitarm-rules devkitarm-cmake libnds calico default-arm7 dswifi libfat-nds maxmod-nds nds-cmake nds-pkg-config nds-zlib
+      ndstool dstools grit mmutil general-tools dkp-cmake-common-utils)
+    dest="$root/_deps/devkitpro-nds"
+    cache="$root/_deps/dkp-cache-nds"
+    compiler="$dest/devkitARM/bin/arm-none-eabi-gcc"
+    ;;
+  *) echo "unknown console $console (use wii, wiiu, 3ds or nds)" >&2; exit 1 ;;
 esac
 ua="pacman/6.1.0 (Linux x86_64) libalpm/14.0.0"
 base="https://pkg.devkitpro.org/packages"
