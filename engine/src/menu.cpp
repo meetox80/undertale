@@ -72,7 +72,7 @@ static Logo render_lines(const std::vector<std::string>& lines) {
         lh = std::max(lh, gm::text_height("A", -1, -1));
     }
     out.w = (int)std::ceil(tw * k);
-    out.h = (int)std::ceil(lh * k * lines.size());
+    out.h = (int)std::ceil(lh * k * (lines.size() + 1));
     gm::draw_begin_offscreen();
     out.surface = gm::surface_create(out.w, out.h);
     if (out.surface >= 0 && gm::surface_set_target(out.surface)) {
