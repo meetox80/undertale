@@ -568,6 +568,7 @@ void update_port_extents() {
 static void enter_room(int index) {
     Game& g = *R->game;
     Room& rm = g.rooms[index];
+    plat::log("room %d %s: entering, heap used %u KB", index, rm.name.c_str(), (unsigned)(plat::heap_used() >> 10));
     load_room(g, rm);
     R->room = index;
     R->room_w = rm.w;

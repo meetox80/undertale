@@ -5,6 +5,7 @@ namespace gfx {
 
 size_t arena_free_bytes();
 void* arena_try_alloc(size_t bytes);
+size_t arena_largest_block();
 
 }
 

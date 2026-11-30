@@ -2,6 +2,8 @@
 #include "../gfx.h"
 #include "../platform.h"
 #include "../common/testing.h"
+#include "../../gm/draw.h"
+#include "build_info.h"
 #include "sys3ds.h"
 
 #include <3ds.h>
@@ -58,11 +60,26 @@ static FILE* g_log = nullptr;
 static aptHookCookie g_apt_cookie;
 static bool g_new3ds = false;
 static s32 g_main_prio = 0x30;
+static u64 g_start_tick = 0;
+static LightLock g_log_lock = 1;
+static char g_last_line[512];
+static int g_repeats = 0;
+
+static constexpr double STATS_EVERY = 5.0;
+static constexpr double SLOW_FRAME = 0.2;
+static double g_stats_at = 0;
+static uint64_t g_stats_frame = 0;
+static double g_last_frame_at = 0;
+static double g_worst_frame = 0;
+static gm::TextureStats g_frame_tex;
+static size_t g_linear_fallback = 0;
 
 static constexpr u32 CPU_LIMIT_RUNNING = 80;
 static constexpr u32 CPU_LIMIT_SUSPENDED = 5;
 
 static void apt_hook(APT_HookType hook, void*) {
+    static const char* const NAMES[] = {"suspend", "restore", "sleep", "wakeup", "exit"};
+    if (hook >= 0 && hook < (int)(sizeof(NAMES) / sizeof(NAMES[0]))) log("apt: %s", NAMES[hook]);
     if (hook == APTHOOK_ONEXIT) g_running = false;
     if (hook == APTHOOK_ONSUSPEND || hook == APTHOOK_ONSLEEP) {
         loading::pause(true);
@@ -103,6 +120,7 @@ static std::vector<std::string> read_args(const std::string& path) {
 }
 
 bool init(int argc, char** argv) {
+    g_start_tick = svcGetSystemTick();
     osSetSpeedupEnable(true);
     APT_SetAppCpuTimeLimit(CPU_LIMIT_RUNNING);
     bool n3ds = false;
@@ -126,9 +144,11 @@ bool init(int argc, char** argv) {
     }
     testing::parse_args(g_opt, args);
     testing::setup(g_opt);
-    log("undertale for 3ds: %s, heap %u KB, linear %u KB", g_new3ds ? "new 3ds" : "old 3ds", (unsigned)(__ctru_heap_size / 1024),
+    log("undertale for 3ds %s %s: %s, heap %u KB, linear %u KB", PORT_VERSION, PORT_COMMIT, g_new3ds ? "new 3ds" : "old 3ds", (unsigned)(__ctru_heap_size / 1024),
         (unsigned)(__ctru_linear_heap_size / 1024));
     gfx::init();
+    log("gfx: ready, vram free %u KB, linear free %u KB", (unsigned)(vramSpaceFree() >> 10), (unsigned)(gfx::arena_free_bytes() >> 10));
+    g_stats_at = g_last_frame_at = time_seconds();
     loading::start();
     return true;
 }
@@ -220,8 +240,39 @@ static void write_shot() {
     if (write_bmp(path, px, gfx::SCREEN_W, gfx::SCREEN_H)) log("shot %s", path.c_str());
 }
 
+static void log_stats(double now) {
+    struct mallinfo mi = mallinfo();
+    gm::TextureStats t = gm::texture_stats();
+    double span = now - g_stats_at;
+    log("stats: %.1f fps, worst frame %d ms | heap used %u KB free %u KB of %u KB | linear free %u KB largest %u KB, fallback %u KB | vram free %u KB | "
+        "textures %u KB in %d pages, %llu loads (%llu KB), %llu evictions, %llu failures",
+        span > 0 ? (double)(g_frame - g_stats_frame) / span : 0.0, (int)(g_worst_frame * 1000), (unsigned)(mi.uordblks >> 10), (unsigned)(mi.fordblks >> 10),
+        (unsigned)(__ctru_heap_size >> 10), (unsigned)(gfx::arena_free_bytes() >> 10), (unsigned)(gfx::arena_largest_block() >> 10),
+        (unsigned)(g_linear_fallback >> 10), (unsigned)(vramSpaceFree() >> 10), (unsigned)(t.bytes >> 10), t.resident, (unsigned long long)t.loads,
+        (unsigned long long)(t.load_bytes >> 10), (unsigned long long)t.evictions, (unsigned long long)t.failures);
+    g_stats_at = now;
+    g_stats_frame = g_frame;
+    g_worst_frame = 0;
+}
+
+static void frame_stats() {
+    double now = time_seconds();
+    double dt = now - g_last_frame_at;
+    g_last_frame_at = now;
+    g_worst_frame = std::max(g_worst_frame, dt);
+    gm::TextureStats t = gm::texture_stats();
+    if (dt >= SLOW_FRAME) {
+        log("slow frame: %d ms, %llu page loads (%llu KB), %llu evictions, %llu failures", (int)(dt * 1000), (unsigned long long)(t.loads - g_frame_tex.loads),
+            (unsigned long long)((t.load_bytes - g_frame_tex.load_bytes) >> 10), (unsigned long long)(t.evictions - g_frame_tex.evictions),
+            (unsigned long long)(t.failures - g_frame_tex.failures));
+    }
+    g_frame_tex = t;
+    if (now - g_stats_at >= STATS_EVERY) log_stats(now);
+}
+
 void frame_end() {
     gfx::end_frame();
+    frame_stats();
     loading::frame();
     if (testing::shot_due(g_frame)) write_shot();
     g_frame++;
@@ -237,12 +288,24 @@ bool make_dir(const std::string& path) { return mkdir(path.c_str(), 0777) == 0; 
 
 void log(const char* fmt, ...) {
     if (!g_log) return;
+    char line[512];
     va_list ap;
     va_start(ap, fmt);
-    std::vfprintf(g_log, fmt, ap);
+    std::vsnprintf(line, sizeof(line), fmt, ap);
     va_end(ap);
-    std::fputc('\n', g_log);
+    double t = g_start_tick ? (double)(svcGetSystemTick() - g_start_tick) / (double)SYSCLOCK_ARM11 : 0.0;
+    LightLock_Lock(&g_log_lock);
+    if (std::strcmp(line, g_last_line) == 0) {
+        g_repeats++;
+        LightLock_Unlock(&g_log_lock);
+        return;
+    }
+    if (g_repeats) std::fprintf(g_log, "[%9.3f f%llu] (previous line repeated %d more times)\n", t, (unsigned long long)g_frame, g_repeats);
+    std::fprintf(g_log, "[%9.3f f%llu] %s\n", t, (unsigned long long)g_frame, line);
     std::fflush(g_log);
+    std::memcpy(g_last_line, line, sizeof(line));
+    g_repeats = 0;
+    LightLock_Unlock(&g_log_lock);
 }
 
 bool circle_confirms() { return false; }

@@ -122,6 +122,24 @@ size_t arena_free_bytes() {
     return n;
 }
 
+size_t arena_largest_block() {
+    LightLock_Lock(&g_alloc_lock);
+    size_t lo = 0, hi = linearSpaceFree();
+    while (hi - lo > (64u << 10)) {
+        size_t mid = (lo + (hi - lo) / 2) & ~(size_t)4095;
+        if (mid <= lo) break;
+        void* p = linearMemAlign(mid, 128);
+        if (p) {
+            linearFree(p);
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    LightLock_Unlock(&g_alloc_lock);
+    return lo;
+}
+
 void* arena_try_alloc(size_t bytes) {
     if (LightLock_TryLock(&g_alloc_lock) != 0) return nullptr;
     void* p = linearMemAlign(bytes ? bytes : 16, 128);
