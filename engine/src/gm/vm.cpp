@@ -741,6 +741,18 @@ Value run_code(int code, Instance* self, Instance* other, Value* args, int argc)
     }
     const Code& c = g_game->codes[code];
     crumb::Code running(c.name.c_str());
+#if defined(PORT_DEV)
+    struct SlowScript {
+        const Code& c;
+        uint64_t start;
+        bool outer;
+        ~SlowScript() {
+            if (!outer) return;
+            uint64_t us = plat::time_us() - start;
+            if (us >= 30000) plat::log("slow script: %s took %llu ms", c.name.c_str(), (unsigned long long)(us / 1000));
+        }
+    } slow_script{c, g_depth == 0 ? plat::time_us() : 0, g_depth == 0};
+#endif
     if (plat::options().trace) log_once("run " + c.name);
     const Code& root = g_game->codes[c.root >= 0 ? c.root : code];
     const uint8_t* base = g_game->code_blob.data() + c.at;
