@@ -4,6 +4,7 @@
 #include "../common/testing.h"
 #include "../crumb.h"
 #include "loading_nds.h"
+#include "diag_nds.h"
 
 #include <nds.h>
 #include <fat.h>
@@ -32,8 +33,7 @@ namespace plat {
 static Options g_opt;
 static volatile bool g_running = true;
 static uint32_t g_buttons = 0;
-static uint64_t g_frame = 0;
-static std::string g_log_path;
+static volatile uint64_t g_frame = 0;
 static size_t g_heap_limit = 0;
 static TickTask g_clock_task;
 
@@ -83,6 +83,7 @@ static void on_out_of_memory() {
 #else
     log("out of memory, heap used %u KB, free %u KB", (unsigned)(mi.uordblks >> 10), (unsigned)(mi.fordblks >> 10));
 #endif
+    diag::sync();
     std::set_new_handler(nullptr);
     throw std::bad_alloc();
 }
@@ -101,6 +102,7 @@ static void on_terminate() {
     }
     struct mallinfo mi = mallinfo();
     log("fatal: uncaught exception (%s), heap used %u KB of %u KB", what, (unsigned)(mi.uordblks >> 10), (unsigned)(g_heap_limit >> 10));
+    diag::sync();
     loading::fatal(what);
     for (;;) swiWaitForVBlank();
 }
@@ -113,7 +115,7 @@ bool init(int argc, char** argv) {
 #else
     BG_PALETTE_SUB[0] = 0;
 #endif
-    defaultExceptionHandler();
+    diag::catch_crashes();
     std::set_terminate(on_terminate);
     std::set_new_handler(on_out_of_memory);
     tickTaskStart(&g_clock_task, clock_keepalive, ticksFromHz(1), ticksFromHz(1));
@@ -122,8 +124,7 @@ bool init(int argc, char** argv) {
     g_opt.data_root = join(base, "undertale.pak");
     g_opt.save_root = join(base, "saves");
     g_opt.shot_prefix = join(base, "shot");
-    g_log_path = join(base, "log.txt");
-    std::remove(g_log_path.c_str());
+    diag::open(base);
     testing::parse_args(g_opt, read_args(join(base, "args.txt")));
     loading::start();
     anchor(g_opt.data_root, base);
@@ -137,16 +138,42 @@ bool init(int argc, char** argv) {
     gfx::init();
     log("boot %s, data %s, saves %s, heap %u KB, used %u KB", argc > 0 && argv && argv[0] ? argv[0] : "", g_opt.data_root.c_str(),
         g_opt.save_root.c_str(), (unsigned)(g_heap_limit >> 10), (unsigned)(mi.uordblks >> 10));
+    diag::boot_report(g_opt.data_root);
+    diag::watch(&g_frame);
     return true;
 }
 
 void shutdown() {
     audio_out::stop();
     gfx::shutdown();
+    diag::sync();
 }
 
 bool running() { return g_running; }
 void request_exit() { g_running = false; }
+
+#if defined(PORT_DEV)
+static void log_buttons(uint32_t b) {
+    static const struct {
+        uint32_t bit;
+        const char* name;
+    } names[] = {{BTN_UP, "up"}, {BTN_DOWN, "down"}, {BTN_LEFT, "left"}, {BTN_RIGHT, "right"}, {BTN_OK, "a"}, {BTN_CANCEL, "b"},
+                 {BTN_MENU, "x/y"}, {BTN_START, "start"}, {BTN_SELECT, "select"}, {BTN_L, "l"}, {BTN_R, "r"}};
+    std::string held;
+    for (const auto& n : names) {
+        if (b & n.bit) held += std::string(" ") + n.name;
+    }
+    log("input at frame %u:%s", (unsigned)g_frame, held.empty() ? " none" : held.c_str());
+}
+
+static void log_mark() {
+    static unsigned marks = 0;
+    struct mallinfo mi = mallinfo();
+    log("mark %u: room %s, script %s, frame %u, heap used %u KB, free %u KB", ++marks, crumb::g_room[0] ? crumb::g_room : "menu", crumb::g_code ? crumb::g_code : "none", (unsigned)g_frame,
+        (unsigned)(mi.uordblks >> 10), (unsigned)((g_heap_limit - (size_t)mi.uordblks) >> 10));
+    diag::sync();
+}
+#endif
 
 void poll() {
     scanKeys();
@@ -164,6 +191,10 @@ void poll() {
     if (k & KEY_L) b |= BTN_L;
     if (k & KEY_R) b |= BTN_R;
     b |= testing::buttons(g_frame);
+#if defined(PORT_DEV)
+    if (b != g_buttons) log_buttons(b);
+    if (keysDown() & KEY_TOUCH) log_mark();
+#endif
     g_buttons = b;
 }
 
@@ -184,7 +215,8 @@ void frame_end() {
     gfx::end_frame();
     loading::frame();
     audio_out::pump();
-    g_frame++;
+    g_frame = g_frame + 1;
+    diag::tick();
 #if defined(PORT_DEV)
     static uint64_t stat_at = 0, stat_frame = 0;
     uint64_t now = time_us();
@@ -211,7 +243,6 @@ const std::string& save_root() { return g_opt.save_root; }
 bool make_dir(const std::string& path) { return mkdir(path.c_str(), 0777) == 0; }
 
 void log(const char* fmt, ...) {
-    if (g_log_path.empty()) return;
     char line[512];
     va_list ap;
     va_start(ap, fmt);
@@ -222,15 +253,7 @@ void log(const char* fmt, ...) {
     line[len++] = '\n';
     line[len] = 0;
     std::fputs(line, stdout);
-    static FILE* f = nullptr;
-    if (!f) {
-        f = std::fopen(g_log_path.c_str(), "ab");
-        if (!f) return;
-        std::setvbuf(f, nullptr, _IONBF, 0);
-    }
-    std::fwrite(line, 1, len, f);
-    std::fflush(f);
-    fsync(fileno(f));
+    diag::write(line, len);
 }
 
 bool circle_confirms() { return false; }
