@@ -56,7 +56,11 @@ static uint64_t g_stat_loads = 0;
 static uint64_t g_stat_load_bytes = 0;
 static uint64_t g_stat_evictions = 0;
 static uint64_t g_stat_failures = 0;
+#if defined(__NDS__)
+static size_t g_tex_budget = 352u << 10;
+#else
 static size_t g_tex_budget = 256u << 20;
+#endif
 static float g_win_ox = 0, g_win_oy = 0;
 static gfx::Texture* g_base_target = nullptr;
 

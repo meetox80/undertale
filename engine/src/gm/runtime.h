@@ -1,6 +1,8 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <deque>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -192,7 +194,7 @@ struct Runner {
     ViewState views[8];
     BackgroundState bgs[8];
     std::vector<TileState> tiles;
-    std::vector<SavedRoom> saved_rooms;
+    std::unordered_map<int, SavedRoom> saved_rooms;
     int next_id = FIRST_ID;
     std::vector<Instance*> insts;
     std::unordered_map<int, Instance*> by_id;
@@ -217,9 +219,9 @@ struct Runner {
 extern Runner* R;
 
 struct VarInfo {
-    std::vector<std::string> names;
+    std::deque<std::string> names;
     std::vector<int> builtin;
-    std::unordered_map<std::string, int> ids;
+    std::unordered_map<std::string_view, int> ids;
 };
 
 extern VarInfo g_vars;

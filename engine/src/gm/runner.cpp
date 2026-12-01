@@ -618,8 +618,9 @@ static void enter_room(int index) {
     R->room_h = rm.h;
     R->room_speed = g.gms2() ? (int)std::lround(g.fps) : (rm.speed > 0 ? rm.speed : 30);
     R->room_persistent = rm.persistent;
-    SavedRoom& saved = R->saved_rooms[index];
-    if (saved.saved) {
+    auto saved_at = R->saved_rooms.find(index);
+    if (saved_at != R->saved_rooms.end() && saved_at->second.saved) {
+        SavedRoom& saved = saved_at->second;
         R->room_color = saved.color;
         R->room_draw_color = saved.draw_color;
         R->views_enabled = saved.views_enabled;
@@ -662,8 +663,7 @@ static void enter_room(int index) {
             R->by_id[i->id] = i;
             R->by_object[i->object].push_back(i);
         }
-        saved.insts.clear();
-        saved.saved = false;
+        R->saved_rooms.erase(saved_at);
         for (Instance* i : std::vector<Instance*>(R->insts)) perform_event(i, i, EV_OTHER, 4);
         return;
     }
@@ -839,9 +839,9 @@ static void reset_state() {
     R->by_id.clear();
     for (auto& l : R->by_object) l.clear();
     for (auto& s : R->saved_rooms) {
-        for (Instance* i : s.insts) delete i;
-        s = SavedRoom();
+        for (Instance* i : s.second.insts) delete i;
     }
+    R->saved_rooms.clear();
     R->global_self.vars.clear();
     layers_clear();
     R->cameras.clear();
@@ -894,7 +894,7 @@ bool boot(Game& g) {
     R->app_h = g.window_h;
     if (g.gms2()) R->room_speed = (int)std::lround(g.fps);
     R->by_object.assign(g.objects.size(), {});
-    R->saved_rooms.assign(g.rooms.size(), {});
+    R->saved_rooms.clear();
     build_events(g);
     if (!link_game(g)) return false;
     return true;

@@ -91,15 +91,24 @@ VarInfo g_vars;
 static std::vector<FuncRef> g_funcs;
 static std::unordered_map<std::string, int> g_func_index;
 static std::vector<int> g_script_func;
+#if defined(__NDS__)
+static std::unordered_map<int, String*> g_consts;
+static int g_const_count = 0;
+#else
 static std::vector<String*> g_consts;
+#endif
 static std::vector<Native> g_natives;
-static std::unordered_map<std::string, int> g_native_index;
+static std::vector<int> g_native_index;
 static std::vector<int> g_builtin_var;
 static std::vector<Instance*> g_statics;
 static std::vector<uint8_t> g_static_ok;
 static int64_t g_owner = 0;
 
+#if defined(__NDS__)
+constexpr int STACK = 4096;
+#else
 constexpr int STACK = 32768;
+#endif
 static Value g_stack[STACK];
 static uint8_t g_size[STACK];
 static int g_sp = 0;
@@ -113,7 +122,7 @@ int var_id(const std::string& name) {
     int id = (int)g_vars.names.size();
     g_vars.names.push_back(name);
     g_vars.builtin.push_back(builtin_id(name));
-    g_vars.ids[name] = id;
+    g_vars.ids[std::string_view(g_vars.names.back())] = id;
     return id;
 }
 
@@ -123,10 +132,18 @@ const Native* find_native(const std::string& name) {
     if (g_natives.empty()) {
         register_natives(g_natives);
         vm_natives(g_natives);
-        for (size_t i = 0; i < g_natives.size(); i++) g_native_index[g_natives[i].name] = (int)i;
+        g_native_index.resize(g_natives.size());
+        for (size_t i = 0; i < g_natives.size(); i++) g_native_index[i] = (int)i;
+        std::sort(g_native_index.begin(), g_native_index.end(), [](int a, int b) {
+            int c = std::strcmp(g_natives[a].name, g_natives[b].name);
+            return c != 0 ? c < 0 : a > b;
+        });
+        auto last = std::unique(g_native_index.begin(), g_native_index.end(), [](int a, int b) { return std::strcmp(g_natives[a].name, g_natives[b].name) == 0; });
+        g_native_index.erase(last, g_native_index.end());
+        std::vector<int>(g_native_index).swap(g_native_index);
     }
-    auto it = g_native_index.find(name);
-    return it == g_native_index.end() ? nullptr : &g_natives[it->second];
+    auto it = std::lower_bound(g_native_index.begin(), g_native_index.end(), name, [](int a, const std::string& n) { return std::strcmp(g_natives[a].name, n.c_str()) < 0; });
+    return it != g_native_index.end() && name == g_natives[*it].name ? &g_natives[*it] : nullptr;
 }
 
 int function_count() { return (int)g_funcs.size(); }
@@ -221,8 +238,17 @@ static Instance* static_of(int code) {
     return s;
 }
 
+#if defined(__NDS__)
+namespace {
+void pager_reset();
+}
+#endif
+
 void unlink_game() {
     g_local_list.clear();
+#if defined(__NDS__)
+    pager_reset();
+#endif
     for (Instance*& s : g_statics) {
         if (s) release_struct(s);
         s = nullptr;
@@ -232,7 +258,11 @@ void unlink_game() {
     g_funcs.clear();
     g_func_index.clear();
     g_script_func.clear();
+#if defined(__NDS__)
+    for (auto& kv : g_consts) delete kv.second;
+#else
     for (String* s : g_consts) delete s;
+#endif
     g_consts.clear();
 }
 
@@ -335,7 +365,12 @@ static bool link_prelinked(Game& g) {
 static void link_setup(Game& g) {
     unlink_game();
     g_flat_arrays = g.gml23();
-    g_consts.assign(g.strings.size(), nullptr);
+#if defined(__NDS__)
+    g_consts.clear();
+    g_const_count = g.strings.count();
+#else
+    g_consts.assign(g.strings.count(), nullptr);
+#endif
     g_statics.assign(g.codes.size(), nullptr);
     g_static_ok.assign(g.codes.size(), 0);
     find_native("");
@@ -375,8 +410,263 @@ static bool plnk_matches(Game& g) {
     return ok;
 }
 
+#if defined(__NDS__)
+namespace {
+
+struct PagedRoot {
+    int code = -1;
+    uint32_t at = 0;
+    uint32_t len = 0;
+    uint32_t used = 0;
+    int pins = 0;
+    uint8_t* bytes = nullptr;
+    std::vector<std::pair<int, int>> locals;
+};
+
+constexpr size_t PAGE_CACHE = 160u << 10;
+
+struct Pager {
+    Game* g = nullptr;
+    uint32_t roots_at = 0;
+    uint32_t nroots = 0;
+    std::vector<uint16_t> entry_of_code;
+    std::vector<uint32_t> fix_value;
+    std::vector<int> name_id;
+    std::vector<PagedRoot*> cache;
+    size_t bytes = 0;
+    uint32_t clock = 0;
+    uint32_t misses = 0;
+};
+
+Pager g_pager;
+
+void pager_reset() {
+    for (PagedRoot* r : g_pager.cache) {
+        std::free(r->bytes);
+        delete r;
+    }
+    g_pager = Pager();
+}
+
+bool pager_read(uint32_t at, void* dst, size_t n) { return n == 0 || read_range(*g_pager.g, g_pager.g->plnk_base + at, dst, n); }
+
+uint32_t pager_u32(const uint8_t* p) { return bytes::le32(p); }
+
+void pager_evict(size_t need) {
+    while (g_pager.bytes + need > PAGE_CACHE) {
+        int best = -1;
+        for (size_t i = 0; i < g_pager.cache.size(); i++) {
+            PagedRoot* r = g_pager.cache[i];
+            if (r->pins > 0) continue;
+            if (best < 0 || r->used < g_pager.cache[best]->used) best = (int)i;
+        }
+        if (best < 0) return;
+        PagedRoot* r = g_pager.cache[best];
+        g_pager.bytes -= r->len;
+        std::free(r->bytes);
+        delete r;
+        g_pager.cache.erase(g_pager.cache.begin() + best);
+    }
+}
+
+PagedRoot* pager_fetch(int code) {
+    for (PagedRoot* r : g_pager.cache) {
+        if (r->code == code) {
+            r->used = ++g_pager.clock;
+            return r;
+        }
+    }
+    if (code < 0 || code >= (int)g_pager.entry_of_code.size() || g_pager.entry_of_code[code] == 0xFFFF) return nullptr;
+    uint8_t e[32];
+    if (!pager_read(g_pager.roots_at + (uint32_t)g_pager.entry_of_code[code] * 32, e, 32)) return nullptr;
+    uint32_t at = pager_u32(e + 4), len = pager_u32(e + 8), data_at = pager_u32(e + 12);
+    uint32_t fix_at = pager_u32(e + 16), fix_n = pager_u32(e + 20), loc_at = pager_u32(e + 24), loc_n = pager_u32(e + 28);
+    pager_evict(len);
+    PagedRoot* r = new (std::nothrow) PagedRoot();
+    if (!r) return nullptr;
+    r->bytes = (uint8_t*)std::malloc(len ? len : 4);
+    if (!r->bytes) {
+        delete r;
+        return nullptr;
+    }
+    r->code = code;
+    r->at = at;
+    r->len = len;
+    bool ok = pager_read(data_at, r->bytes, len);
+    uint8_t buf[256];
+    for (uint32_t i = 0; ok && i < fix_n; i += 32) {
+        uint32_t n = std::min<uint32_t>(32, fix_n - i);
+        ok = pager_read(fix_at + i * 8, buf, n * 8);
+        for (uint32_t j = 0; ok && j < n; j++) {
+            uint32_t off = pager_u32(buf + j * 8), k = pager_u32(buf + j * 8 + 4);
+            bool flag = k >> 31;
+            k &= 0x7FFFFFFFu;
+            if (k >= g_pager.name_id.size() || (size_t)off + 8 > len) continue;
+            uint32_t v = flag ? g_pager.fix_value[k] : (uint32_t)g_pager.name_id[k];
+            uint8_t* w = r->bytes + off + 4;
+            bytes::put_le32(w, (bytes::le32(w) & 0xF8000000u) | (v & 0x07FFFFFFu));
+        }
+    }
+    r->locals.reserve(loc_n);
+    for (uint32_t i = 0; ok && i < loc_n; i += 32) {
+        uint32_t n = std::min<uint32_t>(32, loc_n - i);
+        ok = pager_read(loc_at + i * 8, buf, n * 8);
+        for (uint32_t j = 0; ok && j < n; j++) {
+            uint32_t k = pager_u32(buf + j * 8);
+            if (k < g_pager.name_id.size()) r->locals.emplace_back(g_pager.name_id[k], (int)pager_u32(buf + j * 8 + 4));
+        }
+    }
+    if (!ok) {
+        std::free(r->bytes);
+        delete r;
+        return nullptr;
+    }
+    for (auto& w : g_pager.g->code_patches) {
+        if (w.first >= at && (size_t)w.first + 4 <= (size_t)at + len) bytes::put_le32(r->bytes + (w.first - at), w.second);
+    }
+    r->used = ++g_pager.clock;
+    g_pager.cache.push_back(r);
+    g_pager.bytes += len;
+    g_pager.misses++;
+    return r;
+}
+
+struct PagePin {
+    PagedRoot* r = nullptr;
+    explicit PagePin(PagedRoot* root) : r(root) {
+        if (r) r->pins++;
+    }
+    ~PagePin() {
+        if (r) r->pins--;
+    }
+};
+
+}
+
+static bool link_paged(Game& g) {
+    pager_reset();
+    g_pager.g = &g;
+    uint8_t h[64];
+    g.plnk.clear();
+    if (g.plnk_len < 64 || !read_range(g, g.plnk_base, h, 64)) return false;
+    Plnk hp{h, 64};
+    if (hp.at(0) != 1 || hp.at(4) != g.code_len || hp.at(8) != g.vari_len || hp.at(12) != g.func_len || hp.at(16) != g.codes.size()) return false;
+    uint32_t roots_at = hp.at(44), nroots = hp.at(40);
+    if (roots_at > g.plnk_len || (size_t)roots_at + (size_t)nroots * 32 > g.plnk_len) return false;
+    struct Reader {
+        Game& g;
+        uint32_t limit;
+        uint32_t pos = 0;
+        uint32_t have_at = 0, have = 0;
+        uint8_t buf[2048];
+        bool fill(uint32_t at, uint32_t n) {
+            if (at < have_at || at + n > have_at + have) {
+                if (at + n > limit || n > sizeof(buf)) return false;
+                have_at = at;
+                have = std::min<uint32_t>((uint32_t)sizeof(buf), limit - at);
+                if (!read_range(g, g.plnk_base + at, buf, have)) {
+                    have = 0;
+                    return false;
+                }
+            }
+            return true;
+        }
+        bool bytes(void* dst, uint32_t n) {
+            uint8_t* out = (uint8_t*)dst;
+            while (n) {
+                uint32_t take = std::min<uint32_t>(n, 512);
+                if (!fill(pos, take)) return false;
+                std::memcpy(out, buf + (pos - have_at), take);
+                out += take;
+                pos += take;
+                n -= take;
+            }
+            return true;
+        }
+        bool names(uint32_t count, uint32_t at, bool flagged, std::vector<std::string>& out, std::vector<uint8_t>* flags) {
+            pos = at;
+            out.resize(count);
+            if (flags) flags->resize(count);
+            for (uint32_t i = 0; i < count; i++) {
+                uint8_t f = 0, len[2];
+                if (flagged && !bytes(&f, 1)) return false;
+                if (flags) (*flags)[i] = f;
+                if (!bytes(len, 2)) return false;
+                out[i].resize((size_t)len[0] | ((size_t)len[1] << 8));
+                if (!out[i].empty() && !bytes(&out[i][0], (uint32_t)out[i].size())) return false;
+            }
+            return true;
+        }
+    };
+    Reader rd{g, roots_at};
+    std::vector<std::string> names, funcs;
+    std::vector<uint8_t> flags;
+    if (!rd.names(hp.at(24), hp.at(28), true, names, &flags) || !rd.names(hp.at(32), hp.at(36), false, funcs, nullptr)) return false;
+    if ((size_t)hp.at(20) + g.codes.size() * 2 > roots_at) return false;
+    for (size_t i = 0; i < funcs.size(); i++) {
+        int idx = function_index(funcs[i]);
+        if (idx < 0) {
+            log_once("missing function " + funcs[i]);
+            FuncRef f;
+            f.name = funcs[i];
+            idx = (int)g_funcs.size();
+            g_funcs.push_back(f);
+            g_func_index[funcs[i]] = idx;
+        }
+        if (idx != (int)i) return false;
+    }
+    g_pager.name_id.resize(names.size());
+    g_pager.fix_value.resize(names.size());
+    for (size_t k = 0; k < names.size(); k++) {
+        int id = var_id(names[k]);
+        int bid = g_vars.builtin[id];
+        g_pager.name_id[k] = id;
+        g_pager.fix_value[k] = bid >= 0 ? ((VC_BUILTIN << 24) | (uint32_t)bid) : (uint32_t)id;
+        if ((flags[k] & 1) && bid >= 0) {
+            if ((int)g_builtin_var.size() <= bid) g_builtin_var.resize(bid + 1, -1);
+            g_builtin_var[bid] = id;
+        }
+    }
+    rd.pos = hp.at(20);
+    for (size_t c = 0; c < g.codes.size(); c++) {
+        uint8_t sl[2];
+        if (!rd.bytes(sl, 2)) return false;
+        g.codes[c].slots = (int)(sl[0] | (sl[1] << 8));
+    }
+    std::vector<std::string>().swap(names);
+    std::vector<std::string>().swap(funcs);
+    g_pager.entry_of_code.assign(g.codes.size(), 0xFFFF);
+    uint8_t buf[32 * 64];
+    for (uint32_t r = 0; r < nroots; r += 64) {
+        uint32_t n = std::min<uint32_t>(64, nroots - r);
+        if (!read_range(g, g.plnk_base + roots_at + (int64_t)r * 32, buf, n * 32)) return false;
+        for (uint32_t j = 0; j < n; j++) {
+            const uint8_t* e = buf + j * 32;
+            uint32_t code = bytes::le32(e), at = bytes::le32(e + 4), len = bytes::le32(e + 8), data_at = bytes::le32(e + 12);
+            if (code >= g.codes.size() || (size_t)at + len > g.code_len || (size_t)data_at + len > g.plnk_len) return false;
+            if ((size_t)bytes::le32(e + 16) + (size_t)bytes::le32(e + 20) * 8 > g.plnk_len) return false;
+            if ((size_t)bytes::le32(e + 24) + (size_t)bytes::le32(e + 28) * 8 > g.plnk_len) return false;
+            g_pager.entry_of_code[code] = (uint16_t)(r + j);
+        }
+    }
+    g_pager.roots_at = roots_at;
+    g_pager.nroots = nroots;
+    return true;
+}
+#endif
+
 bool link_game(Game& g) {
-#ifndef __NDS__
+#if defined(__NDS__)
+    if (g.code_blob.empty() && g.plnk_len) {
+        link_setup(g);
+        if (link_paged(g)) {
+            plat::log("bytecode paged from the card: %u roots, %u names", g_pager.nroots, (unsigned)g_pager.name_id.size());
+            return true;
+        }
+        plat::log("prelinked code doesn't match this data, and the DS can't link it at load");
+        return false;
+    }
+#else
     if (!g.plnk.empty() && std::getenv("UNDERTALE_PLNK_CHECK")) plnk_matches(g);
 #endif
     link_setup(g);
@@ -498,7 +788,11 @@ static bool link_runtime(Game& g) {
 }
 
 static String* const_string(int index) {
+#if defined(__NDS__)
+    if (index < 0 || index >= g_const_count) return nullptr;
+#else
     if (index < 0 || index >= (int)g_consts.size()) return nullptr;
+#endif
     String*& s = g_consts[index];
     if (!s) {
         s = new_string(string_at(*g_game, index));
@@ -586,6 +880,16 @@ static Value* local_by_id(Frame& f, uint32_t cls, uint32_t id) {
     if (cls != VC_NORMAL || f.code < 0 || f.code >= (int)g_game->codes.size()) return nullptr;
     const Code& c = g_game->codes[f.code];
     int root = c.root >= 0 ? c.root : f.code;
+#if defined(__NDS__)
+    if (g_game->code_blob.empty()) {
+        PagedRoot* r = pager_fetch(root);
+        if (!r) return nullptr;
+        for (auto& kv : r->locals) {
+            if (kv.first == (int)id) return &f.locals[kv.second];
+        }
+        return nullptr;
+    }
+#endif
     if (root >= (int)g_local_ids.size()) return nullptr;
     if (g_local_list.size() != g_local_ids.size()) g_local_list.assign(g_local_ids.size(), LocalList());
     LocalList& l = g_local_list[root];
@@ -943,7 +1247,17 @@ Value run_code(int code, Instance* self, Instance* other, Value* args, int argc)
 #endif
     if (plat::options().trace) log_once("run " + c.name);
     const Code& root = g_game->codes[c.root >= 0 ? c.root : code];
+#if defined(__NDS__)
+    PagedRoot* paged = g_game->code_blob.empty() ? pager_fetch(c.root >= 0 ? c.root : code) : nullptr;
+    if (g_game->code_blob.empty() && !paged) {
+        plat::log("can't read bytecode for %s", c.name.c_str());
+        return Value();
+    }
+    PagePin pin(paged);
+    const uint8_t* base = paged ? paged->bytes + (c.at - paged->at) : g_game->code_blob.data() + c.at;
+#else
     const uint8_t* base = g_game->code_blob.data() + c.at;
+#endif
     uint32_t len = c.len;
     int stack_base = g_sp;
     int slots = root.slots;

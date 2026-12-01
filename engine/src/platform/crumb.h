@@ -2,6 +2,10 @@
 #include <cstddef>
 #include <cstdint>
 
+#if defined(PORT_DEV) && defined(__NDS__)
+#include <calico/arm/common.h>
+#endif
+
 namespace crumb {
 
 #if defined(PORT_DEV)
@@ -10,7 +14,7 @@ inline const char* volatile g_phase = "start";
 inline const char* volatile g_code = nullptr;
 inline char g_room[64] = "";
 inline volatile uint32_t g_seq = 0;
-inline uint32_t g_io = 0;
+inline volatile uint32_t g_io = 0;
 
 inline void phase(const char* name) {
     g_phase = name;
@@ -29,12 +33,29 @@ struct Scope {
     ~Scope() { phase(prev); }
 };
 
+#if defined(__NDS__)
+struct Io {
+    Io() {
+        ArmIrqState st = armIrqLockByPsr();
+        g_io = g_io + 1;
+        armIrqUnlockByPsr(st);
+    }
+    ~Io() {
+        ArmIrqState st = armIrqLockByPsr();
+        g_io = g_io - 1;
+        armIrqUnlockByPsr(st);
+    }
+};
+
+inline uint32_t io_in_flight() { return g_io; }
+#else
 struct Io {
     Io() { __atomic_fetch_add(&g_io, 1, __ATOMIC_RELAXED); }
     ~Io() { __atomic_fetch_sub(&g_io, 1, __ATOMIC_RELAXED); }
 };
 
 inline uint32_t io_in_flight() { return __atomic_load_n(&g_io, __ATOMIC_RELAXED); }
+#endif
 
 struct Code {
     const char* prev;

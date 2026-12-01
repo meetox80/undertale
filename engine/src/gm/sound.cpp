@@ -12,7 +12,8 @@
 #include "../platform/platform.h"
 #include "runtime.h"
 
-#if defined(USE_TREMOR)
+#if defined(NO_VORBIS)
+#elif defined(USE_TREMOR)
 #include <tremor/ivorbisfile.h>
 #else
 #include <vorbis/vorbisfile.h>
@@ -21,8 +22,13 @@
 namespace gm {
 
 constexpr int FIRST_VOICE = 100000;
+#if defined(__NDS__)
+constexpr size_t CACHE_ONE = 96u << 10;
+constexpr size_t CACHE_ALL = 256u << 10;
+#else
 constexpr size_t CACHE_ONE = 512u << 10;
 constexpr size_t CACHE_ALL = 4u << 20;
+#endif
 constexpr double MIN_PITCH = 1.0 / 256;
 constexpr double MAX_PITCH = 256;
 
@@ -69,8 +75,14 @@ struct Stream {
     int64_t base = 0, size = 0, pos = 0;
     bool ogg = false;
     bool open = false;
+#if !defined(NO_VORBIS)
     OggVorbis_File vf;
+#endif
     int64_t data = 0;
+    bool ima = false;
+    int block_align = 0;
+    int block_samples = 0;
+    int skip = 0;
     int bits = 16;
     int channels = 2;
     int rate = 44100;
@@ -82,7 +94,9 @@ struct Stream {
     int64_t total = 0;
 
     ~Stream() {
+#if !defined(NO_VORBIS)
         if (open && ogg) ov_clear(&vf);
+#endif
         if (own) fs::close(file);
     }
 };
@@ -162,6 +176,7 @@ static size_t src_read(Stream& s, void* dst, size_t n) {
     return got;
 }
 
+#if !defined(NO_VORBIS)
 static size_t ogg_read(void* ptr, size_t size, size_t n, void* src) { return size ? src_read(*(Stream*)src, ptr, size * n) / size : 0; }
 
 static int ogg_seek(void* src, ogg_int64_t off, int whence) {
@@ -175,6 +190,7 @@ static int ogg_seek(void* src, ogg_int64_t off, int whence) {
 static long ogg_tell(void* src) { return (long)((Stream*)src)->pos; }
 
 static int ogg_close(void*) { return 0; }
+#endif
 
 static bool wav_open(Stream& s) {
     uint8_t h[1024];
@@ -188,8 +204,21 @@ static bool wav_open(Stream& s) {
             fmt = c[0] | (c[1] << 8);
             s.channels = c[2] | (c[3] << 8);
             s.rate = (int)bytes::le32(c + 4);
+            s.block_align = c[12] | (c[13] << 8);
             s.bits = c[14] | (c[15] << 8);
+            if (fmt == 0x11 && len >= 20 && p + 28 <= n) s.block_samples = c[18] | (c[19] << 8);
         } else if (std::memcmp(h + p, "data", 4) == 0) {
+            if (fmt == 0x11) {
+                if (s.channels != 1 || s.rate <= 0 || s.block_align <= 4 || s.block_samples != (s.block_align - 4) * 2 + 1) return false;
+                s.ima = true;
+                s.data = p + 8;
+                int64_t bytes = std::min<int64_t>(len, s.size - s.data);
+                int64_t whole = bytes / s.block_align, part = bytes % s.block_align;
+                s.total = whole * s.block_samples + (part > 4 ? (part - 4) * 2 + 1 : 0);
+                s.pos = s.data;
+                s.open = true;
+                return true;
+            }
             if (fmt != 1 || s.channels < 1 || s.rate <= 0 || (s.bits != 8 && s.bits != 16)) return false;
             s.data = p + 8;
             s.total = std::min<int64_t>(len, s.size - s.data) / (s.channels * s.bits / 8);
@@ -208,6 +237,9 @@ static bool stream_open(Stream& s) {
     if (src_read(s, magic, 4) != 4) return false;
     s.pos = 0;
     if (std::memcmp(magic, "OggS", 4) != 0) return wav_open(s);
+#if defined(NO_VORBIS)
+    return false;
+#else
     ov_callbacks cb{ogg_read, ogg_seek, ogg_close, ogg_tell};
     if (ov_open_callbacks(&s, &s.vf, nullptr, 0, cb) != 0) return false;
     vorbis_info* vi = ov_info(&s.vf, -1);
@@ -216,6 +248,44 @@ static bool stream_open(Stream& s) {
     s.total = std::max<int64_t>(0, ov_pcm_total(&s.vf, -1));
     s.ogg = s.open = true;
     return true;
+#endif
+}
+
+static const int IMA_STEP[89] = {7,     8,     9,     10,    11,    12,    13,    14,    16,    17,    19,    21,    23,    25,    28,
+                                 31,    34,    37,    41,    45,    50,    55,    60,    66,    73,    80,    88,    97,    107,   118,
+                                 130,   143,   157,   173,   190,   209,   230,   253,   279,   307,   337,   371,   408,   449,   494,
+                                 544,   598,   658,   724,   796,   876,   963,   1060,  1166,  1282,  1411,  1552,  1707,  1878,  2066,
+                                 2272,  2499,  2749,  3024,  3327,  3660,  4026,  4428,  4871,  5358,  5894,  6484,  7132,  7845,  8630,
+                                 9493,  10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767};
+static const int IMA_INDEX[8] = {-1, -1, -1, -1, 2, 4, 6, 8};
+
+static long ima_read(Stream& s) {
+    int64_t end = std::min(s.size, s.data + (s.total + s.block_samples - 1) / s.block_samples * s.block_align);
+    if (s.pos >= end) return 0;
+    uint8_t block[2048];
+    size_t want = (size_t)std::min<int64_t>(std::min<int64_t>(s.block_align, (int64_t)sizeof block), end - s.pos);
+    if (want <= 4 || src_read(s, block, want) != want) return 0;
+    int pred = (int16_t)(block[0] | (block[1] << 8));
+    int index = std::clamp((int)block[2], 0, 88);
+    int count = 0;
+    s.buf[count++] = (int16_t)pred;
+    for (size_t i = 4; i < want && count < 4096; i++) {
+        for (int half = 0; half < 2; half++) {
+            int nib = half ? block[i] >> 4 : block[i] & 15;
+            int step = IMA_STEP[index];
+            int diff = step >> 3;
+            if (nib & 1) diff += step >> 2;
+            if (nib & 2) diff += step >> 1;
+            if (nib & 4) diff += step;
+            pred = std::clamp(nib & 8 ? pred - diff : pred + diff, -32768, 32767);
+            index = std::clamp(index + IMA_INDEX[nib & 7], 0, 88);
+            s.buf[count++] = (int16_t)pred;
+        }
+    }
+    int skip = std::min(s.skip, count);
+    s.skip = 0;
+    if (skip) std::memmove(s.buf, s.buf + skip, (size_t)(count - skip) * sizeof(int16_t));
+    return (long)(count - skip) * 2;
 }
 
 static long wav_read(Stream& s) {
@@ -242,12 +312,18 @@ static bool stream_fill(Stream& s) {
     if (s.eof || !s.open) return false;
     long got;
     if (s.ogg) {
+#if defined(NO_VORBIS)
+        got = 0;
+#else
         int bitstream = 0;
 #if defined(USE_TREMOR)
         got = ov_read(&s.vf, (char*)s.buf, sizeof s.buf, &bitstream);
 #else
         got = ov_read(&s.vf, (char*)s.buf, sizeof s.buf, bytes::BIG_HOST ? 1 : 0, 2, 1, &bitstream);
 #endif
+#endif
+    } else if (s.ima) {
+        got = ima_read(s);
     } else {
         got = wav_read(s);
     }
@@ -260,8 +336,16 @@ static bool stream_fill(Stream& s) {
 static void stream_seek(Stream& s, int64_t frame) {
     if (!s.open) return;
     frame = std::max<int64_t>(0, std::min(frame, s.total));
-    if (s.ogg) ov_pcm_seek(&s.vf, frame);
-    else s.pos = s.data + frame * (s.channels * s.bits / 8);
+    if (s.ogg) {
+#if !defined(NO_VORBIS)
+        ov_pcm_seek(&s.vf, frame);
+#endif
+    } else if (s.ima) {
+        s.pos = s.data + frame / s.block_samples * s.block_align;
+        s.skip = (int)(frame % s.block_samples);
+    } else {
+        s.pos = s.data + frame * (s.channels * s.bits / 8);
+    }
     s.frame = frame;
     s.have = s.at = 0;
     s.eof = false;
@@ -476,6 +560,77 @@ static void place(const Emitter& e, bool mono, double& l, double& r) {
     r = g * std::min(1.0, 1 + side);
 }
 
+#if defined(__NDS__)
+static void mix_fixed(Voice& v, int frames, double inc, double gl, double gr) {
+    int kl = (int)(std::max(0.0, std::min(4.0, gl)) * 4096.0), kr = (int)(std::max(0.0, std::min(4.0, gr)) * 4096.0);
+    uint32_t step = (uint32_t)(inc * 65536.0);
+    int* acc = g_acc.data();
+    if (v.pcm) {
+        const Pcm& p = *v.pcm;
+        const int16_t* d = p.data.data();
+        int ch = p.channels > 1 ? 2 : 1;
+        uint64_t n = p.frames();
+        uint64_t pos = (uint64_t)(v.pos * 65536.0);
+        for (int i = 0; i < frames; i++) {
+            uint64_t idx = pos >> 16;
+            if (idx >= n) {
+                if (!v.loop || n == 0) {
+                    v.done = true;
+                    break;
+                }
+                pos %= n << 16;
+                idx = pos >> 16;
+            }
+            uint64_t nxt = idx + 1 < n ? idx + 1 : (v.loop ? 0 : idx);
+            int f = (int)(pos & 0xFFFF);
+            const int16_t* sa = d + idx * ch;
+            const int16_t* sb = d + nxt * ch;
+            int l = sa[0] + (((sb[0] - sa[0]) * f) >> 16);
+            int r = ch == 2 ? sa[1] + (((sb[1] - sa[1]) * f) >> 16) : l;
+            acc[i * 2] += (l * kl) >> 12;
+            acc[i * 2 + 1] += (r * kr) >> 12;
+            pos += step;
+        }
+        v.pos = (double)pos / 65536.0;
+        return;
+    }
+    Stream& s = *v.stream;
+    uint32_t frac = (uint32_t)(v.pos * 65536.0);
+    for (int i = 0; i < frames; i++) {
+        while (frac >= 65536) {
+            v.last[0] = v.next[0];
+            v.last[1] = v.next[1];
+            if (s.at >= s.have && !stream_fill(s)) {
+                if (!v.loop) {
+                    v.done = true;
+                    v.pos = 0;
+                    return;
+                }
+                stream_seek(s, 0);
+                if (!stream_fill(s)) {
+                    v.done = true;
+                    v.pos = 0;
+                    return;
+                }
+            }
+            int16_t* fr = s.buf + s.at * s.channels;
+            v.next[0] = fr[0];
+            v.next[1] = s.channels > 1 ? fr[1] : fr[0];
+            s.at++;
+            s.frame++;
+            frac -= 65536;
+        }
+        int f = (int)frac;
+        int l = v.last[0] + (((v.next[0] - v.last[0]) * f) >> 16);
+        int r = v.last[1] + (((v.next[1] - v.last[1]) * f) >> 16);
+        acc[i * 2] += (l * kl) >> 12;
+        acc[i * 2 + 1] += (r * kr) >> 12;
+        frac += step;
+    }
+    v.pos = (double)frac / 65536.0;
+}
+#endif
+
 static void mix(int16_t* out, int frames) {
     g_acc.assign((size_t)frames * 2, 0);
     for (auto& vp : g_voices) {
@@ -489,6 +644,11 @@ static void mix(int16_t* out, int frames) {
         else if (v.emitter >= 0) place(g_emitters[v.emitter], channels == 1, l, r);
         double k = a.gain.value * a.base * g_groups[a.group].gain.value * g_master;
         double inc = (double)rate / audio_out::RATE * std::max(MIN_PITCH, std::min(MAX_PITCH, v.pitch * a.pitch));
+#if defined(__NDS__)
+        mix_fixed(v, frames, inc, v.gain.value * k * l, v.gain.value * k * r);
+        v.gain.advance(frames);
+        continue;
+#endif
         for (int i = 0; i < frames; i++) {
             int16_t s[2];
             if (!fetch(v, s)) {

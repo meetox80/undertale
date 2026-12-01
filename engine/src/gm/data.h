@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "../core/fs.h"
+#include "strings.h"
 
 namespace gm {
 
@@ -318,15 +319,18 @@ struct Game {
     float fps = 30;
     std::vector<Code> codes;
     std::vector<uint8_t> code_blob;
-    std::vector<uint8_t> strings_blob;
-    int64_t strings_base = 0;
-    std::vector<uint32_t> strings;
+    StringTable strings;
     int64_t code_base = 0;
     std::vector<uint8_t> vari;
     int64_t vari_base = 0;
     std::vector<uint8_t> func;
     int64_t func_base = 0;
     std::vector<uint8_t> plnk;
+    uint32_t code_len = 0;
+    uint32_t vari_len = 0;
+    uint32_t func_len = 0;
+    int64_t plnk_base = 0;
+    uint32_t plnk_len = 0;
     std::vector<std::pair<uint32_t, uint32_t>> code_patches;
     std::vector<int> global_init;
     bool v2022_8 = false;

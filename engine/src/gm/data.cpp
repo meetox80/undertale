@@ -573,11 +573,15 @@ static void load_glob(Loader& L, Chunk& c) {
 
 static void keep_strings(Loader& L) {
     Game& g = L.g;
-    g.strings_base = L.strg.base;
+    if (!L.strg.whole) {
+        g.strings.load_paged(&g, L.strg.base, L.strg.len, L.strg.u32(L.strg.base));
+        return;
+    }
     std::vector<uint32_t> sp = L.strg.list(L.strg.base);
-    g.strings.reserve(sp.size());
-    for (uint32_t p : sp) g.strings.push_back((uint32_t)(p - L.strg.base));
-    g.strings_blob.swap(L.strg.d);
+    std::vector<uint32_t> offsets;
+    offsets.reserve(sp.size());
+    for (uint32_t p : sp) offsets.push_back((uint32_t)(p - L.strg.base));
+    g.strings.load_whole(std::move(L.strg.d), L.strg.base, std::move(offsets));
 }
 
 bool load_game(Game& g, const std::string& dir, const std::string& file, bool assets_only) {
@@ -609,7 +613,11 @@ bool load_game(Game& g, const std::string& dir, const std::string& file, bool as
         if (std::memcmp(h, "TXTR", 4) != 0 && std::memcmp(h, "AUDO", 4) != 0) g_load_total += len;
         p += 8 + (int64_t)len;
     }
+#if defined(__NDS__)
+    if (!L.chunk("STRG", L.strg, false)) return false;
+#else
     if (!L.chunk("STRG", L.strg, true)) return false;
+#endif
     g.v2022_8 = L.has_chunk("FEAT");
     g.lts = !L.has_chunk("PSEM");
     Chunk c;
@@ -657,19 +665,33 @@ bool load_game(Game& g, const std::string& dir, const std::string& file, bool as
     if (L.chunk("PTEX", c)) load_ptex(L, c);
     if (L.chunk("PSPL", c)) load_pspl(L, c);
     else if (L.chunk("TXTR", c)) load_txtr(L, c);
-    if (L.chunk("CODE", c, true)) load_code(L, c);
+#if defined(__NDS__)
+    const bool paged = L.has_chunk("PLNK");
+#else
+    const bool paged = false;
+#endif
+    if (L.chunk("CODE", c, !paged)) {
+        g.code_len = (uint32_t)c.len;
+        load_code(L, c);
+    }
     Chunk v;
-    if (L.chunk("VARI", v, true)) {
+    if (L.chunk("VARI", v, !paged)) {
         g.vari_base = v.base;
+        g.vari_len = (uint32_t)v.len;
         g.vari.swap(v.d);
     }
     Chunk f;
-    if (L.chunk("FUNC", f, true)) {
+    if (L.chunk("FUNC", f, !paged)) {
         g.func_base = f.base;
+        g.func_len = (uint32_t)f.len;
         g.func.swap(f.d);
     }
     Chunk pl;
-    if (L.chunk("PLNK", pl, true)) g.plnk.swap(pl.d);
+    if (L.chunk("PLNK", pl, !paged)) {
+        g.plnk_base = pl.base;
+        g.plnk_len = (uint32_t)pl.len;
+        g.plnk.swap(pl.d);
+    }
     keep_strings(L);
     apply_console_ui(g);
     return true;
@@ -680,22 +702,9 @@ void close_game(Game& g) {
     g.stream = nullptr;
 }
 
-std::string string_ref(Game& g, uint32_t ptr) {
-    int64_t at = (int64_t)ptr - g.strings_base;
-    if (!ptr || at < 4 || at > (int64_t)g.strings_blob.size()) return std::string();
-    uint32_t n = bytes::le32(&g.strings_blob[(size_t)at - 4]);
-    if (at + n > (int64_t)g.strings_blob.size()) return std::string();
-    return std::string((const char*)&g.strings_blob[(size_t)at], n);
-}
+std::string string_ref(Game& g, uint32_t ptr) { return g.strings.ref(ptr); }
 
-std::string string_at(Game& g, int index) {
-    if (index < 0 || index >= (int)g.strings.size()) return std::string();
-    uint32_t at = g.strings[index];
-    if (at + 4 > g.strings_blob.size()) return std::string();
-    uint32_t n = bytes::le32(&g.strings_blob[at]);
-    if (at + 4 + n > g.strings_blob.size()) return std::string();
-    return std::string((const char*)&g.strings_blob[at + 4], n);
-}
+std::string string_at(Game& g, int index) { return g.strings.at(index); }
 
 bool load_room(Game& g, Room& r) {
     if (r.loaded) return true;
