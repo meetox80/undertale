@@ -47,6 +47,15 @@ struct VarMap {
     }
 };
 
+__attribute__((always_inline)) inline Value* VarMap::find(int key) const {
+    if (!cap) return nullptr;
+    uint32_t mask = (uint32_t)cap - 1;
+    for (uint32_t i = ((uint32_t)key * 2654435761u) & mask;; i = (i + 1) & mask) {
+        if (slots[i].key == key) return &slots[i].v;
+        if (slots[i].key == -1) return nullptr;
+    }
+}
+
 struct Instance {
     int id = 0;
     int object = -1;
@@ -228,6 +237,7 @@ extern VarInfo g_vars;
 
 int var_id(const std::string& name);
 int builtin_id(const std::string& name);
+const int16_t* builtin_offsets(int& count);
 bool builtin_get(Frame& f, Instance* inst, int bid, int index, Value& out);
 bool builtin_set(Frame& f, Instance* inst, int bid, int index, const Value& v);
 bool builtin_is_array(int bid);

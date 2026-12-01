@@ -4,15 +4,6 @@ namespace gm {
 
 static inline uint32_t hash(int key) { return (uint32_t)key * 2654435761u; }
 
-Value* VarMap::find(int key) const {
-    if (!cap) return nullptr;
-    uint32_t mask = (uint32_t)cap - 1;
-    for (uint32_t i = hash(key) & mask;; i = (i + 1) & mask) {
-        if (slots[i].key == key) return &slots[i].v;
-        if (slots[i].key == -1) return nullptr;
-    }
-}
-
 Value& VarMap::get(int key) {
     if ((count + 1) * 4 > cap * 3) {
         int ncap = cap ? cap * 2 : 16;

@@ -24,6 +24,33 @@ struct Array {
 
 enum class Kind : uint8_t { Real, Str, Arr, Undef, Int64, Ptr, Struct, Method };
 
+#if defined(__NDS__)
+__attribute__((always_inline)) static inline bool integral_bits(uint32_t hi, uint32_t lo) {
+    uint32_t exp = (hi >> 20) & 0x7FF;
+    if (exp < 1023) return ((hi << 1) | lo) == 0;
+    if (exp >= 1023 + 52) return exp != 0x7FF;
+    uint32_t e = exp - 1023;
+    if (e < 20) return lo == 0 && (hi & (0xFFFFFu >> e)) == 0;
+    return (lo & (0xFFFFFFFFu >> (e - 20))) == 0;
+}
+#endif
+
+__attribute__((always_inline)) static inline int real_cmp(double x, double y) {
+#if defined(__NDS__)
+    uint64_t ux, uy;
+    std::memcpy(&ux, &x, 8);
+    std::memcpy(&uy, &y, 8);
+    if (integral_bits((uint32_t)(ux >> 32), (uint32_t)ux) && integral_bits((uint32_t)(uy >> 32), (uint32_t)uy)) {
+        if (ux == uy || ((ux | uy) << 1) == 0) return 0;
+        int64_t kx = (int64_t)(((int64_t)ux < 0) ? 0x8000000000000000ULL - ux : ux);
+        int64_t ky = (int64_t)(((int64_t)uy < 0) ? 0x8000000000000000ULL - uy : uy);
+        return kx < ky ? -1 : 1;
+    }
+#endif
+    double d = x - y;
+    return (d < 0.00001 && d > -0.00001) ? 0 : (x < y ? -1 : 1);
+}
+
 String* new_string(std::string s);
 void drop_string(String* s);
 Array* new_array();

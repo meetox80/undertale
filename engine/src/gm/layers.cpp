@@ -21,8 +21,15 @@ static void sort_layers() {
 }
 
 Layer* layer_by_id(int id) {
-    for (Layer& l : R->layers) {
-        if (l.id == id) return &l;
+    static uint16_t slot[64];
+    std::vector<Layer>& all = R->layers;
+    uint16_t& hint = slot[(unsigned)id & 63];
+    if (hint < all.size() && all[hint].id == id) return &all[hint];
+    for (size_t i = 0; i < all.size(); i++) {
+        if (all[i].id == id) {
+            hint = (uint16_t)i;
+            return &all[i];
+        }
     }
     return nullptr;
 }

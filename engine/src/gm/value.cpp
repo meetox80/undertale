@@ -155,7 +155,7 @@ bool equal(const Value& a, const Value& b) {
     if (a.is_struct() || b.is_struct()) return a.is_struct() && b.is_struct() && a.o == b.o;
     if (a.is_method() || b.is_method()) return a.is_method() && b.is_method() && a.m->fn == b.m->fn && equal(a.m->bound, b.m->bound);
     if (a.k == Kind::Int64 && b.k == Kind::Int64) return a.i == b.i;
-    return std::fabs(a.num() - b.num()) < 0.00001;
+    return real_cmp(a.num(), b.num()) == 0;
 }
 
 int compare(const Value& a, const Value& b) {
@@ -165,9 +165,7 @@ int compare(const Value& a, const Value& b) {
     }
     if (a.is_str()) return 1;
     if (b.is_str()) return -1;
-    double x = a.num(), y = b.num();
-    if (std::fabs(x - y) < 0.00001) return 0;
-    return x < y ? -1 : 1;
+    return real_cmp(a.num(), b.num());
 }
 
 Value array_get(const Value& arr, int index) {

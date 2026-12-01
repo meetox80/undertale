@@ -122,6 +122,37 @@ static double bg_dim(int bg, bool w) {
     return w ? g_game->items[t].bw : g_game->items[t].bh;
 }
 
+const int16_t* builtin_offsets(int& count) {
+    static int16_t table[V_COUNT];
+    static bool ready = false;
+    if (!ready) {
+        ready = true;
+        for (int16_t& o : table) o = -1;
+        alignas(Instance) static char probe[sizeof(Instance)];
+        Instance* p = reinterpret_cast<Instance*>(probe);
+        auto at = [&](int bid, const double& field) { table[bid] = (int16_t)((const char*)&field - probe); };
+        at(V_X, p->x);
+        at(V_Y, p->y);
+        at(V_XSTART, p->xstart);
+        at(V_YSTART, p->ystart);
+        at(V_XPREVIOUS, p->xprevious);
+        at(V_YPREVIOUS, p->yprevious);
+        at(V_HSPEED, p->hspeed);
+        at(V_VSPEED, p->vspeed);
+        at(V_SPEED, p->speed);
+        at(V_DIRECTION, p->direction);
+        at(V_IMAGE_INDEX, p->image_index);
+        at(V_IMAGE_SPEED, p->image_speed);
+        at(V_IMAGE_XSCALE, p->image_xscale);
+        at(V_IMAGE_YSCALE, p->image_yscale);
+        at(V_IMAGE_ANGLE, p->image_angle);
+        at(V_IMAGE_ALPHA, p->image_alpha);
+        at(V_DEPTH, p->depth);
+    }
+    count = V_COUNT;
+    return table;
+}
+
 bool builtin_get(Frame& f, Instance* i, int bid, int index, Value& out) {
     int k = index < 0 ? 0 : index;
     int v8 = k & 7;
