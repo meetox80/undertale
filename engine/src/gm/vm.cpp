@@ -61,6 +61,12 @@ constexpr uint32_t VT_MULTIPOP = 0x90;
 
 static std::vector<std::unordered_map<int, int>> g_local_ids;
 
+struct LocalList {
+    bool built = false;
+    std::vector<std::pair<int, int>> ids;
+};
+static std::vector<LocalList> g_local_list;
+
 enum Ext : int16_t {
     X_CHKINDEX = -1,
     X_PUSHAF = -2,
@@ -216,6 +222,7 @@ static Instance* static_of(int code) {
 }
 
 void unlink_game() {
+    g_local_list.clear();
     for (Instance*& s : g_statics) {
         if (s) release_struct(s);
         s = nullptr;
@@ -580,8 +587,16 @@ static Value* local_by_id(Frame& f, uint32_t cls, uint32_t id) {
     const Code& c = g_game->codes[f.code];
     int root = c.root >= 0 ? c.root : f.code;
     if (root >= (int)g_local_ids.size()) return nullptr;
-    auto it = g_local_ids[root].find((int)id);
-    return it == g_local_ids[root].end() ? nullptr : &f.locals[it->second];
+    if (g_local_list.size() != g_local_ids.size()) g_local_list.assign(g_local_ids.size(), LocalList());
+    LocalList& l = g_local_list[root];
+    if (!l.built) {
+        l.ids.assign(g_local_ids[root].begin(), g_local_ids[root].end());
+        l.built = true;
+    }
+    for (const auto& p : l.ids) {
+        if (p.first == (int)id) return &f.locals[p.second];
+    }
+    return nullptr;
 }
 
 static inline Value index_of(const Value& v, int index) {
