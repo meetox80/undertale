@@ -308,7 +308,9 @@ static volatile uint64_t g_written = 0;
 static volatile uint64_t g_silenced = 0;
 static TickTask g_guard;
 
-static uint64_t played() { return (plat::time_us() - g_start) * (uint64_t)RATE / 1000000ull; }
+constexpr unsigned TICKS_PER_SAMPLE = 16;
+
+static uint64_t played() { return (tickGetCount() - g_start) / TICKS_PER_SAMPLE; }
 
 static void silence_block(uint64_t block) {
     int at = (int)((block * BLOCK) % RING);
@@ -358,7 +360,7 @@ bool start(MixFn fn) {
     soundEnable();
     g_ch_left = soundPlaySample(g_left, SoundFormat_16Bit, sizeof(g_left), RATE, 127, 0, true, 0);
     g_ch_right = soundPlaySample(g_right, SoundFormat_16Bit, sizeof(g_right), RATE, 127, 127, true, 0);
-    g_start = plat::time_us();
+    g_start = tickGetCount();
     g_written = (uint64_t)BLOCK;
     g_silenced = 0;
     g_run = true;
