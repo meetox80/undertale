@@ -37,7 +37,13 @@ struct Pcm {
     std::vector<int16_t> data;
     int channels = 1;
     int rate = 44100;
+#if defined(__NDS__)
+    size_t n = 0;
+    size_t plane = 0;
+    size_t frames() const { return n; }
+#else
     size_t frames() const { return data.size() / (size_t)std::max(1, channels); }
+#endif
     size_t bytes() const { return data.size() * sizeof(int16_t); }
 };
 
@@ -133,6 +139,11 @@ struct Emitter {
     Ramp gain;
 };
 
+#if defined(__NDS__)
+struct Voice;
+static void hw_release(Voice& v);
+#endif
+
 struct Voice {
     int id = 0;
     int sound = -1;
@@ -150,14 +161,57 @@ struct Voice {
     Emitter spot;
     int16_t last[2] = {0, 0};
     int16_t next[2] = {0, 0};
+#if defined(__NDS__)
+    int ch[2] = {-1, -1};
+    int vol[2] = {-1, -1};
+    bool live = false;
+    bool tail = false;
+    bool ended = false;
+    double hz = 0;
+    double since = 0;
+    double resume = 0;
+    int64_t epoch = 0;
+    int64_t fed = 0;
+    int64_t end = 0;
+    uint64_t t0 = 0;
+    std::unique_ptr<int16_t[]> ring[2];
+    ~Voice() { hw_release(*this); }
+#endif
 };
+
+#if defined(__NDS__)
+static void hw_pause(Voice& v);
+static void hw_resume(Voice& v);
+static void hw_play(Voice& v, double frame);
+static bool hw_attach(Voice& v);
+static int hw_pairs();
+static double hw_frame(const Voice& v, uint64_t now);
+static void hw_service();
+#endif
+
+static void kill(Voice& v) {
+    v.done = true;
+#if defined(__NDS__)
+    hw_release(v);
+#endif
+}
+
+static void set_paused(Voice& v, bool paused) {
+    v.paused = paused;
+#if defined(__NDS__)
+    if (paused) hw_pause(v);
+    else hw_resume(v);
+#endif
+}
 
 static std::list<std::unique_ptr<Voice>> g_voices;
 static std::vector<Asset> g_assets;
 static std::vector<Group> g_groups;
 static std::vector<Emitter> g_emitters;
 static std::vector<int> g_group_events;
+#if !defined(__NDS__)
 static std::vector<int> g_acc;
+#endif
 static int g_next_voice = FIRST_VOICE;
 static int g_channels = 128;
 static int g_falloff = 0;
@@ -465,14 +519,37 @@ static std::shared_ptr<Pcm> load_pcm(Asset& a) {
     auto s = open_stream(a, true);
     if (!s) return nullptr;
     a.length = (double)s->total / s->rate;
+#if defined(__NDS__)
+    int planes = s->channels > 1 ? 2 : 1;
+    size_t frames = (size_t)s->total;
+    size_t plane = (frames + 1) & ~(size_t)1;
+    size_t need = plane * (size_t)planes * sizeof(int16_t);
+#else
     size_t need = (size_t)s->total * s->channels * sizeof(int16_t);
+#endif
     if (need > CACHE_ONE) a.big = true;
     if (a.big || !make_room(need)) return nullptr;
     auto pcm = std::make_shared<Pcm>();
-    pcm->channels = s->channels;
     pcm->rate = s->rate;
+#if defined(__NDS__)
+    pcm->channels = planes;
+    pcm->plane = plane;
+    pcm->data.assign(plane * (size_t)planes, 0);
+    size_t at = 0;
+    while (at < frames && stream_fill(*s)) {
+        size_t have = std::min((size_t)s->have, frames - at);
+        for (size_t i = 0; i < have; i++) {
+            for (int c = 0; c < planes; c++) pcm->data[(size_t)c * plane + at + i] = s->buf[i * (size_t)s->channels + (size_t)c];
+        }
+        at += have;
+    }
+    pcm->n = at;
+    audio_out::flush(pcm->data.data(), (unsigned)(pcm->data.size() * sizeof(int16_t)));
+#else
+    pcm->channels = s->channels;
     pcm->data.reserve((size_t)s->total * s->channels);
     while (stream_fill(*s)) pcm->data.insert(pcm->data.end(), s->buf, s->buf + s->have * s->channels);
+#endif
     a.pcm = pcm;
     a.used = ++g_clock;
     g_cache_bytes += pcm->bytes();
@@ -486,6 +563,7 @@ static double asset_length(Asset& a) {
     return a.length;
 }
 
+#if !defined(__NDS__)
 static inline int16_t clamp16(int v) { return (int16_t)std::max(-32768, std::min(32767, v)); }
 
 static bool fetch(Voice& v, int16_t out[2]) {
@@ -527,6 +605,8 @@ static bool fetch(Voice& v, int16_t out[2]) {
     return true;
 }
 
+#endif
+
 static double falloff(const Emitter& e, double d) {
     double ref = e.ref, max = e.max, f = e.factor;
     int model = g_falloff;
@@ -562,76 +642,8 @@ static void place(const Emitter& e, bool mono, double& l, double& r) {
 }
 
 #if defined(__NDS__)
-PORT_HOT static void mix_fixed(Voice& v, int frames, double inc, double gl, double gr) {
-    int kl = (int)(std::max(0.0, std::min(4.0, gl)) * 4096.0), kr = (int)(std::max(0.0, std::min(4.0, gr)) * 4096.0);
-    uint32_t step = (uint32_t)(inc * 65536.0);
-    int* acc = g_acc.data();
-    if (v.pcm) {
-        const Pcm& p = *v.pcm;
-        const int16_t* d = p.data.data();
-        int ch = p.channels > 1 ? 2 : 1;
-        uint64_t n = p.frames();
-        uint64_t pos = (uint64_t)(v.pos * 65536.0);
-        for (int i = 0; i < frames; i++) {
-            uint64_t idx = pos >> 16;
-            if (idx >= n) {
-                if (!v.loop || n == 0) {
-                    v.done = true;
-                    break;
-                }
-                pos %= n << 16;
-                idx = pos >> 16;
-            }
-            uint64_t nxt = idx + 1 < n ? idx + 1 : (v.loop ? 0 : idx);
-            int f = (int)(pos & 0xFFFF);
-            const int16_t* sa = d + idx * ch;
-            const int16_t* sb = d + nxt * ch;
-            int l = sa[0] + (((sb[0] - sa[0]) * f) >> 16);
-            int r = ch == 2 ? sa[1] + (((sb[1] - sa[1]) * f) >> 16) : l;
-            acc[i * 2] += (l * kl) >> 12;
-            acc[i * 2 + 1] += (r * kr) >> 12;
-            pos += step;
-        }
-        v.pos = (double)pos / 65536.0;
-        return;
-    }
-    Stream& s = *v.stream;
-    uint32_t frac = (uint32_t)(v.pos * 65536.0);
-    for (int i = 0; i < frames; i++) {
-        while (frac >= 65536) {
-            v.last[0] = v.next[0];
-            v.last[1] = v.next[1];
-            if (s.at >= s.have && !stream_fill(s)) {
-                if (!v.loop) {
-                    v.done = true;
-                    v.pos = 0;
-                    return;
-                }
-                stream_seek(s, 0);
-                if (!stream_fill(s)) {
-                    v.done = true;
-                    v.pos = 0;
-                    return;
-                }
-            }
-            int16_t* fr = s.buf + s.at * s.channels;
-            v.next[0] = fr[0];
-            v.next[1] = s.channels > 1 ? fr[1] : fr[0];
-            s.at++;
-            s.frame++;
-            frac -= 65536;
-        }
-        int f = (int)frac;
-        int l = v.last[0] + (((v.next[0] - v.last[0]) * f) >> 16);
-        int r = v.last[1] + (((v.next[1] - v.last[1]) * f) >> 16);
-        acc[i * 2] += (l * kl) >> 12;
-        acc[i * 2 + 1] += (r * kr) >> 12;
-        frac += step;
-    }
-    v.pos = (double)frac / 65536.0;
-}
-#endif
-
+#include "sound_nds.h"
+#else
 PORT_HOT static void mix(int16_t* out, int frames) {
     g_acc.assign((size_t)frames * 2, 0);
     for (auto& vp : g_voices) {
@@ -645,11 +657,6 @@ PORT_HOT static void mix(int16_t* out, int frames) {
         else if (v.emitter >= 0) place(g_emitters[v.emitter], channels == 1, l, r);
         double k = a.gain.value * a.base * g_groups[a.group].gain.value * g_master;
         double inc = (double)rate / audio_out::RATE * std::max(MIN_PITCH, std::min(MAX_PITCH, v.pitch * a.pitch));
-#if defined(__NDS__)
-        mix_fixed(v, frames, inc, v.gain.value * k * l, v.gain.value * k * r);
-        v.gain.advance(frames);
-        continue;
-#endif
         for (int i = 0; i < frames; i++) {
             int16_t s[2];
             if (!fetch(v, s)) {
@@ -668,9 +675,13 @@ PORT_HOT static void mix(int16_t* out, int frames) {
     for (Emitter& e : g_emitters) e.gain.advance(frames);
     for (int i = 0; i < frames * 2; i++) out[i] = clamp16(g_acc[(size_t)i]);
 }
+#endif
 
 static void clear_state() {
     g_voices.clear();
+#if defined(__NDS__)
+    g_hw_free = (1u << audio_out::CHANNELS) - 1;
+#endif
     for (Group& gr : g_groups) {
         if (gr.own) fs::close(gr.file);
     }
@@ -715,7 +726,11 @@ void sound_init() {
         }
     }
     audio_out::unlock();
+#if defined(__NDS__)
+    if (!g_started) g_started = audio_out::start(hw_service);
+#else
     if (!g_started) g_started = audio_out::start(mix);
+#endif
 }
 
 void sound_shutdown() {
@@ -755,12 +770,21 @@ static Voice* voice_of(int id) {
 }
 
 static double voice_time(const Voice& v) {
+#if defined(__NDS__)
+    return hw_frame(v, audio_out::now()) / (v.pcm ? v.pcm->rate : v.stream->rate);
+#else
     if (v.pcm) return v.pos / v.pcm->rate;
     return (double)v.stream->frame / v.stream->rate;
+#endif
 }
 
 static void voice_seek(Voice& v, double t) {
     t = std::max(0.0, t);
+#if defined(__NDS__)
+    v.resume = t * (v.pcm ? v.pcm->rate : v.stream->rate);
+    if (v.ch[0] >= 0 && !v.paused) hw_play(v, v.resume);
+    return;
+#endif
     if (v.pcm) {
         v.pos = std::min(t * v.pcm->rate, (double)v.pcm->frames());
     } else {
@@ -777,9 +801,13 @@ static bool take_channel(int priority) {
         active++;
         if (v->priority < priority && (!low || v->priority < low->priority)) low = v.get();
     }
+#if defined(__NDS__)
+    if (active < g_channels && hw_pairs() > 0) return true;
+#else
     if (active < g_channels) return true;
+#endif
     if (!low) return false;
-    low->done = true;
+    kill(*low);
     return true;
 }
 
@@ -826,6 +854,13 @@ int sound_start(const SoundPlay& p) {
         audio_out::unlock();
         return -1;
     }
+#if defined(__NDS__)
+    if (!hw_attach(*v)) {
+        audio_out::unlock();
+        return -1;
+    }
+    hw_play(*v, v->resume);
+#endif
     v->id = g_next_voice++;
     int id = v->id;
     g_voices.push_back(std::move(v));
@@ -835,7 +870,7 @@ int sound_start(const SoundPlay& p) {
 
 void sound_stop(int id) {
     audio_out::lock();
-    each(id, [](Voice& v) { v.done = true; });
+    each(id, [](Voice& v) { kill(v); });
     audio_out::unlock();
 }
 
@@ -874,31 +909,31 @@ int sound_asset(int id) {
 
 void sound_pause(int id) {
     audio_out::lock();
-    each(id, [](Voice& v) { v.paused = true; });
+    each(id, [](Voice& v) { set_paused(v, true); });
     audio_out::unlock();
 }
 
 void sound_resume(int id) {
     audio_out::lock();
-    each(id, [](Voice& v) { v.paused = false; });
+    each(id, [](Voice& v) { set_paused(v, false); });
     audio_out::unlock();
 }
 
 void sound_pause_all() {
     audio_out::lock();
-    for (auto& v : g_voices) v->paused = true;
+    for (auto& v : g_voices) set_paused(*v, true);
     audio_out::unlock();
 }
 
 void sound_resume_all() {
     audio_out::lock();
-    for (auto& v : g_voices) v->paused = false;
+    for (auto& v : g_voices) set_paused(*v, false);
     audio_out::unlock();
 }
 
 void sound_stop_all() {
     audio_out::lock();
-    for (auto& v : g_voices) v->done = true;
+    for (auto& v : g_voices) kill(*v);
     audio_out::unlock();
 }
 
@@ -967,7 +1002,7 @@ void sound_channels(int n) {
     g_channels = std::max(0, n);
     int active = 0;
     for (auto& v : g_voices) {
-        if (!v->done && ++active > g_channels) v->done = true;
+        if (!v->done && ++active > g_channels) kill(*v);
     }
     audio_out::unlock();
 }
@@ -997,7 +1032,7 @@ bool sound_destroy_stream(int id) {
     if (!is_asset(id)) return false;
     if (id < (int)g_game->sounds.size()) return true;
     audio_out::lock();
-    each(id, [](Voice& v) { v.done = true; });
+    each(id, [](Voice& v) { kill(v); });
     drop(g_assets[id]);
     g_assets[id] = Asset();
     audio_out::unlock();

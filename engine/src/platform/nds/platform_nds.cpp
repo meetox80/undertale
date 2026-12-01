@@ -312,86 +312,91 @@ void sleep_ms(int ms) { threadSleep((u32)ms * 1000); }
 
 namespace audio_out {
 
-constexpr int RING_BLOCKS = 16;
-constexpr int RING = BLOCK * RING_BLOCKS;
-constexpr int LEAD_BLOCKS = 12;
+constexpr uint64_t STALL_TICKS = (uint64_t)TICK_FREQ / 5;
 
-static MixFn g_fn = nullptr;
+struct Watch {
+    void* data;
+    unsigned bytes;
+};
+
+static ServiceFn g_service = nullptr;
 static int g_depth = 0;
 static volatile bool g_run = false;
-alignas(32) static int16_t g_left[RING];
-alignas(32) static int16_t g_right[RING];
-static int16_t g_mix[BLOCK * 2];
-static int g_ch_left = -1, g_ch_right = -1;
-static uint64_t g_start = 0;
-static volatile uint64_t g_written = 0;
-static volatile uint64_t g_silenced = 0;
+static uint32_t g_busy = 0;
+static Watch g_watch[CHANNELS];
+static volatile uint64_t g_last = 0;
+static volatile bool g_muted = false;
 static TickTask g_guard;
 
-constexpr unsigned TICKS_PER_SAMPLE = 16;
+static unsigned period(double hz) {
+    double p = (double)SOUND_CLOCK / hz + 0.5;
+    return p < 1 ? 1 : p > 65535 ? 65535 : (unsigned)p;
+}
 
-static uint64_t played() { return (tickGetCount() - g_start) / TICKS_PER_SAMPLE; }
+double tick_hz() { return (double)TICK_FREQ; }
 
-static void silence_block(uint64_t block) {
-    int at = (int)((block * BLOCK) % RING);
-    std::memset(&g_left[at], 0, BLOCK * sizeof(int16_t));
-    std::memset(&g_right[at], 0, BLOCK * sizeof(int16_t));
-    DC_FlushRange(&g_left[at], BLOCK * sizeof(int16_t));
-    DC_FlushRange(&g_right[at], BLOCK * sizeof(int16_t));
+uint64_t now() { return tickGetCount(); }
+
+double quantize(double hz) { return (double)SOUND_CLOCK / (double)period(hz); }
+
+void prepare(int ch, const int16_t* data, unsigned words, bool repeat, double hz, int vol, int pan) {
+    soundPreparePcm((unsigned)ch, (unsigned)vol, (unsigned)pan, period(hz), repeat ? SoundMode_Repeat : SoundMode_OneShot, SoundFmt_Pcm16, data, 0, words);
+}
+
+void go(unsigned mask) {
+    soundStart(mask);
+    g_busy |= mask;
+}
+
+void halt(unsigned mask) {
+    soundStop(mask);
+    g_busy &= ~mask;
+}
+
+void tune(int ch, double hz) { soundChSetTimer((unsigned)ch, period(hz)); }
+
+void level(int ch, int vol) { soundChSetVolume((unsigned)ch, (unsigned)vol); }
+
+void flush(const void* data, unsigned bytes) { DC_FlushRange(data, bytes); }
+
+void watch(int ch, void* data, unsigned bytes) {
+    ArmIrqState st = armIrqLockByPsr();
+    g_watch[ch].data = data;
+    g_watch[ch].bytes = bytes;
+    armIrqUnlockByPsr(st);
 }
 
 static void guard(TickTask*) {
-    if (!g_run) return;
-    uint64_t next = played() / BLOCK + 1;
-    uint64_t have = g_written / BLOCK;
-    if (have > next || g_silenced >= next) return;
-    silence_block(next);
-    g_silenced = next;
+    if (!g_run || g_muted || tickGetCount() - g_last < STALL_TICKS) return;
+    for (int i = 0; i < CHANNELS; i++) {
+        if (!g_watch[i].data) continue;
+        std::memset(g_watch[i].data, 0, g_watch[i].bytes);
+        DC_FlushRange(g_watch[i].data, g_watch[i].bytes);
+    }
+    g_muted = true;
 }
 
 PORT_HOT void pump() {
-    if (!g_run || g_depth > 0) return;
-    uint64_t now = played();
-    uint64_t written = g_written;
-    if (written < now + BLOCK) written = (now / BLOCK + 1) * BLOCK;
-    while (written < now + (uint64_t)BLOCK * LEAD_BLOCKS) {
-        g_depth++;
+    if (!g_run || g_depth > 0 || !g_service) return;
+    g_depth++;
+    uint64_t began = tickGetCount();
+    g_last = began;
+    g_muted = false;
+    g_service();
+    g_last = tickGetCount();
 #if defined(PORT_DEV)
-        uint64_t began = tickGetCount();
+    diag::mix_ticks += (uint32_t)(g_last - began);
 #endif
-        if (g_fn) g_fn(g_mix, BLOCK);
-        else std::memset(g_mix, 0, sizeof(g_mix));
-#if defined(PORT_DEV)
-        diag::mix_ticks += (uint32_t)(tickGetCount() - began);
-#endif
-        g_depth--;
-        int at = (int)(written % RING);
-        for (int i = 0; i < BLOCK; i++) {
-            g_left[at + i] = g_mix[i * 2];
-            g_right[at + i] = g_mix[i * 2 + 1];
-        }
-        DC_FlushRange(&g_left[at], BLOCK * sizeof(int16_t));
-        DC_FlushRange(&g_right[at], BLOCK * sizeof(int16_t));
-        written += BLOCK;
-        g_written = written;
-    }
+    g_depth--;
 }
 
-bool start(MixFn fn) {
-    g_fn = fn;
-    std::memset(g_left, 0, sizeof(g_left));
-    std::memset(g_right, 0, sizeof(g_right));
-    DC_FlushRange(g_left, sizeof(g_left));
-    DC_FlushRange(g_right, sizeof(g_right));
+bool start(ServiceFn fn) {
+    g_service = fn;
+    soundInit();
     soundEnable();
-    g_ch_left = soundPlaySample(g_left, SoundFormat_16Bit, sizeof(g_left), RATE, 127, 0, true, 0);
-    g_ch_right = soundPlaySample(g_right, SoundFormat_16Bit, sizeof(g_right), RATE, 127, 127, true, 0);
-    g_start = tickGetCount();
-    g_written = (uint64_t)BLOCK;
-    g_silenced = 0;
+    g_last = tickGetCount();
     g_run = true;
-    tickTaskStart(&g_guard, guard, ticksFromHz(RATE / BLOCK * 2), ticksFromHz(RATE / BLOCK * 2));
-    pump();
+    tickTaskStart(&g_guard, guard, ticksFromHz(30), ticksFromHz(30));
     return true;
 }
 
@@ -399,9 +404,8 @@ void stop() {
     if (!g_run) return;
     g_run = false;
     tickTaskStop(&g_guard);
-    if (g_ch_left >= 0) soundKill(g_ch_left);
-    if (g_ch_right >= 0) soundKill(g_ch_right);
-    g_ch_left = g_ch_right = -1;
+    soundStop(g_busy ? g_busy : 0xFFFFu);
+    g_busy = 0;
 }
 
 void lock() { g_depth++; }
