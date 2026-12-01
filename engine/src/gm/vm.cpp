@@ -1247,7 +1247,12 @@ Value run_code(int code, Instance* self, Instance* other, Value* args, int argc)
         ~SlowScript() {
             if (!outer) return;
             uint64_t us = plat::time_us() - start;
-            if (us >= 30000) plat::log("slow script: %s took %llu ms", c.name, (unsigned long long)(us / 1000));
+            if (us < 30000) return;
+#if defined(__NDS__)
+            static std::unordered_set<const char*> told;
+            if (!told.insert(c.name).second) return;
+#endif
+            plat::log("slow script: %s took %llu ms", c.name, (unsigned long long)(us / 1000));
         }
     } slow_script{c, g_depth == 0 ? plat::time_us() : 0, g_depth == 0};
 #endif
