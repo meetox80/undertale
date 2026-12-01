@@ -77,6 +77,34 @@ static void trim_instruction_lines(Game& g) {
     patch_word(g, code.at + hit, (bytes::le32(p + hit) & 0xFFFF0000u) | 3);
 }
 
+#if defined(__NDS__)
+static void drop_text_glow(Game& g) {
+    constexpr uint32_t PUSH_ONE = 0x840F0001, PUSH_TWO = 0x840F0002;
+    constexpr uint32_t GLOW_LOW = 0x33333333, GLOW_HIGH = 0x3FD33333;
+    constexpr uint8_t OP_CMP = 0x15, OP_POPZ = 0x9E, OP_B = 0xB6, OP_BF = 0xB8, OP_CALL = 0xD9;
+    int c = find_code(g, "gml_Object_obj_writer_Draw_0");
+    if (c < 0) return;
+    const Code& code = g.codes[c];
+    std::vector<uint8_t> bytes_buf;
+    if (!code_bytes(g, code, bytes_buf)) return;
+    const uint8_t* p = bytes_buf.data();
+    auto word = [p](uint32_t at) { return bytes::le32(p + at); };
+    for (uint32_t off = 4; off + 12 <= code.len; off += 4) {
+        if (word(off + 4) != GLOW_LOW || word(off + 8) != GLOW_HIGH) continue;
+        if ((word(off) >> 24) != OP_PUSH || ((word(off) >> 16) & 15) != 0 || (word(off - 4) >> 24) != OP_POPZ) continue;
+        for (uint32_t j = off - 4; j >= 8; j -= 4) {
+            if ((word(j) >> 24) != OP_BF || word(j - 8) != PUSH_TWO || (word(j - 4) >> 24) != OP_CMP || ((word(j - 4) >> 8) & 0xFF) != 3) continue;
+            uint32_t next = j + (word(j) & 0x3FFFFF) * 4;
+            if (next > code.len || next < off + 32) break;
+            uint32_t end = next - 20;
+            if (word(end) != PUSH_ONE || (word(end + 8) >> 24) != OP_CALL || (word(end + 8) & 0xFFFF) != 1 || (word(next - 4) >> 24) != OP_POPZ) break;
+            patch_word(g, code.at + off, ((uint32_t)OP_B << 24) | ((end - off) / 4));
+            return;
+        }
+    }
+}
+#endif
+
 static void swap_default_buttons(Game& g) {
     int c = find_code(g, "gml_Script_scr_controls_default");
     if (c < 0) return;
@@ -95,6 +123,9 @@ static void swap_default_buttons(Game& g) {
 }
 
 void apply_console_ui(Game& g) {
+#if defined(__NDS__)
+    drop_text_glow(g);
+#endif
     if (find_code(g, "gml_Script_scr_replace_buttons_pc") < 0) {
         if (plat::circle_confirms()) swap_default_buttons(g);
         return;
