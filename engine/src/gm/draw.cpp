@@ -29,6 +29,7 @@ struct TexSlot {
     float lw = 0, lh = 0;
     bool dynamic = false;
     uint64_t used = 0;
+    uint64_t failed = 0;
 };
 
 struct Surface {
@@ -57,7 +58,7 @@ static uint64_t g_stat_load_bytes = 0;
 static uint64_t g_stat_evictions = 0;
 static uint64_t g_stat_failures = 0;
 #if defined(__NDS__)
-static size_t g_tex_budget = 352u << 10;
+static size_t g_tex_budget = 384u << 10;
 #else
 static size_t g_tex_budget = 256u << 20;
 #endif
@@ -212,8 +213,18 @@ void reset_draw_state() {
     apply_write_mask();
 }
 
+static size_t target_bytes() {
+#if defined(__NDS__)
+    size_t n = gfx::texture_bytes(g_snap.tex);
+    for (const Surface& s : g_surfaces) n += gfx::texture_bytes(s.tex);
+    return n;
+#else
+    return 0;
+#endif
+}
+
 static bool over_budget(size_t need) {
-    if (g_tex_bytes + need > g_tex_budget) return true;
+    if (g_tex_bytes + target_bytes() + need > g_tex_budget) return true;
     size_t limit = plat::heap_limit();
     if (!limit) return false;
     size_t reserve = profile::HEAP_RESERVE + need;
@@ -376,7 +387,7 @@ static TexSlot* slot(int page) {
     }
     if (page < 0 || page >= (int)g_slots.size()) return nullptr;
     TexSlot& s = g_slots[page];
-    if (!s.tex && !s.dynamic) {
+    if (!s.tex && !s.dynamic && s.failed != g_frame + 1) {
         double t0 = plat::time_seconds();
         s.tex = load_page(page);
         if (s.tex) {
@@ -387,7 +398,8 @@ static TexSlot* slot(int page) {
                       (unsigned)(g_tex_bytes >> 10));
         } else {
             g_stat_failures++;
-            plat::log("texture page %d failed to load", page);
+            if (s.failed != g_frame) plat::log("texture page %d failed to load", page);
+            s.failed = g_frame + 1;
         }
     }
     if (!s.tex) return nullptr;

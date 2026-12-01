@@ -187,17 +187,6 @@ Texture* target_create(int w, int h) {
     t->pw = pow2(w);
     t->ph = pow2(h);
     t->target = true;
-    t->copy = (u16*)alloc((size_t)t->pw * t->ph * 2);
-    if (!t->copy) {
-        delete t;
-        return nullptr;
-    }
-    std::memset(t->copy, 0, (size_t)t->pw * t->ph * 2);
-    if (!upload_into(t, GL_RGBA, t->copy, nullptr, (size_t)t->pw * t->ph * 2)) {
-        release(t->copy);
-        delete t;
-        return nullptr;
-    }
     g_targets.push_back(t);
     return t;
 }
@@ -344,12 +333,19 @@ static void resolve(Texture* t) {
     REG_DISPCAPCNT = DCAP_ENABLE | DCAP_MODE(DCAP_MODE_A) | DCAP_SRC_A(DCAP_SRC_A_3DONLY) | DCAP_SIZE(DCAP_SIZE_256x192) | DCAP_BANK(DCAP_BANK_VRAM_D);
     swiWaitForVBlank();
     while (REG_DISPCAPCNT & DCAP_ENABLE) swiWaitForVBlank();
-    for (int y = 0; y < t->h; y++) {
-        const u16* src = CAPTURE_VRAM + (size_t)y * CAPTURE_W;
-        u16* dst = t->copy + (size_t)y * t->pw;
-        for (int x = 0; x < t->w; x++) dst[x] = src[x];
+    size_t bytes = (size_t)t->pw * t->ph * 2;
+    if (!t->copy) {
+        t->copy = (u16*)alloc(bytes);
+        if (t->copy) std::memset(t->copy, 0, bytes);
     }
-    upload_into(t, GL_RGBA, t->copy, nullptr, (size_t)t->pw * t->ph * 2);
+    if (t->copy) {
+        for (int y = 0; y < t->h; y++) {
+            const u16* src = CAPTURE_VRAM + (size_t)y * CAPTURE_W;
+            u16* dst = t->copy + (size_t)y * t->pw;
+            for (int x = 0; x < t->w; x++) dst[x] = src[x];
+        }
+    }
+    if (!t->copy || !upload_into(t, GL_RGBA, t->copy, nullptr, bytes)) plat::log("gfx: no memory to keep a %d x %d target", t->w, t->h);
     REG_MASTER_BRIGHT = 0;
 #if defined(PORT_DEV)
     plat::log("gfx: target resolved");
@@ -425,7 +421,7 @@ bool read_pixels(Texture* target, int x, int y, int w, int h, uint32_t* out) {
     for (int j = 0; j < h; j++) {
         for (int i = 0; i < w; i++) {
             int sx = x + i, sy = y + j;
-            out[(size_t)j * w + i] = (sx >= 0 && sy >= 0 && sx < target->w && sy < target->h) ? rgba32(target->copy[(size_t)sy * target->pw + sx]) : 0;
+            out[(size_t)j * w + i] = (target->copy && sx >= 0 && sy >= 0 && sx < target->w && sy < target->h) ? rgba32(target->copy[(size_t)sy * target->pw + sx]) : 0;
         }
     }
     return true;
