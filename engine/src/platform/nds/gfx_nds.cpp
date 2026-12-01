@@ -502,6 +502,20 @@ void quad(Texture* tex, float u0, float v0, float u1, float v1, float x0, float 
         std::swap(y0, y1);
         std::swap(v0, v1);
     }
+    if (tex) {
+        float tw = u1 - u0, th = v1 - v0;
+        if (std::fabs(std::fabs(tw) - (x1 - x0)) < 0.75f && std::fabs(std::fabs(th) - (y1 - y0)) < 0.75f) {
+            float pw = std::round(std::fabs(tw)), ph = std::round(std::fabs(th));
+            x0 = std::floor(x0 + 0.5f);
+            y0 = std::floor(y0 + 0.5f);
+            x1 = x0 + pw;
+            y1 = y0 + ph;
+            u0 = std::round(u0);
+            v0 = std::round(v0);
+            u1 = u0 + (tw < 0 ? -pw : pw);
+            v1 = v0 + (th < 0 ? -ph : ph);
+        }
+    }
     if (x1 <= g_sx0 || y1 <= g_sy0 || x0 >= g_sx1 || y0 >= g_sy1 || x1 - x0 <= 0 || y1 - y0 <= 0) return;
     float du = (u1 - u0) / (x1 - x0), dv = (v1 - v0) / (y1 - y0);
     if (x0 < g_sx0) {
