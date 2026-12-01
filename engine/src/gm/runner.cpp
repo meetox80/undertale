@@ -1047,7 +1047,7 @@ static void announce_gamepad() {
     ds_map_free(map);
 }
 
-static void step() {
+static void step(bool draw) {
     double t = plat::time_seconds();
     auto lap = [&](int phase) {
         double now = plat::time_seconds();
@@ -1093,7 +1093,7 @@ static void step() {
     }
     lap(PROF_WORLD);
     crumb::phase("draw");
-    draw_frame();
+    if (draw) draw_frame();
     bottom_ui_step();
     lap(PROF_DRAW);
     crumb::phase("step: cleanup");
@@ -1188,10 +1188,10 @@ void run_game() {
             video_step();
 #if defined(__NDS__)
             double step_from = plat::time_seconds();
-            step();
+            step(!realtime || acc < 1.0);
             step_cost = plat::time_seconds() - step_from;
 #else
-            step();
+            step(!realtime || acc < 1.0);
 #endif
             announce_gamepad();
             script_room_step();
