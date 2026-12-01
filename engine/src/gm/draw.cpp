@@ -1433,6 +1433,13 @@ static uint32_t lerp_color(uint32_t a, uint32_t b, double t) {
     return out;
 }
 
+static bool title_room() {
+    static const char* const rooms[] = {"room_introimage", "PLACE_CHAPTER_SELECT", "PLACE_CHAPTER_SELECT_2x", "PLACE_MENU"};
+    if (!R || R->room < 0 || R->room >= (int)g_game->rooms.size()) return false;
+    const std::string& room = g_game->rooms[R->room].name;
+    return std::any_of(std::begin(rooms), std::end(rooms), [&](const char* name) { return room == name; });
+}
+
 void draw_text(double x, double y, const std::string& s, double sep, double w, double xs, double ys, double angle, uint32_t c1, uint32_t c2, uint32_t c3,
                uint32_t c4, double alpha) {
     const Font* f = cur_font();
@@ -1440,7 +1447,7 @@ void draw_text(double x, double y, const std::string& s, double sep, double w, d
     const SpriteFont* sf = sprite_font(f);
     const TexItem* t = item(f->tex);
     if (!t && !sf) return;
-    if (profile::SCALE < 0.5f) {
+    if (profile::SCALE < 0.5f && title_room()) {
         constexpr double MIN_LINE_PX = 8.0;
         double px = line_height(f) * std::fabs(ys) * std::fabs(g_xf.sy);
         if (px > 0 && px < MIN_LINE_PX) {
@@ -2328,10 +2335,7 @@ static void draw_view_layers() {
 }
 
 static void draw_port_credit() {
-    static const char* const rooms[] = {"room_introimage", "PLACE_CHAPTER_SELECT", "PLACE_CHAPTER_SELECT_2x", "PLACE_MENU"};
-    if (R->room < 0 || R->room >= (int)g_game->rooms.size()) return;
-    const std::string& room = g_game->rooms[R->room].name;
-    if (std::none_of(std::begin(rooms), std::end(rooms), [&](const char* name) { return room == name; })) return;
+    if (!title_room()) return;
     bool small = profile::SCALE < 0.5f;
     const char* face = g_game->gms2() ? (small ? "fnt_main" : "fnt_mainbig") : "fnt_maintext";
     double size = g_game->gms2() && !small ? 1 : 2;
