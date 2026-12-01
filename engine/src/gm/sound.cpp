@@ -8,6 +8,7 @@
 
 #include "../core/bytes.h"
 #include "../core/fs.h"
+#include "../platform/hot.h"
 #include "../platform/audio_out.h"
 #include "../platform/platform.h"
 #include "runtime.h"
@@ -259,7 +260,7 @@ static const int IMA_STEP[89] = {7,     8,     9,     10,    11,    12,    13,  
                                  9493,  10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767};
 static const int IMA_INDEX[8] = {-1, -1, -1, -1, 2, 4, 6, 8};
 
-static long ima_read(Stream& s) {
+PORT_HOT static long ima_read(Stream& s) {
     int64_t end = std::min(s.size, s.data + (s.total + s.block_samples - 1) / s.block_samples * s.block_align);
     if (s.pos >= end) return 0;
     uint8_t block[2048];
@@ -561,7 +562,7 @@ static void place(const Emitter& e, bool mono, double& l, double& r) {
 }
 
 #if defined(__NDS__)
-static void mix_fixed(Voice& v, int frames, double inc, double gl, double gr) {
+PORT_HOT static void mix_fixed(Voice& v, int frames, double inc, double gl, double gr) {
     int kl = (int)(std::max(0.0, std::min(4.0, gl)) * 4096.0), kr = (int)(std::max(0.0, std::min(4.0, gr)) * 4096.0);
     uint32_t step = (uint32_t)(inc * 65536.0);
     int* acc = g_acc.data();
@@ -631,7 +632,7 @@ static void mix_fixed(Voice& v, int frames, double inc, double gl, double gr) {
 }
 #endif
 
-static void mix(int16_t* out, int frames) {
+PORT_HOT static void mix(int16_t* out, int frames) {
     g_acc.assign((size_t)frames * 2, 0);
     for (auto& vp : g_voices) {
         Voice& v = *vp;

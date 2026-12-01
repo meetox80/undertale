@@ -259,7 +259,7 @@ static inline void vert(int x, int y, int z) {
 
 static void resolve(Texture* t);
 
-static void submit(const std::vector<Cmd>& list) {
+PORT_HOT static void submit(const std::vector<Cmd>& list) {
     int z = Z_START;
     int polys = 0;
     int trans_id = 1;
@@ -473,7 +473,11 @@ static int alpha5(uint32_t color, Blend blend) {
     return a >> 3;
 }
 
-static inline int16_t fx(float v) { return (int16_t)std::clamp((int)std::lround(v * 16.0f), -32768, 32767); }
+static inline int16_t fx(float v) {
+    int n = (int)(v * 32.0f);
+    n = (n + 1) >> 1;
+    return (int16_t)std::clamp(n, -32768, 32767);
+}
 
 void clear(uint32_t color) {
     if (g_cur) {
@@ -490,51 +494,73 @@ void clear(uint32_t color) {
     quad(nullptr, 0, 0, 0, 0, 0, 0, (float)SCREEN_W, (float)SCREEN_H, color | 0xFF000000u, NORMAL, false);
 }
 
-void quad(Texture* tex, float u0, float v0, float u1, float v1, float x0, float y0, float x1, float y1, uint32_t color, Blend blend, bool) {
+static inline int q8(float v) {
+    uint32_t bits;
+    std::memcpy(&bits, &v, 4);
+    if (!(bits & 0x7F800000u)) return 0;
+    bits += 8u << 23;
+    std::memcpy(&v, &bits, 4);
+    return (int)v;
+}
+
+static inline int16_t q4(int v) { return (int16_t)std::clamp((v + 8) >> 4, -32768, 32767); }
+
+static inline int whole(int v) { return (v + 128) & ~255; }
+
+PORT_HOT void quad(Texture* tex, float u0, float v0, float u1, float v1, float x0, float y0, float x1, float y1, uint32_t color, Blend blend, bool) {
     if (tex && tex == g_cur) return;
-    if (x1 < x0) {
-        std::swap(x0, x1);
-        std::swap(u0, u1);
+    int X0 = q8(x0), Y0 = q8(y0), X1 = q8(x1), Y1 = q8(y1);
+    int U0 = q8(u0), V0 = q8(v0), U1 = q8(u1), V1 = q8(v1);
+    if (X1 < X0) {
+        std::swap(X0, X1);
+        std::swap(U0, U1);
     }
-    if (y1 < y0) {
-        std::swap(y0, y1);
-        std::swap(v0, v1);
+    if (Y1 < Y0) {
+        std::swap(Y0, Y1);
+        std::swap(V0, V1);
     }
     if (tex) {
-        float tw = u1 - u0, th = v1 - v0;
-        if (std::fabs(std::fabs(tw) - (x1 - x0)) < 0.75f && std::fabs(std::fabs(th) - (y1 - y0)) < 0.75f) {
-            float pw = std::round(std::fabs(tw)), ph = std::round(std::fabs(th));
-            x0 = std::floor(x0 + 0.5f);
-            y0 = std::floor(y0 + 0.5f);
-            x1 = x0 + pw;
-            y1 = y0 + ph;
-            u0 = std::round(u0);
-            v0 = std::round(v0);
-            u1 = u0 + (tw < 0 ? -pw : pw);
-            v1 = v0 + (th < 0 ? -ph : ph);
+        int tw = U1 - U0, th = V1 - V0;
+        int aw = std::abs(tw), ah = std::abs(th);
+        if (std::abs(aw - (X1 - X0)) < 192 && std::abs(ah - (Y1 - Y0)) < 192) {
+            int pw = whole(aw), ph = whole(ah);
+            X0 = whole(X0);
+            Y0 = whole(Y0);
+            X1 = X0 + pw;
+            Y1 = Y0 + ph;
+            U0 = whole(U0);
+            V0 = whole(V0);
+            U1 = U0 + (tw < 0 ? -pw : pw);
+            V1 = V0 + (th < 0 ? -ph : ph);
         }
     }
-    if (x1 <= g_sx0 || y1 <= g_sy0 || x0 >= g_sx1 || y0 >= g_sy1 || x1 - x0 <= 0 || y1 - y0 <= 0) return;
-    float du = (u1 - u0) / (x1 - x0), dv = (v1 - v0) / (y1 - y0);
-    if (x0 < g_sx0) {
-        u0 += (g_sx0 - x0) * du;
-        x0 = (float)g_sx0;
+    int left = g_sx0 << 8, top = g_sy0 << 8, right = g_sx1 << 8, bottom = g_sy1 << 8;
+    if (X1 <= left || Y1 <= top || X0 >= right || Y0 >= bottom || X1 <= X0 || Y1 <= Y0) return;
+    if (X0 < left || X1 > right) {
+        float du = (float)(U1 - U0) / (float)(X1 - X0);
+        if (X0 < left) {
+            U0 += (int)((float)(left - X0) * du);
+            X0 = left;
+        }
+        if (X1 > right) {
+            U1 -= (int)((float)(X1 - right) * du);
+            X1 = right;
+        }
     }
-    if (x1 > g_sx1) {
-        u1 -= (x1 - g_sx1) * du;
-        x1 = (float)g_sx1;
-    }
-    if (y0 < g_sy0) {
-        v0 += (g_sy0 - y0) * dv;
-        y0 = (float)g_sy0;
-    }
-    if (y1 > g_sy1) {
-        v1 -= (y1 - g_sy1) * dv;
-        y1 = (float)g_sy1;
+    if (Y0 < top || Y1 > bottom) {
+        float dv = (float)(V1 - V0) / (float)(Y1 - Y0);
+        if (Y0 < top) {
+            V0 += (int)((float)(top - Y0) * dv);
+            Y0 = top;
+        }
+        if (Y1 > bottom) {
+            V1 -= (int)((float)(Y1 - bottom) * dv);
+            Y1 = bottom;
+        }
     }
     int a = alpha5(color, blend);
     if (a <= 0) return;
-    if (g_cur && !tex && blend == NORMAL && (color >> 24) == 255 && x0 <= 0 && y0 <= 0 && x1 >= g_cur->w && y1 >= g_cur->h) {
+    if (g_cur && !tex && blend == NORMAL && (color >> 24) == 255 && X0 <= 0 && Y0 <= 0 && X1 >= (g_cur->w << 8) && Y1 >= (g_cur->h << 8)) {
         clear(color);
         return;
     }
@@ -542,12 +568,12 @@ void quad(Texture* tex, float u0, float v0, float u1, float v1, float x0, float 
     c.tex = tex;
     c.count = 4;
     c.alpha = (uint8_t)a;
-    int16_t X0 = fx(x0), Y0 = fx(y0), X1 = fx(x1), Y1 = fx(y1);
-    int16_t U0 = fx(u0), V0 = fx(v0), U1 = fx(u1), V1 = fx(v1);
-    c.x[0] = X0, c.y[0] = Y0, c.u[0] = U0, c.v[0] = V0;
-    c.x[1] = X0, c.y[1] = Y1, c.u[1] = U0, c.v[1] = V1;
-    c.x[2] = X1, c.y[2] = Y1, c.u[2] = U1, c.v[2] = V1;
-    c.x[3] = X1, c.y[3] = Y0, c.u[3] = U1, c.v[3] = V0;
+    int16_t px0 = q4(X0), py0 = q4(Y0), px1 = q4(X1), py1 = q4(Y1);
+    int16_t tu0 = q4(U0), tv0 = q4(V0), tu1 = q4(U1), tv1 = q4(V1);
+    c.x[0] = px0, c.y[0] = py0, c.u[0] = tu0, c.v[0] = tv0;
+    c.x[1] = px0, c.y[1] = py1, c.u[1] = tu0, c.v[1] = tv1;
+    c.x[2] = px1, c.y[2] = py1, c.u[2] = tu1, c.v[2] = tv1;
+    c.x[3] = px1, c.y[3] = py0, c.u[3] = tu1, c.v[3] = tv0;
     for (int k = 0; k < 4; k++) c.color[k] = color;
     list().push_back(c);
 }

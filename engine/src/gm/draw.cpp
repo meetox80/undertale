@@ -8,6 +8,7 @@
 #include <zlib.h>
 
 #include "../core/bytes.h"
+#include "../platform/hot.h"
 #include "../platform/platform.h"
 #include "../platform/texel.h"
 #include "build_info.h"
@@ -975,7 +976,7 @@ static void put(gfx::Texture* tex, const gfx::Vertex* v, int n, bool smooth) {
     else stage(tex, v, n, smooth);
 }
 
-static void put_quad(gfx::Texture* tex, float u0, float v0, float u1, float v1, float x0, float y0, float x1, float y1, uint32_t c, bool smooth) {
+PORT_HOT static void put_quad(gfx::Texture* tex, float u0, float v0, float u1, float v1, float x0, float y0, float x1, float y1, uint32_t c, bool smooth) {
     if (!g_draw.fog && !g_draw.alpha_test && !g_draw.sep_alpha && !shader_on()) {
         g_alpha_serial++;
         gfx::quad(tex, u0, v0, u1, v1, x0, y0, x1, y1, c, blend_now(), smooth);
@@ -985,18 +986,26 @@ static void put_quad(gfx::Texture* tex, float u0, float v0, float u1, float v1, 
     put(tex, q, 6, smooth);
 }
 
-static void textured(TexSlot* s, float u0, float v0, float u1, float v1, float lx0, float ly0, float lx1, float ly1, double x, double y, double xs,
-                     double ys, double angle, uint32_t color) {
-    float pu = (float)gfx::texture_width(s->tex) / s->lw, pv = (float)gfx::texture_height(s->tex) / s->lh;
-    u0 *= pu;
-    u1 *= pu;
-    v0 *= pv;
-    v1 *= pv;
-    float ax = lx0 * (float)xs, bx = lx1 * (float)xs;
-    float ay = ly0 * (float)ys, by = ly1 * (float)ys;
+struct Ratio {
+    int tw = 0, th = 0;
+    float lw = 0, lh = 0, pu = 1, pv = 1;
+};
+
+static Ratio g_ratio;
+
+PORT_HOT static void textured(TexSlot* s, float u0, float v0, float u1, float v1, float lx0, float ly0, float lx1, float ly1, float x, float y, float xs,
+                              float ys, float angle, uint32_t color) {
+    int tw = gfx::texture_width(s->tex), th = gfx::texture_height(s->tex);
+    if (tw != g_ratio.tw || th != g_ratio.th || s->lw != g_ratio.lw || s->lh != g_ratio.lh) g_ratio = {tw, th, s->lw, s->lh, (float)tw / s->lw, (float)th / s->lh};
+    u0 *= g_ratio.pu;
+    u1 *= g_ratio.pu;
+    v0 *= g_ratio.pv;
+    v1 *= g_ratio.pv;
+    float ax = lx0 * xs, bx = lx1 * xs;
+    float ay = ly0 * ys, by = ly1 * ys;
     bool smooth = g_draw.smooth;
     if (angle == 0 && flat()) {
-        float x0 = (float)x + ax, y0 = (float)y + ay, x1 = (float)x + bx, y1 = (float)y + by;
+        float x0 = x + ax, y0 = y + ay, x1 = x + bx, y1 = y + by;
         map(x0, y0);
         map(x1, y1);
         put_quad(s->tex, u0, v0, u1, v1, x0, y0, x1, y1, color, smooth);
@@ -1008,8 +1017,8 @@ static void textured(TexSlot* s, float u0, float v0, float u1, float v1, float l
     float pu4[4] = {u0, u1, u1, u0}, pv4[4] = {v0, v0, v1, v1};
     gfx::Vertex q[4];
     for (int k = 0; k < 4; k++) {
-        float X = (float)x + px[k] * c - py[k] * sn;
-        float Y = (float)y + px[k] * sn + py[k] * c;
+        float X = x + px[k] * c - py[k] * sn;
+        float Y = y + px[k] * sn + py[k] * c;
         map(X, Y);
         q[k] = {X, Y, pu4[k], pv4[k], color};
     }
@@ -1022,8 +1031,8 @@ static const TexItem* item(int index) {
     return &g_game->items[index];
 }
 
-static void draw_region(const TexItem* t, float ix0, float iy0, float ix1, float iy1, float lx0, float ly0, float lx1, float ly1, double x, double y,
-                        double xs, double ys, double angle, uint32_t color) {
+PORT_HOT static void draw_region(const TexItem* t, float ix0, float iy0, float ix1, float iy1, float lx0, float ly0, float lx1, float ly1, float x, float y,
+                                 float xs, float ys, float angle, uint32_t color) {
     if (ix1 <= ix0 || iy1 <= iy0) return;
     if (t->page >= 0) {
         TexSlot* s = slot(t->page);
@@ -1345,9 +1354,12 @@ static double line_height(const Font* f) {
     if (!f) return 12;
     if (g_game->gms2()) {
         if (f->line_height > 0) return f->line_height * f->sy;
-        int h = 0;
-        for (const Glyph& g : f->glyph_list()) h = std::max(h, (int)g.h);
-        return h * f->sy;
+        if (f->tallest < 0) {
+            int h = 0;
+            for (const Glyph& g : f->glyph_list()) h = std::max(h, (int)g.h);
+            f->tallest = h;
+        }
+        return f->tallest * f->sy;
     }
     const Glyph* g = f->find('M');
     if (!g && !f->glyph_list().empty()) g = &f->glyph_list()[0];
@@ -1415,9 +1427,14 @@ static std::vector<std::u32string> split_lines(const std::string& s, double sep_
 }
 
 static double u32_width(const Font* f, const std::u32string& s) {
-    double w = 0;
-    for (uint32_t ch : s) w += glyph_advance(f, ch);
-    return w;
+    if (!f) return 0;
+    int units = 0;
+    for (uint32_t ch : s) {
+        const Glyph* g = f->find(ch);
+        if (!g) g = f->find(' ');
+        if (g) units += g->shift;
+    }
+    return units * f->sx;
 }
 
 double text_width(const std::string& s, double sep, double w) {
@@ -1471,30 +1488,41 @@ void draw_text(double x, double y, const std::string& s, double sep, double w, d
     double lh = sep < 0 ? line_height(f) : sep;
     double total_h = lh * (double)lines.size();
     double asc = g_game->gms2() ? f->ascender_offset : 0;
+    bool grad = !(c1 == c2 && c2 == c3 && c3 == c4);
     double max_w = 0;
-    for (const auto& line : lines) max_w = std::max(max_w, u32_width(f, line));
+    if (grad) {
+        for (const auto& line : lines) max_w = std::max(max_w, u32_width(f, line));
+    }
     double oy = 0;
     if (g_draw.valign == 1) oy = -total_h / 2;
     else if (g_draw.valign == 2) oy = -total_h;
     double r = -angle * M_PI / 180.0;
     double ca = std::cos(r), sa = std::sin(r);
-    bool grad = !(c1 == c2 && c2 == c3 && c3 == c4);
+    bool plain = angle == 0;
+    float left_x = (float)x, wide = (float)xs, tall = (float)ys, font_x = f->sx, font_y = f->sy;
     uint32_t base = argb(c1, alpha);
     double ly = oy - asc;
     for (const auto& line : lines) {
-        double lw = u32_width(f, line);
-        double lx = 0;
-        if (g_draw.halign == 1) lx = -std::floor(lw / 2);
-        else if (g_draw.halign == 2) lx = -lw;
+        float lx = 0;
+        if (g_draw.halign == 1) lx = (float)-std::floor(u32_width(f, line) / 2);
+        else if (g_draw.halign == 2) lx = (float)-u32_width(f, line);
+        float row = (float)ly, row_y = (float)(y + ly * ys);
         for (uint32_t ch : line) {
             const Glyph* g = f->find(ch);
             if (!g) {
-                lx += glyph_advance(f, ch);
+                lx += (float)glyph_advance(f, ch);
                 continue;
             }
             if (g->w > 0 && g->h > 0) {
-                double gx = lx + g->offset * f->sx, gy = ly;
-                double px = x + (gx * ca - gy * sa) * xs, py = y + (gx * sa + gy * ca) * ys;
+                float gx = lx + (float)g->offset * font_x;
+                float px, py;
+                if (plain) {
+                    px = left_x + gx * wide;
+                    py = row_y;
+                } else {
+                    px = (float)(x + (gx * ca - row * sa) * xs);
+                    py = (float)(y + (gx * sa + row * ca) * ys);
+                }
                 uint32_t col = base;
                 if (grad && max_w > 0) {
                     double left = g_draw.halign == 1 ? -max_w / 2 : (g_draw.halign == 2 ? -max_w : 0);
@@ -1508,14 +1536,14 @@ void draw_text(double x, double y, const std::string& s, double sep, double w, d
                     if (it) {
                         const Sprite& sp = g_game->sprites[sf->sprite];
                         float ox = sf->prop ? 0.0f : (float)(it->tx - sp.ox), oy2 = (float)(it->ty - sp.oy);
-                        draw_region(it, 0, 0, it->sw, it->sh, ox, oy2, ox + it->tw, oy2 + it->th, px, py, xs, ys, angle, col);
+                        draw_region(it, 0, 0, it->sw, it->sh, ox, oy2, ox + it->tw, oy2 + it->th, px, py, wide, tall, (float)angle, col);
                     }
                 } else {
-                    draw_region(t, g->x, g->y, (float)(g->x + g->w), (float)(g->y + g->h), 0, 0, (float)(g->w * f->sx), (float)(g->h * f->sy), px, py, xs, ys,
-                                angle, col);
+                    draw_region(t, g->x, g->y, (float)(g->x + g->w), (float)(g->y + g->h), 0, 0, (float)g->w * font_x, (float)g->h * font_y, px, py, wide, tall,
+                                (float)angle, col);
                 }
             }
-            lx += g->shift * f->sx;
+            lx += (float)g->shift * font_x;
         }
         ly += lh;
     }

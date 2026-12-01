@@ -219,6 +219,10 @@ const std::vector<Glyph>& Font::glyph_list() const {
 
 const Glyph* Font::find(uint32_t ch) const {
     glyph_list();
+    if (!glyphs.empty() && ch >= glyphs.front().ch) {
+        size_t at = ch - glyphs.front().ch;
+        if (at < glyphs.size() && glyphs[at].ch == ch) return &glyphs[at];
+    }
     auto it = std::lower_bound(glyphs.begin(), glyphs.end(), ch, [](const Glyph& a, uint32_t c) { return a.ch < c; });
     if (it == glyphs.end() || it->ch != ch) return nullptr;
     return &*it;

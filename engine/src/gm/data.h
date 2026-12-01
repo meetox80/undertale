@@ -86,6 +86,7 @@ struct Font {
     int ascender_offset = 0;
     int ascender = 0;
     int line_height = 0;
+    mutable int tallest = -1;
     Game* source = nullptr;
     int64_t glyph_at = 0;
     mutable bool glyphs_loaded = true;

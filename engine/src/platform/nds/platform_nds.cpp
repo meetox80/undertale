@@ -329,7 +329,7 @@ static void guard(TickTask*) {
     g_silenced = next;
 }
 
-void pump() {
+PORT_HOT void pump() {
     if (!g_run || g_depth > 0) return;
     uint64_t now = played();
     uint64_t written = g_written;
