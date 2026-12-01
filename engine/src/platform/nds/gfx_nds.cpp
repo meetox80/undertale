@@ -1,6 +1,7 @@
 #include "../gfx.h"
 #include "../platform.h"
 #include "../texel.h"
+#include "diag_nds.h"
 
 #include <nds.h>
 
@@ -405,9 +406,20 @@ void end_frame() {
         g_flat.push_back(c);
     }
     glClearColor((g_clear & 255) >> 3, ((g_clear >> 8) & 255) >> 3, ((g_clear >> 16) & 255) >> 3, 31);
+#if defined(PORT_DEV)
+    uint64_t t0 = tickGetCount();
+#endif
     submit(flattened ? g_flat : g_screen);
     glFlush(GL_TRANS_MANUALSORT);
+#if defined(PORT_DEV)
+    uint64_t t1 = tickGetCount();
+#endif
     swiWaitForVBlank();
+#if defined(PORT_DEV)
+    diag::submit_ticks += (uint32_t)(t1 - t0);
+    diag::wait_ticks += (uint32_t)(tickGetCount() - t1);
+    diag::polys += (uint32_t)(flattened ? g_flat : g_screen).size();
+#endif
     if (g_dropped || g_oversize) {
         plat::log("gfx: %d polygons over the frame limit", g_dropped);
         g_dropped = 0;

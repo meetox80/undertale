@@ -5,6 +5,8 @@
 
 namespace diag {
 
+extern uint32_t mix_ticks, submit_ticks, wait_ticks, polys;
+
 void open(const std::string& base);
 void write(const char* line, size_t len);
 void sync();

@@ -19,6 +19,8 @@ extern "C" const char __exidx_start[], __itcm_start[], __itcm_end[];
 
 namespace diag {
 
+uint32_t mix_ticks = 0, submit_ticks = 0, wait_ticks = 0, polys = 0;
+
 static constexpr int KEPT = 4;
 static constexpr uint32_t SYNC_MS = 1000;
 static constexpr size_t PROBE = 256u << 10;

@@ -5,6 +5,7 @@
 #include "../crumb.h"
 #include "loading_nds.h"
 #include "diag_nds.h"
+#include "../../gm/runtime.h"
 
 #include <nds.h>
 #include <fat.h>
@@ -233,6 +234,18 @@ void frame_end() {
             (unsigned)(heap_used() >> 10), (unsigned)g_file_reads, (unsigned)g_file_seeks, (unsigned)(g_file_bytes >> 10), (unsigned)(g_file_us / 1000));
         g_file_reads = g_file_seeks = g_file_bytes = 0;
         g_file_us = 0;
+        auto ms = [](uint32_t ticks) { return (unsigned)(ticks * 1000ull / TICK_FREQ); };
+        log("time: sound %u ms, polygons %u ms, screen wait %u ms, %u polygons", ms(diag::mix_ticks), ms(diag::submit_ticks), ms(diag::wait_ticks), (unsigned)diag::polys);
+        diag::mix_ticks = diag::submit_ticks = diag::wait_ticks = diag::polys = 0;
+        gm::FrameProfile prof = gm::frame_profile_take();
+        char phases[200];
+        int n = std::snprintf(phases, sizeof(phases), "%d steps", prof.steps);
+        for (int i = 0; i < gm::PROF_COUNT && n < (int)sizeof(phases); i++) {
+            if (prof.phase[i] >= 0.001) n += std::snprintf(phases + n, sizeof(phases) - n, ", %s %d ms", gm::prof_phase_name(i), (int)(prof.phase[i] * 1000));
+        }
+        log("time: %s", phases);
+        if (prof.worst_object >= 0)
+            log("time: slowest event %d ms in %s (type %d sub %d)", (int)(prof.worst_event * 1000), gm::prof_object_name(prof.worst_object).c_str(), prof.worst_type, prof.worst_sub);
         stat_at = now;
         stat_frame = g_frame;
     }
@@ -343,8 +356,14 @@ PORT_HOT void pump() {
     if (written < now + BLOCK) written = (now / BLOCK + 1) * BLOCK;
     while (written < now + (uint64_t)BLOCK * LEAD_BLOCKS) {
         g_depth++;
+#if defined(PORT_DEV)
+        uint64_t began = tickGetCount();
+#endif
         if (g_fn) g_fn(g_mix, BLOCK);
         else std::memset(g_mix, 0, sizeof(g_mix));
+#if defined(PORT_DEV)
+        diag::mix_ticks += (uint32_t)(tickGetCount() - began);
+#endif
         g_depth--;
         int at = (int)(written % RING);
         for (int i = 0; i < BLOCK; i++) {
