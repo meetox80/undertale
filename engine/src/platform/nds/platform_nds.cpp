@@ -244,6 +244,14 @@ void frame_end() {
             if (prof.phase[i] >= 0.001) n += std::snprintf(phases + n, sizeof(phases) - n, ", %s %d ms", gm::prof_phase_name(i), (int)(prof.phase[i] * 1000));
         }
         log("time: %s", phases);
+        char tops[240];
+        int tn = std::snprintf(tops, sizeof(tops), "time: busiest events");
+        for (int i = 0; i < gm::FrameProfile::TOP && tn < (int)sizeof(tops); i++) {
+            const gm::FrameProfile::Top& e = prof.top[i];
+            if (e.object < 0 || e.time < 0.001) continue;
+            tn += std::snprintf(tops + tn, sizeof(tops) - tn, ", %s %d/%d %d ms x%d", gm::prof_object_name(e.object).c_str(), e.type, e.sub, (int)(e.time * 1000), e.count);
+        }
+        log("%s", tops);
         if (prof.worst_object >= 0)
             log("time: slowest event %d ms in %s (type %d sub %d)", (int)(prof.worst_event * 1000), gm::prof_object_name(prof.worst_object).c_str(), prof.worst_type, prof.worst_sub);
         stat_at = now;

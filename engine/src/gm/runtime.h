@@ -315,6 +315,15 @@ struct FrameProfile {
     int worst_object = -1;
     int worst_type = -1;
     int worst_sub = -1;
+    struct Top {
+        int object = -1;
+        int type = -1;
+        int sub = -1;
+        double time = 0;
+        int count = 0;
+    };
+    static constexpr int TOP = 5;
+    Top top[TOP];
 };
 FrameProfile frame_profile_take();
 const char* prof_phase_name(int phase);

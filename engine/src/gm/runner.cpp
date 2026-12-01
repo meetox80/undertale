@@ -189,9 +189,42 @@ static void run_event(const EventRef* r, Instance* inst, Instance* other, int ty
 static FrameProfile g_prof;
 static int g_prof_depth = 0;
 
+#if defined(PORT_DEV)
+struct EventTime {
+    int object, type, sub;
+    double time;
+    int count;
+};
+static EventTime g_event_time[96];
+static int g_event_used = 0;
+
+static void event_time_add(int object, int type, int sub, double dt) {
+    for (int i = 0; i < g_event_used; i++) {
+        EventTime& e = g_event_time[i];
+        if (e.object == object && e.type == type && e.sub == sub) {
+            e.time += dt;
+            e.count++;
+            return;
+        }
+    }
+    if (g_event_used < 96) g_event_time[g_event_used++] = {object, type, sub, dt, 1};
+}
+#endif
+
 FrameProfile frame_profile_take() {
     FrameProfile p = g_prof;
     g_prof = FrameProfile();
+#if defined(PORT_DEV)
+    for (int i = 0; i < g_event_used; i++) {
+        const EventTime& e = g_event_time[i];
+        int at = FrameProfile::TOP;
+        while (at > 0 && p.top[at - 1].time < e.time) at--;
+        if (at >= FrameProfile::TOP) continue;
+        for (int j = FrameProfile::TOP - 1; j > at; j--) p.top[j] = p.top[j - 1];
+        p.top[at] = {e.object, e.type, e.sub, e.time, e.count};
+    }
+    g_event_used = 0;
+#endif
     return p;
 }
 
@@ -226,6 +259,9 @@ void perform_event(Instance* inst, Instance* other, int type, int sub) {
     g_prof_depth--;
     if (top) {
         double dt = plat::time_seconds() - t0;
+#if defined(PORT_DEV)
+        event_time_add(inst->object, type, sub, dt);
+#endif
         if (dt > g_prof.worst_event) {
             g_prof.worst_event = dt;
             g_prof.worst_object = inst->object;
