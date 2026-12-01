@@ -258,6 +258,7 @@ static int try_palette(Sheet* s, const uint8_t* px, uint8_t** out) {
 }
 
 #define NDS_ALPHA_CUT 102
+#define NDS_FINE_SIDE 48
 
 typedef struct {
     uint16_t color;
@@ -513,89 +514,65 @@ static uint32_t font_glyphs(const Win* w, uint32_t p) {
 
 static int scaled(int num, int den, int v) { return (int)floor((double)v * num / den + 0.5); }
 
-static void squeeze_runs(const uint32_t* in, int iw, int ih, uint32_t* out, int ow, int oh, int vertical, int num, int den) {
-    int lines = vertical ? iw : ih, len = vertical ? ih : iw, olen = vertical ? oh : ow;
-    for (int l = 0; l < lines; l++) {
+static void squeeze_columns(const uint32_t* in, int w, int ih, uint32_t* out, int oh, int num, int den) {
+    for (int x = 0; x < w; x++) {
         int i = 0;
-        while (i < len) {
-            uint32_t c = vertical ? in[(size_t)i * iw + l] : in[(size_t)l * iw + i];
+        while (i < ih) {
+            uint32_t c = in[(size_t)i * w + x];
             if (!c) {
                 i++;
                 continue;
             }
             int a = i;
-            while (i < len && (vertical ? in[(size_t)i * iw + l] : in[(size_t)l * iw + i])) i++;
-            int o0 = (int)floor((double)a * num / den + 0.5), o1 = (int)floor((double)i * num / den + 0.5);
+            while (i < ih && in[(size_t)i * w + x]) i++;
+            int o0 = scaled(num, den, a), o1 = scaled(num, den, i);
             if (o1 <= o0) o1 = o0 + 1;
-            if (o1 > olen) o1 = olen;
-            if (o0 >= olen) o0 = olen - 1;
-            for (int o = o0; o < o1; o++) {
-                if (vertical) out[(size_t)o * ow + l] = c;
-                else out[(size_t)l * ow + o] = c;
-            }
+            if (o1 > oh) o1 = oh;
+            if (o0 >= oh) o0 = oh - 1;
+            for (int o = o0; o < o1; o++) out[(size_t)o * w + x] = c;
         }
     }
 }
 
-static int group_cost(const uint32_t* m, int w, int h, int a, int b, int vertical, double ideal) {
-    int lines = vertical ? h : w;
-    int cost = 0;
-    for (int l = 0; l < lines; l++) {
-        int state = 0;
-        for (int i = a; i < b; i++) {
-            int ink = (vertical ? m[(size_t)l * w + i] : m[(size_t)i * w + l]) != 0;
-            if (state == 0 && ink) state = 1;
-            else if (state == 1 && !ink) state = 2;
-            else if (state == 2 && ink) {
-                cost += 100;
-                break;
+static int stroke_width(const uint32_t* g, int w, int h) {
+    int least = w / 3 > 1 ? w / 3 : 1;
+    for (int y = 0; y < h; y++) {
+        int run = 0;
+        for (int x = 0; x <= w; x++) {
+            if (x < w && g[(size_t)y * w + x]) {
+                run++;
+                continue;
             }
-        }
-        if (a > 0) {
-            int left = (vertical ? m[(size_t)l * w + a - 1] : m[(size_t)(a - 1) * w + l]) != 0;
-            int first = (vertical ? m[(size_t)l * w + a] : m[(size_t)a * w + l]) != 0;
-            if (left && first) cost += 3;
+            if (run && run < least) least = run;
+            run = 0;
         }
     }
-    double d = (b - a) - ideal;
-    return cost + (int)(d * d * 8);
+    return least;
 }
 
-static void group_lines(const uint32_t* in, int w, int h, int want, int vertical, int* starts) {
-    int n = vertical ? w : h;
-    double ideal = (double)n / want;
-    int* dp = xmalloc(sizeof(int) * (size_t)(n + 1) * (want + 1));
-    int* from = xmalloc(sizeof(int) * (size_t)(n + 1) * (want + 1));
-    for (int i = 0; i <= n; i++) {
-        for (int j = 0; j <= want; j++) dp[i * (want + 1) + j] = 1 << 29;
-    }
-    dp[0] = 0;
-    for (int b = 1; b <= n; b++) {
-        for (int j = 1; j <= want && j <= b; j++) {
-            for (int size = 1; size <= 4 && size <= b; size++) {
-                int a = b - size;
-                int prev = dp[a * (want + 1) + j - 1];
-                if (prev >= 1 << 29) continue;
-                int c = prev + group_cost(in, w, h, a, b, vertical, ideal);
-                if (c < dp[b * (want + 1) + j]) {
-                    dp[b * (want + 1) + j] = c;
-                    from[b * (want + 1) + j] = a;
-                }
-            }
+static void thin_row(const uint32_t* in, int iw, uint32_t* out, int ow, int num, int den, int stroke) {
+    int tw = iw * num / den;
+    if (tw < 1) tw = 1;
+    if (tw > ow) tw = ow;
+    int end = -1;
+    for (int a = 0; a < iw;) {
+        if (!in[a]) {
+            a++;
+            continue;
         }
+        int b = a;
+        while (b < iw && in[b]) b++;
+        int thin = b - a <= (stroke > 2 ? stroke : 2);
+        int at = (thin ? a + b : a * 2 + stroke) * tw / (2 * iw);
+        int stop = thin ? at + 1 : (b * 2 - stroke) * tw / (2 * iw) + 1;
+        if (at <= end) at = end + 1;
+        if (at >= tw) at = tw - 1;
+        if (stop <= at) stop = at + 1;
+        if (stop > tw) stop = tw;
+        for (int k = at; k < stop; k++) out[k] = in[a + (k - at) * (b - a) / (stop - at)];
+        end = stop - 1;
+        a = b;
     }
-    if (dp[n * (want + 1) + want] >= 1 << 29) {
-        for (int j = 0; j <= want; j++) starts[j] = (int)floor((double)j * n / want + 0.5);
-    } else {
-        int b = n;
-        for (int j = want; j > 0; j--) {
-            starts[j] = b;
-            b = from[b * (want + 1) + j];
-        }
-        starts[0] = 0;
-    }
-    free(dp);
-    free(from);
 }
 
 static void refit_glyph(int num, int den, uint8_t* px, int sw, int sh, const uint8_t* src, int pw, int ph, int gx, int gy, int gw, int gh, int cx, int cy, int cw, int ch, int ox, int oy) {
@@ -610,23 +587,11 @@ static void refit_glyph(int num, int den, uint8_t* px, int sw, int sh, const uin
             if (q[3] >= 128) g[(size_t)y * gw + x] = 0xFF000000u | q[0] | ((uint32_t)q[1] << 8) | ((uint32_t)q[2] << 16);
         }
     }
-    int* cols = xmalloc(sizeof(int) * (size_t)(ow + 1));
-    group_lines(g, gw, gh, ow, 1, cols);
     uint32_t* h = xcalloc((size_t)ow * gh, 4);
-    for (int y = 0; y < gh; y++) {
-        for (int x = 0; x < ow; x++) {
-            for (int i = cols[x]; i < cols[x + 1]; i++) {
-                uint32_t v = g[(size_t)y * gw + i];
-                if (v) {
-                    h[(size_t)y * ow + x] = v;
-                    break;
-                }
-            }
-        }
-    }
+    int stroke = stroke_width(g, gw, gh);
+    for (int y = 0; y < gh; y++) thin_row(g + (size_t)y * gw, gw, h + (size_t)y * ow, ow, num, den, stroke);
     uint32_t* m = xcalloc((size_t)ow * oh, 4);
-    squeeze_runs(h, ow, gh, m, ow, oh, 1, num, den);
-    free(cols);
+    squeeze_columns(h, ow, gh, m, oh, num, den);
     for (int y = 0; y < ch && cy + y < oh; y++) {
         for (int x = 0; x < cw && cx + x < ow; x++) {
             int tx = ox + x, ty = oy + y;
@@ -746,6 +711,12 @@ static void mark_fine_fonts(const Win* w, Atlas* a) {
     free(fonts);
 }
 
+static void mark_fine_sprites(Atlas* a) {
+    for (int r = 0; r < a->nregions; r++) {
+        if (a->regions[r].w <= NDS_FINE_SIDE && a->regions[r].h <= NDS_FINE_SIDE) a->regions[r].fine = 1;
+    }
+}
+
 static void page_job(void* ctx, int page) {
     Job* j = ctx;
     const Win* w = j->w;
@@ -835,7 +806,10 @@ int atlas_build(const Win* w, double scale, Atlas* a, int jobs) {
         }
         a->item_region[i] = r;
     }
-    if (g_target->layout == TEX_NDS && a->num * 2 <= a->den) mark_fine_fonts(w, a);
+    if (g_target->layout == TEX_NDS && a->num * 2 <= a->den) {
+        mark_fine_fonts(w, a);
+        mark_fine_sprites(a);
+    }
     int gutter = scale < 1 ? (a->den > 2 ? a->den : 2) : 1;
     int align = scale < 1 ? a->den : 1;
     for (int page = 0; page < w->npages; page++) {
