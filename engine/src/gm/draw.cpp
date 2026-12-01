@@ -1440,6 +1440,15 @@ void draw_text(double x, double y, const std::string& s, double sep, double w, d
     const SpriteFont* sf = sprite_font(f);
     const TexItem* t = item(f->tex);
     if (!t && !sf) return;
+    if (profile::SCALE < 0.5f) {
+        constexpr double MIN_LINE_PX = 8.0;
+        double px = line_height(f) * std::fabs(ys) * std::fabs(g_xf.sy);
+        if (px > 0 && px < MIN_LINE_PX) {
+            double k = std::ceil(MIN_LINE_PX / px);
+            xs *= k;
+            ys *= k;
+        }
+    }
     auto lines = split_lines(s, w, f);
     double lh = sep < 0 ? line_height(f) : sep;
     double total_h = lh * (double)lines.size();
@@ -2323,8 +2332,9 @@ static void draw_port_credit() {
     if (R->room < 0 || R->room >= (int)g_game->rooms.size()) return;
     const std::string& room = g_game->rooms[R->room].name;
     if (std::none_of(std::begin(rooms), std::end(rooms), [&](const char* name) { return room == name; })) return;
-    const char* face = g_game->gms2() ? "fnt_mainbig" : "fnt_maintext";
-    double size = g_game->gms2() ? 1 : 2;
+    bool small = profile::SCALE < 0.5f;
+    const char* face = g_game->gms2() ? (small ? "fnt_main" : "fnt_mainbig") : "fnt_maintext";
+    double size = g_game->gms2() && !small ? 1 : 2;
     int font = -1;
     for (size_t i = 0; i < g_game->fonts.size(); i++) {
         if (g_game->fonts[i].name == face) font = (int)i;
