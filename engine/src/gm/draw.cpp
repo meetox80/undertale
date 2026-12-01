@@ -1334,11 +1334,11 @@ static double line_height(const Font* f) {
     if (g_game->gms2()) {
         if (f->line_height > 0) return f->line_height * f->sy;
         int h = 0;
-        for (const Glyph& g : f->glyphs) h = std::max(h, (int)g.h);
+        for (const Glyph& g : f->glyph_list()) h = std::max(h, (int)g.h);
         return h * f->sy;
     }
     const Glyph* g = f->find('M');
-    if (!g && !f->glyphs.empty()) g = &f->glyphs[0];
+    if (!g && !f->glyph_list().empty()) g = &f->glyph_list()[0];
     return g ? g->h * f->sy : 12;
 }
 

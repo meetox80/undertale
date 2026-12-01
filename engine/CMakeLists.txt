@@ -195,7 +195,7 @@ elseif(XENON)
 elseif(NINTENDO_DS)
   file(GLOB PLATFORM_SRC CONFIGURE_DEPENDS src/platform/nds/*.cpp src/platform/common/*.cpp)
   add_executable(undertale ${ENGINE_SRC} ${PLATFORM_SRC})
-  target_compile_options(undertale PRIVATE -Os -mthumb -fno-strict-aliasing -Wall -Wno-unused-function -fexceptions
+  target_compile_options(undertale PRIVATE -Os -mthumb -ffunction-sections -fdata-sections -fno-strict-aliasing -Wall -Wno-unused-function -fexceptions
     "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include ${CMAKE_SOURCE_DIR}/src/platform/nds/types_compat.h>")
   set_source_files_properties(src/gm/vm.cpp src/gm/value.cpp src/gm/vars.cpp PROPERTIES COMPILE_OPTIONS "-O2;-marm")
   set_source_files_properties(src/main.cpp PROPERTIES COMPILE_DEFINITIONS "main=engine_main")

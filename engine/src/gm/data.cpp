@@ -73,7 +73,7 @@ struct Loader {
     Game& g;
     std::unordered_map<uint32_t, std::pair<int64_t, uint32_t>> dir;
     Chunk strg;
-    std::unordered_map<uint32_t, int> items;
+    std::vector<std::pair<uint32_t, int>> items;
 
     explicit Loader(Game& game) : g(game) {}
 
@@ -110,8 +110,8 @@ struct Loader {
     }
 
     int item(uint32_t p) {
-        auto it = items.find(p);
-        return it == items.end() ? -1 : it->second;
+        auto it = std::lower_bound(items.begin(), items.end(), p, [](const std::pair<uint32_t, int>& a, uint32_t v) { return a.first < v; });
+        return it == items.end() || it->first != p ? -1 : it->second;
     }
 };
 
@@ -128,7 +128,42 @@ bool read_range(Game& g, int64_t at, void* dst, size_t size) {
     return true;
 }
 
+const std::vector<Glyph>& Font::glyph_list() const {
+    if (glyphs_loaded) return glyphs;
+    glyphs_loaded = true;
+    uint8_t head[4];
+    if (!source || !read_range(*source, glyph_at, head, 4)) return glyphs;
+    uint32_t n = bytes::le32(head);
+    if (!n) return glyphs;
+    std::vector<uint8_t> ptrs((size_t)n * 4);
+    if (!read_range(*source, glyph_at + 4, ptrs.data(), ptrs.size())) return glyphs;
+    uint32_t lo = UINT32_MAX, hi = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t p = bytes::le32(&ptrs[(size_t)i * 4]);
+        lo = std::min(lo, p);
+        hi = std::max(hi, p);
+    }
+    std::vector<uint8_t> block((size_t)(hi - lo) + 14);
+    if (!read_range(*source, lo, block.data(), block.size())) return glyphs;
+    glyphs.reserve(n);
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t* q = &block[bytes::le32(&ptrs[(size_t)i * 4]) - lo];
+        Glyph gl;
+        gl.ch = (uint16_t)(q[0] | (q[1] << 8));
+        gl.x = (uint16_t)(q[2] | (q[3] << 8));
+        gl.y = (uint16_t)(q[4] | (q[5] << 8));
+        gl.w = (uint16_t)(q[6] | (q[7] << 8));
+        gl.h = (uint16_t)(q[8] | (q[9] << 8));
+        gl.shift = (int16_t)(q[10] | (q[11] << 8));
+        gl.offset = (int16_t)(q[12] | (q[13] << 8));
+        glyphs.push_back(gl);
+    }
+    std::sort(glyphs.begin(), glyphs.end(), [](const Glyph& a, const Glyph& b) { return a.ch < b.ch; });
+    return glyphs;
+}
+
 const Glyph* Font::find(uint32_t ch) const {
+    glyph_list();
     auto it = std::lower_bound(glyphs.begin(), glyphs.end(), ch, [](const Glyph& a, uint32_t c) { return a.ch < c; });
     if (it == glyphs.end() || it->ch != ch) return nullptr;
     return &*it;
@@ -157,7 +192,10 @@ static void load_gen8(Loader& L, Chunk& c) {
 }
 
 static void load_tpag(Loader& L, Chunk& c) {
-    for (uint32_t p : c.list(c.base)) {
+    std::vector<uint32_t> ptrs = c.list(c.base);
+    L.g.items.reserve(L.g.items.size() + ptrs.size());
+    L.items.reserve(L.items.size() + ptrs.size());
+    for (uint32_t p : ptrs) {
         TexItem t;
         t.sx = c.u16(p);
         t.sy = c.u16(p + 2);
@@ -170,13 +208,16 @@ static void load_tpag(Loader& L, Chunk& c) {
         t.bw = c.u16(p + 16);
         t.bh = c.u16(p + 18);
         t.page = c.i16(p + 20);
-        L.items[p] = (int)L.g.items.size();
+        L.items.push_back({p, (int)L.g.items.size()});
         L.g.items.push_back(t);
     }
+    std::sort(L.items.begin(), L.items.end());
 }
 
 static void load_sprt(Loader& L, Chunk& c) {
-    for (uint32_t p : c.list(c.base)) {
+    std::vector<uint32_t> ptrs = c.list(c.base);
+    L.g.sprites.reserve(L.g.sprites.size() + ptrs.size());
+    for (uint32_t p : ptrs) {
         Sprite s;
         s.name = L.str(c.u32(p));
         s.w = c.i32(p + 4);
@@ -202,7 +243,9 @@ static void load_sprt(Loader& L, Chunk& c) {
                 if (version >= 3) q += 4;
             }
         }
-        for (uint32_t t : c.list(q)) s.frames.push_back(L.item(t));
+        std::vector<uint32_t> frames = c.list(q);
+        s.frames.reserve(frames.size());
+        for (uint32_t t : frames) s.frames.push_back(L.item(t));
         q += 4 + (int64_t)s.frames.size() * 4;
         s.mask_count = (int)c.u32(q);
         s.mask_w = s.w;
@@ -269,10 +312,12 @@ static int64_t glyph_list(Chunk& c, int64_t p) {
         uint32_t n = c.u32(q);
         if (!n || n > 0xFFFF || !c.has(q + 4, (size_t)n * 4)) continue;
         int64_t at = q + 4 + (int64_t)n * 4;
-        bool ok = true;
+        if (c.u32(q + 4) != (uint32_t)at) continue;
+        std::vector<uint32_t> ptrs = c.list(q);
+        bool ok = ptrs.size() == n;
         for (uint32_t i = 0; i < n && ok; i++) {
-            if (c.u32(q + 4 + i * 4) != (uint32_t)at) ok = false;
-            at += 16 + (int64_t)c.u16(at + 14) * 4;
+            if (ptrs[i] != (uint32_t)at) ok = false;
+            else at += 16 + (int64_t)c.u16(at + 14) * 4;
         }
         if (ok) return q;
     }
@@ -303,24 +348,18 @@ static void load_font(Loader& L, Chunk& c) {
         if (q >= p + 44) f.ascender_offset = c.i32(p + 40);
         if (q >= p + 48) f.ascender = c.i32(p + 44);
         if (q >= p + 56) f.line_height = c.i32(p + 52);
-        for (uint32_t gp : c.list(q)) {
-            Glyph gl;
-            gl.ch = c.u16(gp);
-            gl.x = c.u16(gp + 2);
-            gl.y = c.u16(gp + 4);
-            gl.w = c.u16(gp + 6);
-            gl.h = c.u16(gp + 8);
-            gl.shift = c.i16(gp + 10);
-            gl.offset = c.i16(gp + 12);
-            f.glyphs.push_back(gl);
-        }
-        std::sort(f.glyphs.begin(), f.glyphs.end(), [](const Glyph& a, const Glyph& b) { return a.ch < b.ch; });
+        f.source = &L.g;
+        f.glyph_at = q;
+        f.glyphs_loaded = false;
         L.g.fonts.push_back(std::move(f));
     }
 }
 
 static void load_objt(Loader& L, Chunk& c) {
-    for (uint32_t p : c.list(c.base)) {
+    std::vector<uint32_t> ptrs = c.list(c.base);
+    L.g.objects.reserve(L.g.objects.size() + ptrs.size());
+    std::vector<Event> events;
+    for (uint32_t p : ptrs) {
         Object o;
         o.name = L.str(c.u32(p));
         o.sprite = c.i32(p + 4);
@@ -341,17 +380,25 @@ static void load_objt(Loader& L, Chunk& c) {
         uint32_t verts = c.u32(q + 32);
         q += 48 + (int64_t)verts * 8;
         std::vector<uint32_t> types = c.list(q);
-        for (size_t t = 0; t < types.size() && t < EV_COUNT; t++) {
-            for (uint32_t ep : c.list(types[t])) {
-                Event e;
-                e.subtype = (int)c.u32(ep);
-                e.code = -1;
-                for (uint32_t ap : c.list(ep + 4)) {
-                    int code = c.i32(ap + 32);
-                    if (code >= 0 && e.code < 0) e.code = code;
+        events.clear();
+        for (size_t t = 0; t < EV_COUNT; t++) {
+            if (t < types.size()) {
+                for (uint32_t ep : c.list(types[t])) {
+                    Event e;
+                    e.subtype = (int)c.u32(ep);
+                    e.code = -1;
+                    for (uint32_t ap : c.list(ep + 4)) {
+                        int code = c.i32(ap + 32);
+                        if (code >= 0 && e.code < 0) e.code = code;
+                    }
+                    events.push_back(e);
                 }
-                o.events[t].push_back(e);
             }
+            o.event_end[t] = (uint16_t)events.size();
+        }
+        if (!events.empty()) {
+            o.event_list.reset(new Event[events.size()]);
+            std::copy(events.begin(), events.end(), o.event_list.get());
         }
         L.g.objects.push_back(std::move(o));
     }
@@ -359,6 +406,7 @@ static void load_objt(Loader& L, Chunk& c) {
 
 static void load_room_list(Loader& L, Chunk& c) {
     std::vector<uint32_t> ptrs = c.list(c.base);
+    L.g.rooms.reserve(L.g.rooms.size() + ptrs.size());
     for (size_t i = 0; i < ptrs.size(); i++) {
         uint32_t p = ptrs[i];
         Room r;
@@ -385,7 +433,9 @@ static void load_room_list(Loader& L, Chunk& c) {
 }
 
 static void load_sond(Loader& L, Chunk& c) {
-    for (uint32_t p : c.list(c.base)) {
+    std::vector<uint32_t> ptrs = c.list(c.base);
+    L.g.sounds.reserve(L.g.sounds.size() + ptrs.size());
+    for (uint32_t p : ptrs) {
         Sound s;
         s.name = L.str(c.u32(p));
         s.flags = c.u32(p + 4);
@@ -543,24 +593,43 @@ static void load_pspl(Loader& L, Chunk& c) {
 
 static void load_code(Loader& L, Chunk& c) {
     std::vector<uint32_t> ptrs = c.list(c.base);
-    std::unordered_map<uint32_t, int> roots;
+    size_t first = L.g.codes.size();
+    size_t chars = L.g.code_names.size();
+    for (uint32_t p : ptrs) {
+        uint32_t s = c.u32(p);
+        chars += (s && L.strg.has(s - 4, 4) ? L.strg.u32(s - 4) : 0) + 1;
+    }
+    std::vector<uint32_t> name_at;
+    name_at.reserve(ptrs.size());
+    L.g.code_names.reserve(chars);
+    L.g.codes.reserve(first + ptrs.size());
     for (uint32_t p : ptrs) {
         Code k;
-        k.name = L.str(c.u32(p));
+        std::string name = L.str(c.u32(p));
+        name_at.push_back((uint32_t)L.g.code_names.size());
+        L.g.code_names.insert(L.g.code_names.end(), name.begin(), name.end());
+        L.g.code_names.push_back(0);
         k.len = c.u32(p + 4);
         k.locals = c.u16(p + 8);
         k.args = c.u16(p + 10) & 0x7FFF;
         int64_t rel = c.i32(p + 12);
         k.at = (uint32_t)(p + 12 + rel - c.base);
         k.start = c.u32(p + 16);
-        auto it = roots.find(k.at);
-        if (it == roots.end() || (L.g.codes[it->second].len == 0 && k.len > 0)) {
-            k.root = (int)L.g.codes.size();
-            roots[k.at] = k.root;
-        } else {
-            k.root = it->second;
+        L.g.codes.push_back(k);
+    }
+    for (size_t i = 0; i < name_at.size(); i++) L.g.codes[first + i].name = L.g.code_names.data() + name_at[i];
+    std::vector<uint32_t> order(ptrs.size());
+    for (size_t i = 0; i < order.size(); i++) order[i] = (uint32_t)(first + i);
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return L.g.codes[a].at < L.g.codes[b].at; });
+    for (size_t i = 0; i < order.size();) {
+        size_t j = i;
+        int cur = -1;
+        for (; j < order.size() && L.g.codes[order[j]].at == L.g.codes[order[i]].at; j++) {
+            Code& k = L.g.codes[order[j]];
+            if (cur < 0 || (L.g.codes[cur].len == 0 && k.len > 0)) cur = (int)order[j];
+            k.root = cur;
         }
-        L.g.codes.push_back(std::move(k));
+        i = j;
     }
     L.g.code_base = c.base;
     L.g.code_blob.swap(c.d);
@@ -625,7 +694,7 @@ bool load_game(Game& g, const std::string& dir, const std::string& file, bool as
     if (L.chunk("TPAG", c)) load_tpag(L, c);
     if (L.chunk("SPRT", c)) load_sprt(L, c);
     if (L.chunk("BGND", c)) load_bgnd(L, c);
-    if (L.chunk("FONT", c, true)) load_font(L, c);
+    if (L.chunk("FONT", c)) load_font(L, c);
     for (int kind = 0; kind < 2; kind++) {
         if (!L.chunk(kind ? "PSPR" : "PFNT", c, true)) continue;
         uint32_t n = c.u32(c.base);
@@ -722,10 +791,11 @@ bool load_room(Game& g, Room& r) {
         return c.list(p);
     };
     int64_t p = r.at;
+    r.layout.reset(new RoomLayout());
     std::vector<uint32_t> bgs = list(c.u32(p + 40));
     for (size_t i = 0; i < bgs.size() && i < 8; i++) {
         int64_t q = bgs[i];
-        RoomBackground& b = r.bgs[i];
+        RoomBackground& b = r.layout->bgs[i];
         b.enabled = c.u32(q) != 0;
         b.foreground = c.u32(q + 4) != 0;
         b.bg = c.i32(q + 8);
@@ -740,7 +810,7 @@ bool load_room(Game& g, Room& r) {
     std::vector<uint32_t> views = list(c.u32(p + 44));
     for (size_t i = 0; i < views.size() && i < 8; i++) {
         int64_t q = views[i];
-        RoomView& v = r.views[i];
+        RoomView& v = r.layout->views[i];
         v.enabled = c.u32(q) != 0;
         v.x = c.i32(q + 4);
         v.y = c.i32(q + 8);
@@ -877,6 +947,7 @@ void unload_room(Room& r) {
     r.tiles.shrink_to_fit();
     r.layers.clear();
     r.layers.shrink_to_fit();
+    r.layout.reset();
     r.loaded = false;
 }
 

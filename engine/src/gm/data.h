@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -65,6 +66,8 @@ struct Background {
     std::vector<uint32_t> tile_ids;
 };
 
+struct Game;
+
 struct Glyph {
     uint16_t ch;
     uint16_t x, y, w, h;
@@ -82,8 +85,12 @@ struct Font {
     int ascender_offset = 0;
     int ascender = 0;
     int line_height = 0;
-    std::vector<Glyph> glyphs;
+    Game* source = nullptr;
+    int64_t glyph_at = 0;
+    mutable bool glyphs_loaded = true;
+    mutable std::vector<Glyph> glyphs;
     const Glyph* find(uint32_t ch) const;
+    const std::vector<Glyph>& glyph_list() const;
 };
 
 struct Sound {
@@ -118,6 +125,15 @@ struct Event {
     int code;
 };
 
+struct EventSpan {
+    const Event* first;
+    const Event* last;
+    const Event* begin() const { return first; }
+    const Event* end() const { return last; }
+    size_t size() const { return (size_t)(last - first); }
+    bool empty() const { return first == last; }
+};
+
 struct Object {
     std::string name;
     int sprite = -1;
@@ -127,7 +143,12 @@ struct Object {
     int parent = -1;
     int mask = -1;
     bool managed = true;
-    std::vector<Event> events[EV_COUNT];
+    std::unique_ptr<Event[]> event_list;
+    uint16_t event_end[EV_COUNT] = {};
+    EventSpan events(int type) const {
+        const Event* b = event_list.get();
+        return {b + (type ? event_end[type - 1] : 0), b + event_end[type]};
+    }
 };
 
 struct RoomBackground {
@@ -145,6 +166,11 @@ struct RoomView {
     int px = 0, py = 0, pw = 0, ph = 0;
     int hborder = 0, vborder = 0, hspeed = 0, vspeed = 0;
     int object = -1;
+};
+
+struct RoomLayout {
+    RoomBackground bgs[8];
+    RoomView views[8];
 };
 
 struct RoomInstance {
@@ -210,15 +236,14 @@ struct Room {
     int64_t at = 0;
     int64_t end = 0;
     bool loaded = false;
-    RoomBackground bgs[8];
-    RoomView views[8];
+    std::unique_ptr<RoomLayout> layout;
     std::vector<RoomInstance> insts;
     std::vector<RoomTile> tiles;
     std::vector<RoomLayer> layers;
 };
 
 struct Code {
-    std::string name;
+    const char* name = "";
     uint32_t at = 0;
     uint32_t start = 0;
     uint32_t len = 0;
@@ -318,6 +343,7 @@ struct Game {
     int last_obj = 0;
     float fps = 30;
     std::vector<Code> codes;
+    std::vector<char> code_names;
     std::vector<uint8_t> code_blob;
     StringTable strings;
     int64_t code_base = 0;

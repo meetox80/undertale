@@ -1,6 +1,7 @@
 #include "bottom_ui.h"
 
 #include <algorithm>
+#include <cstring>
 #include <cmath>
 #include <string>
 #include <unordered_map>
@@ -94,7 +95,7 @@ void refresh_ids() {
         if (g.objects[i].name == "obj_darkcontroller") g_ids.darkctl = (int)i;
     }
     for (size_t c = 0; c < g.codes.size(); c++) {
-        if (g.codes[c].name == "gml_Script_scr_84_get_lang_string") g_ids.lang_script = (int)c;
+        if (std::strcmp(g.codes[c].name, "gml_Script_scr_84_get_lang_string") == 0) g_ids.lang_script = (int)c;
     }
     g_ids.font_big = find_font(g, "fnt_mainbig");
     g_ids.font_main = find_font(g, "fnt_main");

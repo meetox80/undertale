@@ -39,7 +39,7 @@ static void replace_string(Game& g, int index, const std::string& text) { g.stri
 
 static int find_code(const Game& g, const char* name) {
     for (size_t i = 0; i < g.codes.size(); i++) {
-        if (g.codes[i].name == name) return (int)i;
+        if (std::strcmp(g.codes[i].name, name) == 0) return (int)i;
     }
     return -1;
 }

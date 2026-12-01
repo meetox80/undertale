@@ -2,9 +2,8 @@
 
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
+#include <cctype>
 #include <set>
-#include <sstream>
 #include <utility>
 
 namespace testing {
@@ -31,11 +30,33 @@ static std::vector<std::pair<uint64_t, std::string>> g_calls;
 static size_t g_call_next = 0;
 static uint64_t g_shot_every = 0;
 
+static std::vector<std::string> split(const std::string& s, char sep) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    for (size_t i = 0; i <= s.size(); i++) {
+        if (i == s.size() || s[i] == sep) {
+            out.push_back(s.substr(start, i - start));
+            start = i + 1;
+        }
+    }
+    return out;
+}
+
+static std::vector<std::string> words(const std::string& s) {
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && std::isspace((unsigned char)s[i])) i++;
+        size_t start = i;
+        while (i < s.size() && !std::isspace((unsigned char)s[i])) i++;
+        if (i > start) out.push_back(s.substr(start, i - start));
+    }
+    return out;
+}
+
 static uint32_t parse_buttons(const std::string& s) {
     uint32_t m = 0;
-    std::stringstream ss(s);
-    std::string tok;
-    while (std::getline(ss, tok, '+')) {
+    for (const std::string& tok : split(s, '+')) {
         if (tok == "up") m |= BTN_UP;
         else if (tok == "down") m |= BTN_DOWN;
         else if (tok == "left") m |= BTN_LEFT;
@@ -76,46 +97,45 @@ void parse_args(plat::Options& opt, const std::vector<std::string>& args) {
 
 void setup(const plat::Options& opt) {
     if (!opt.input_script.empty()) {
-        std::ifstream in(opt.input_script);
-        std::string line;
+        std::string text;
+        if (FILE* f = std::fopen(opt.input_script.c_str(), "rb")) {
+            char buf[4096];
+            size_t n;
+            while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
+            std::fclose(f);
+        }
         uint64_t at = 0;
-        while (std::getline(in, line)) {
-            std::stringstream ls(line);
-            std::string word;
-            if (!(ls >> word) || word[0] == '#') continue;
+        for (const std::string& line : split(text, '\n')) {
+            std::vector<std::string> w = words(line);
+            if (w.empty() || w[0][0] == '#') continue;
+            const std::string& word = w[0];
+            auto num = [&](size_t k, int fallback) { return k < w.size() ? std::atoi(w[k].c_str()) : fallback; };
+            auto arg = [&](size_t k) { return k < w.size() ? w[k] : std::string(); };
             if (word == "wait") {
-                int n = 0;
-                ls >> n;
-                at += n;
+                at += num(1, 0);
             } else if (word == "exit") {
                 g_exit_at = at;
             } else if (word == "room") {
-                std::string name;
-                ls >> name;
-                g_rooms.push_back({at, name});
+                g_rooms.push_back({at, arg(1)});
             } else if (word == "call") {
-                std::string name;
-                ls >> name;
-                g_calls.push_back({at, name});
+                g_calls.push_back({at, arg(1)});
             } else if (word == "tap") {
                 Tap t;
                 t.frame = at;
-                ls >> t.x >> t.y;
+                t.x = num(1, 0);
+                t.y = num(2, 0);
                 g_taps.push_back(t);
                 at += 6;
             } else if (word == "shot") {
                 g_shots.insert(at);
             } else {
-                int hold = 2, gap = 2;
-                ls >> hold >> gap;
+                int hold = num(1, 2), gap = num(2, 2);
                 g_script.push_back({at, parse_buttons(word), hold});
                 at += hold + gap;
             }
         }
     }
-    std::stringstream ss(opt.shot_frames);
-    std::string tok;
-    while (std::getline(ss, tok, ',')) {
+    for (const std::string& tok : split(opt.shot_frames, ',')) {
         if (tok.empty()) continue;
         if (tok[0] == '/') g_shot_every = std::strtoull(tok.c_str() + 1, nullptr, 10);
         else g_shots.insert(std::strtoull(tok.c_str(), nullptr, 10));

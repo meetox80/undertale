@@ -807,7 +807,7 @@ std::string current_location() {
     if (w.first < 0 || w.first >= (int)g_game->codes.size()) return "";
     char buf[32];
     std::snprintf(buf, sizeof buf, "+%x", (unsigned)w.second);
-    return g_game->codes[w.first].name + buf;
+    return std::string(g_game->codes[w.first].name) + buf;
 }
 
 static Instance* target_of(Frame& f, int inst) {
@@ -1228,11 +1228,11 @@ static int code_of_fn(int fn) {
 Value run_code(int code, Instance* self, Instance* other, Value* args, int argc) {
     if (code < 0 || code >= (int)g_game->codes.size()) return Value();
     if (g_depth > 400) {
-        plat::log("recursion too deep in %s", g_game->codes[code].name.c_str());
+        plat::log("recursion too deep in %s", g_game->codes[code].name);
         return Value();
     }
     const Code& c = g_game->codes[code];
-    crumb::Code running(c.name.c_str());
+    crumb::Code running(c.name);
 #if defined(PORT_DEV)
     struct SlowScript {
         const Code& c;
@@ -1241,16 +1241,16 @@ Value run_code(int code, Instance* self, Instance* other, Value* args, int argc)
         ~SlowScript() {
             if (!outer) return;
             uint64_t us = plat::time_us() - start;
-            if (us >= 30000) plat::log("slow script: %s took %llu ms", c.name.c_str(), (unsigned long long)(us / 1000));
+            if (us >= 30000) plat::log("slow script: %s took %llu ms", c.name, (unsigned long long)(us / 1000));
         }
     } slow_script{c, g_depth == 0 ? plat::time_us() : 0, g_depth == 0};
 #endif
-    if (plat::options().trace) log_once("run " + c.name);
+    if (plat::options().trace) log_once(std::string("run ") + c.name);
     const Code& root = g_game->codes[c.root >= 0 ? c.root : code];
 #if defined(__NDS__)
     PagedRoot* paged = g_game->code_blob.empty() ? pager_fetch(c.root >= 0 ? c.root : code) : nullptr;
     if (g_game->code_blob.empty() && !paged) {
-        plat::log("can't read bytecode for %s", c.name.c_str());
+        plat::log("can't read bytecode for %s", c.name);
         return Value();
     }
     PagePin pin(paged);

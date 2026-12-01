@@ -1,4 +1,4 @@
-#include <sstream>
+#include <cctype>
 
 #include "natives.h"
 #include "runtime.h"
@@ -9,9 +9,13 @@ std::vector<std::string> g_params;
 
 void set_params(const std::string& line) {
     g_params.clear();
-    std::istringstream in(line);
-    std::string word;
-    while (in >> word) g_params.push_back(word);
+    size_t i = 0;
+    while (i < line.size()) {
+        while (i < line.size() && std::isspace((unsigned char)line[i])) i++;
+        size_t start = i;
+        while (i < line.size() && !std::isspace((unsigned char)line[i])) i++;
+        if (i > start) g_params.push_back(line.substr(start, i - start));
+    }
 }
 
 static Value v_game_change(Frame&, Value* a, int n) {

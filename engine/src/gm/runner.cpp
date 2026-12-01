@@ -23,9 +23,9 @@ extern int g_async_load;
 Runner* R = nullptr;
 
 struct EventRef {
-    int sub;
-    int code;
-    int owner;
+    int32_t sub;
+    int16_t code;
+    int16_t owner;
 };
 
 struct Context {
@@ -34,7 +34,32 @@ struct Context {
     int sub;
 };
 
-static std::vector<std::vector<EventRef>> g_events[EV_COUNT];
+struct RefSpan {
+    const EventRef* first;
+    const EventRef* last;
+    const EventRef* begin() const { return first; }
+    const EventRef* end() const { return last; }
+    bool empty() const { return first == last; }
+};
+
+static std::vector<EventRef> g_refs;
+static std::vector<uint32_t> g_ref_slots;
+static std::vector<uint32_t> g_ref_base;
+static std::vector<uint16_t> g_ref_mask;
+static size_t g_ref_objects = 0;
+static constexpr uint32_t REF_COUNT_BITS = 10;
+
+static uint32_t ref_slot(int type, int object) {
+    uint32_t mask = g_ref_mask[object];
+    if (!((mask >> type) & 1)) return 0;
+    return g_ref_slots[g_ref_base[object] + (uint32_t)__builtin_popcount(mask & ((1u << type) - 1))];
+}
+
+static RefSpan refs(int type, int object) {
+    uint32_t slot = ref_slot(type, object);
+    const EventRef* b = g_refs.data() + (slot >> REF_COUNT_BITS);
+    return {b, b + (slot & ((1u << REF_COUNT_BITS) - 1))};
+}
 static std::map<int, std::vector<int>> g_dispatch;
 static std::vector<Context> g_context;
 static bool g_first_room = true;
@@ -43,8 +68,9 @@ static bool g_pad_announced = false;
 
 static void build_events(Game& g) {
     size_t n = g.objects.size();
-    for (int t = 0; t < EV_COUNT; t++) g_events[t].assign(n, {});
+    if (g.codes.size() > 32767 || n > 32767) plat::log("events: %u codes and %u objects exceed the event table range", (unsigned)g.codes.size(), (unsigned)n);
     std::vector<int> order;
+    order.reserve(n);
     std::vector<char> done(n, 0);
     std::vector<int> stack;
     for (size_t o = 0; o < n; o++) {
@@ -56,24 +82,65 @@ static void build_events(Game& g) {
             if (stack.size() > n) break;
         }
         for (auto it = stack.rbegin(); it != stack.rend(); ++it) {
-            int obj = *it;
-            if (done[obj]) continue;
-            done[obj] = 1;
-            int parent = g.objects[obj].parent;
-            for (int t = 0; t < EV_COUNT; t++) {
-                std::vector<EventRef> list;
-                if (parent >= 0 && parent < (int)n) list = g_events[t][parent];
-                for (const Event& e : g.objects[obj].events[t]) {
-                    auto pos = std::find_if(list.begin(), list.end(), [&](const EventRef& r) { return r.sub == e.subtype; });
-                    EventRef r{e.subtype, e.code, obj};
-                    if (pos != list.end()) *pos = r;
-                    else list.push_back(r);
-                }
-                std::sort(list.begin(), list.end(), [](const EventRef& a, const EventRef& b) { return a.sub < b.sub; });
-                g_events[t][obj] = std::move(list);
-            }
+            if (done[*it]) continue;
+            done[*it] = 1;
+            order.push_back(*it);
         }
     }
+    std::vector<char>().swap(done);
+    g_ref_mask.assign(n, 0);
+    g_ref_base.assign(n, 0);
+    g_ref_objects = n;
+    size_t total = 0;
+    for (int obj : order) {
+        const Object& self = g.objects[obj];
+        int parent = self.parent;
+        uint32_t mask = parent >= 0 && parent < (int)n ? g_ref_mask[parent] : 0;
+        for (int t = 0; t < EV_COUNT; t++) {
+            if (!self.events(t).empty()) mask |= 1u << t;
+        }
+        g_ref_mask[obj] = (uint16_t)mask;
+        g_ref_base[obj] = (uint32_t)total;
+        total += (size_t)__builtin_popcount(mask);
+    }
+    g_ref_slots.assign(total, 0);
+    g_refs.clear();
+    std::vector<EventRef> list;
+    for (int obj : order) {
+        const Object& self = g.objects[obj];
+        int parent = self.parent;
+        bool has_parent = parent >= 0 && parent < (int)n;
+        uint32_t mask = g_ref_mask[obj];
+        uint32_t slot_at = g_ref_base[obj];
+        for (int t = 0; t < EV_COUNT; t++) {
+            if (!((mask >> t) & 1)) continue;
+            uint32_t& slot = g_ref_slots[slot_at++];
+            EventSpan own = self.events(t);
+            if (own.empty()) {
+                slot = has_parent ? ref_slot(t, parent) : 0;
+                continue;
+            }
+            list.clear();
+            if (has_parent) {
+                RefSpan inherited = refs(t, parent);
+                list.assign(inherited.begin(), inherited.end());
+            }
+            for (const Event& e : own) {
+                auto pos = std::find_if(list.begin(), list.end(), [&](const EventRef& r) { return r.sub == e.subtype; });
+                EventRef r{e.subtype, (int16_t)e.code, (int16_t)obj};
+                if (pos != list.end()) *pos = r;
+                else list.push_back(r);
+            }
+            std::sort(list.begin(), list.end(), [](const EventRef& a, const EventRef& b) { return a.sub < b.sub; });
+            if (list.size() >= (1u << REF_COUNT_BITS)) {
+                plat::log("events: object %d has %u events of type %d", obj, (unsigned)list.size(), t);
+                list.resize((1u << REF_COUNT_BITS) - 1);
+            }
+            slot = ((uint32_t)g_refs.size() << REF_COUNT_BITS) | (uint32_t)list.size();
+            g_refs.insert(g_refs.end(), list.begin(), list.end());
+        }
+    }
+    g_refs.shrink_to_fit();
     R->descendants.assign(n, {});
     for (size_t o = 0; o < n; o++) {
         int cur = (int)o;
@@ -86,8 +153,8 @@ static void build_events(Game& g) {
 }
 
 static const EventRef* lookup(int object, int type, int sub) {
-    if (object < 0 || object >= (int)g_events[type].size()) return nullptr;
-    const auto& list = g_events[type][object];
+    if (object < 0 || object >= (int)g_ref_objects) return nullptr;
+    RefSpan list = refs(type, object);
     auto it = std::lower_bound(list.begin(), list.end(), sub, [](const EventRef& r, int s) { return r.sub < s; });
     if (it == list.end() || it->sub != sub) return nullptr;
     return &*it;
@@ -103,7 +170,7 @@ static const std::vector<int>& dispatch_list(int type, int sub) {
     auto it = g_dispatch.find(key);
     if (it != g_dispatch.end()) return it->second;
     std::vector<int> list;
-    for (size_t o = 0; o < g_events[type].size(); o++) {
+    for (size_t o = 0; o < g_ref_objects; o++) {
         if (lookup((int)o, type, sub)) list.push_back((int)o);
     }
     return g_dispatch[key] = std::move(list);
@@ -450,7 +517,8 @@ static void collision_events() {
     for (Instance* a : snap) {
         if (a->dead || !a->active) continue;
         if (a->object < 0) continue;
-        const auto& list = g_events[EV_COLLISION][a->object];
+        if (a->object >= (int)g_ref_objects) continue;
+        RefSpan list = refs(EV_COLLISION, a->object);
         if (list.empty()) continue;
         for (const EventRef& e : list) {
             if (e.sub < 0 || e.sub >= (int)R->game->objects.size()) continue;
@@ -691,8 +759,10 @@ static void enter_room(int index) {
         }
         for (Camera& c : R->cameras) c.alive = false;
     }
+    static const RoomLayout no_layout;
+    const RoomLayout& layout = rm.layout ? *rm.layout : no_layout;
     for (int k = 0; k < 8; k++) {
-        const RoomBackground& b = rm.bgs[k];
+        const RoomBackground& b = layout.bgs[k];
         BackgroundState& s = R->bgs[k];
         s = BackgroundState();
         s.visible = b.enabled;
@@ -705,7 +775,7 @@ static void enter_room(int index) {
         s.hspeed = b.hspeed;
         s.vspeed = b.vspeed;
         s.stretch = b.stretch;
-        const RoomView& v = rm.views[k];
+        const RoomView& v = layout.views[k];
         ViewState& w = R->views[k];
         w = ViewState();
         w.visible = v.enabled;
@@ -872,7 +942,11 @@ void shutdown_game() {
     for (Camera& c : R->cameras) c.alive = false;
     draw_shutdown();
     run_reset_hooks();
-    for (int t = 0; t < EV_COUNT; t++) g_events[t].clear();
+    std::vector<EventRef>().swap(g_refs);
+    std::vector<uint32_t>().swap(g_ref_slots);
+    std::vector<uint32_t>().swap(g_ref_base);
+    std::vector<uint16_t>().swap(g_ref_mask);
+    g_ref_objects = 0;
     g_dispatch.clear();
     g_context.clear();
     g_last_room_id = FIRST_ID;
