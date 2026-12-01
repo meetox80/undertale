@@ -12,6 +12,20 @@ namespace gm {
 
 Game* g_game = nullptr;
 
+constexpr int64_t CACHE_BLOCK = 4096;
+constexpr int CACHE_BLOCKS = 16;
+
+struct LoadCache {
+    std::vector<uint8_t> data;
+    int64_t at[CACHE_BLOCKS];
+    uint32_t len[CACHE_BLOCKS] = {};
+    uint32_t used[CACHE_BLOCKS] = {};
+    uint32_t clock = 0;
+    fs::Stream* stream = nullptr;
+};
+
+static LoadCache* g_load_cache = nullptr;
+
 struct Chunk {
     Game* g = nullptr;
     int64_t base = 0;
@@ -24,9 +38,10 @@ struct Chunk {
     const uint8_t* at(int64_t p, size_t n) const {
         if (whole) return &d[(size_t)(p - base)];
         if (win_at < 0 || p < win_at || p + (int64_t)n > win_at + (int64_t)win.size()) {
-            int64_t start = p & ~(int64_t)4095;
+            int64_t start = p & ~(CACHE_BLOCK - 1);
             if (start < base) start = base;
-            int64_t end = std::min(base + len, std::max(start + 16384, p + (int64_t)n));
+            int64_t reach = g_load_cache ? CACHE_BLOCK : 4 * CACHE_BLOCK;
+            int64_t end = std::min(base + len, std::max(start + reach, p + (int64_t)n));
             win.resize((size_t)(end - start));
             if (!read_range(*g, start, win.data(), win.size())) {
                 win_at = -1;
@@ -118,14 +133,54 @@ struct Loader {
 static int64_t g_load_total = 0;
 static int64_t g_load_done = 0;
 
-bool read_range(Game& g, int64_t at, void* dst, size_t size) {
-    if (!g.stream || !fs::seek(g.stream, at)) return false;
-    if (fs::read(g.stream, dst, size) != size) return false;
-    if (g_load_total > 0) {
-        g_load_done += (int64_t)size;
-        plat::progress_set((float)((double)g_load_done / (double)g_load_total));
+static void count_read(size_t size) {
+    if (g_load_total <= 0) return;
+    g_load_done += (int64_t)size;
+    plat::progress_set((float)((double)g_load_done / (double)g_load_total));
+}
+
+static bool read_direct(Game& g, int64_t at, void* dst, size_t size) {
+    if (!fs::seek(g.stream, at) || fs::read(g.stream, dst, size) != size) return false;
+    count_read(size);
+    return true;
+}
+
+static bool read_cached(LoadCache& c, int64_t at, uint8_t* dst, size_t size) {
+    while (size > 0) {
+        int64_t block = at & ~(CACHE_BLOCK - 1);
+        int hit = -1, victim = 0;
+        for (int i = 0; i < CACHE_BLOCKS; i++) {
+            if (c.len[i] && c.at[i] == block) {
+                hit = i;
+                break;
+            }
+            if (c.used[i] < c.used[victim]) victim = i;
+        }
+        if (hit < 0) {
+            if (!fs::seek(c.stream, block)) return false;
+            size_t got = fs::read(c.stream, &c.data[(size_t)victim * CACHE_BLOCK], CACHE_BLOCK);
+            if (got == 0) return false;
+            c.at[victim] = block;
+            c.len[victim] = (uint32_t)got;
+            count_read(got);
+            hit = victim;
+        }
+        c.used[hit] = ++c.clock;
+        size_t off = (size_t)(at - block);
+        if (off >= c.len[hit]) return false;
+        size_t take = std::min(size, (size_t)c.len[hit] - off);
+        std::memcpy(dst, &c.data[(size_t)hit * CACHE_BLOCK + off], take);
+        dst += take;
+        at += (int64_t)take;
+        size -= take;
     }
     return true;
+}
+
+bool read_range(Game& g, int64_t at, void* dst, size_t size) {
+    if (!g.stream) return false;
+    if (g_load_cache && g_load_cache->stream == g.stream && size <= (size_t)(4 * CACHE_BLOCK)) return read_cached(*g_load_cache, at, (uint8_t*)dst, size);
+    return read_direct(g, at, dst, size);
 }
 
 const std::vector<Glyph>& Font::glyph_list() const {
@@ -676,6 +731,13 @@ bool load_game(Game& g, const std::string& dir, const std::string& file, bool as
         plat::log("can't open %s/%s", dir.c_str(), file.c_str());
         return false;
     }
+    LoadCache cache;
+    cache.data.resize((size_t)CACHE_BLOCK * CACHE_BLOCKS);
+    cache.stream = g.stream;
+    struct UseCache {
+        explicit UseCache(LoadCache& c) { g_load_cache = &c; }
+        ~UseCache() { g_load_cache = nullptr; }
+    } use_cache(cache);
     uint8_t h[8];
     if (!read_range(g, 0, h, 8) || std::memcmp(h, "FORM", 4) != 0) return false;
     Loader L(g);

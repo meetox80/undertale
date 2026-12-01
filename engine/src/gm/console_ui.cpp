@@ -33,8 +33,6 @@ static std::string upper(std::string s) {
     return s;
 }
 
-static int find_string(const Game& g, const char* text) { return g.strings.find(text); }
-
 static void replace_string(Game& g, int index, const std::string& text) { g.strings.replace(index, text); }
 
 static int find_code(const Game& g, const char* name) {
@@ -115,9 +113,11 @@ void apply_console_ui(Game& g) {
         {"[C / CTRL]", menu},
         {"[PRESS Z OR ENTER]", "[PRESS " + upper(n.confirm) + "]"},
     };
-    for (const auto& s : swaps) {
-        int index = find_string(g, s.first);
-        if (index >= 0) replace_string(g, index, s.second);
+    std::vector<std::string> wants;
+    for (const auto& s : swaps) wants.push_back(s.first);
+    std::vector<int> found = g.strings.find_all(wants);
+    for (size_t i = 0; i < found.size(); i++) {
+        if (found[i] >= 0) replace_string(g, found[i], swaps[i].second);
     }
     trim_instruction_lines(g);
 }

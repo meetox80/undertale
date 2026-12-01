@@ -113,6 +113,34 @@ int StringTable::find(const char* want) const {
     return -1;
 }
 
+std::vector<int> StringTable::find_all(const std::vector<std::string>& wants) const {
+    std::vector<int> out(wants.size(), -1);
+    if (!m_paged) {
+        for (size_t i = 0; i < wants.size(); i++) out[i] = find(wants[i].c_str());
+        return out;
+    }
+    constexpr uint32_t BATCH = 512;
+    std::vector<uint8_t> offsets(BATCH * 4);
+    std::string got;
+    size_t left = wants.size();
+    for (uint32_t first = 0; first < m_count && left > 0; first += BATCH) {
+        uint32_t n = std::min(BATCH, m_count - first);
+        if (!read(4 + (int64_t)first * 4, offsets.data(), (size_t)n * 4)) break;
+        for (uint32_t i = 0; i < n && left > 0; i++) {
+            int64_t off = (int64_t)bytes::le32(&offsets[(size_t)i * 4]) - m_base;
+            uint32_t len = u32(off);
+            for (size_t w = 0; w < wants.size(); w++) {
+                if (out[w] >= 0 || wants[w].size() != len) continue;
+                got = text(off + 4, len);
+                if (got != wants[w]) continue;
+                out[w] = (int)(first + i);
+                left--;
+            }
+        }
+    }
+    return out;
+}
+
 void StringTable::replace(int index, const std::string& s) {
     if (index < 0 || (uint32_t)index >= m_count) return;
     m_override[index] = s;

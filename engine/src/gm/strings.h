@@ -17,6 +17,7 @@ public:
     std::string at(int index) const;
     std::string ref(uint32_t ptr) const;
     int find(const char* text) const;
+    std::vector<int> find_all(const std::vector<std::string>& wants) const;
     void replace(int index, const std::string& text);
 
 private:
