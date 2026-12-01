@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cctype>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -41,7 +42,7 @@ struct Pool {
     }
 };
 
-enum Mark : uint8_t { MARK_NONE, MARK_MAP, MARK_LIST };
+enum Mark : uint8_t { MARK_NONE, MARK_MAP, MARK_LIST, MARK_GONE };
 
 struct Slot {
     Value v;
@@ -64,6 +65,7 @@ static std::string key_of(const Value& k) {
 struct DsMap {
     std::vector<std::pair<Value, Slot>> items;
     std::unordered_map<std::string, int> index;
+    const TextTable* text = nullptr;
     int at(const Value& key) const {
         auto it = index.find(key_of(key));
         return it == index.end() ? -1 : it->second;
@@ -81,6 +83,93 @@ struct DsMap {
         index.erase(key_of(items[i].first));
         items.erase(items.begin() + i);
         for (size_t k = i; k < items.size(); k++) index[key_of(items[k].first)] = (int)k;
+    }
+    int table_pos(const Value& key) const { return text && key.is_str() ? text_find(*text, key.str()) : -1; }
+    int table_count() const { return text ? (int)text->count : 0; }
+    bool gone(const Value& key) const {
+        int i = at(key);
+        return i >= 0 && items[i].second.mark == MARK_GONE;
+    }
+    bool has(const Value& key) const {
+        int i = at(key);
+        if (i >= 0) return items[i].second.mark != MARK_GONE;
+        std::string value;
+        return text && key.is_str() && text_get(*text, key.str(), value);
+    }
+    bool get(const Value& key, Value& out) const {
+        int i = at(key);
+        if (i >= 0) {
+            if (items[i].second.mark == MARK_GONE) return false;
+            out = items[i].second.v;
+            return true;
+        }
+        std::string value;
+        if (!text || !key.is_str() || !text_get(*text, key.str(), value)) return false;
+        out = Value(value);
+        return true;
+    }
+    void remove(const Value& key) {
+        if (table_pos(key) >= 0) {
+            put(key) = {Value(), MARK_GONE};
+            return;
+        }
+        int i = at(key);
+        if (i >= 0) erase(i);
+    }
+    size_t size() const {
+        if (!text) return items.size();
+        size_t n = text->count;
+        for (const auto& e : items) {
+            bool in_table = table_pos(e.first) >= 0;
+            if (e.second.mark == MARK_GONE) n -= in_table;
+            else n += !in_table;
+        }
+        return n;
+    }
+    int span() const { return table_count() + (int)items.size(); }
+    bool key_at(int pos, Value& key) const {
+        if (pos < 0 || pos >= span()) return false;
+        if (pos < table_count()) {
+            std::string name;
+            if (!text_entry(*text, pos, name, nullptr)) return false;
+            key = Value(name);
+            return !gone(key);
+        }
+        const auto& e = items[(size_t)(pos - table_count())];
+        if (e.second.mark == MARK_GONE || table_pos(e.first) >= 0) return false;
+        key = e.first;
+        return true;
+    }
+    int pos_of(const Value& key) const {
+        int p = table_pos(key);
+        if (p >= 0) return p;
+        int i = at(key);
+        return i < 0 ? -1 : table_count() + i;
+    }
+    Value seek(int from, int step) const {
+        Value key;
+        for (int p = from; p >= 0 && p < span(); p += step) {
+            if (key_at(p, key)) return key;
+        }
+        return Value();
+    }
+    template <class F>
+    void each(F fn) const {
+        if (!text) {
+            for (const auto& e : items) fn(e.first, e.second);
+            return;
+        }
+        Value key;
+        for (int p = 0; p < span(); p++) {
+            if (!key_at(p, key)) continue;
+            int i = at(key);
+            if (i >= 0) {
+                fn(key, items[i].second);
+                continue;
+            }
+            std::string name, value;
+            if (text_entry(*text, p, name, &value)) fn(key, Slot{Value(value), MARK_NONE});
+        }
     }
 };
 
@@ -136,26 +225,59 @@ static void free_list(int id) {
 }
 
 int ds_map_new() { return g_maps.add(); }
+
+static int ds_map_new_text(const TextTable& table) {
+    int id = g_maps.add();
+    g_maps.get(id)->text = &table;
+    return id;
+}
+
+static bool path_ends(const std::string& path, const std::string& tail) {
+    if (path.size() < tail.size()) return false;
+    size_t at = path.size() - tail.size();
+    for (size_t i = 0; i < tail.size(); i++) {
+        char c = path[at + i] == '\\' ? '/' : path[at + i];
+        if (std::tolower((unsigned char)c) != std::tolower((unsigned char)tail[i])) return false;
+    }
+    return at == 0 || path[at - 1] == '/' || path[at - 1] == '\\';
+}
+
+bool run_text_hook(int table, Value* args, int argc, Value& out) {
+    const std::vector<TextTable>& texts = g_game->texts;
+    if (table >= 0) {
+        const TextTable& t = texts[(size_t)table];
+        R->global_self.vars.get(var_id(t.var)) = Value((double)ds_map_new_text(t));
+        out = Value();
+        return true;
+    }
+    if (argc < 1 || !args[0].is_str()) return false;
+    std::string path = args[0].str();
+    for (const TextTable& t : texts) {
+        if (t.kind != 1 || !path_ends(path, t.name)) continue;
+        out = Value((double)ds_map_new_text(t));
+        return true;
+    }
+    return false;
+}
 bool ds_map_valid(int id) { return g_maps.get(id) != nullptr; }
 
 Value ds_map_get(int id, const Value& key) {
     DsMap* m = g_maps.get(id);
-    Slot* s = m ? m->find(key) : nullptr;
-    return s ? s->v : Value();
+    Value out;
+    if (m) m->get(key, out);
+    return out;
 }
 
 void ds_map_put(int id, const Value& key, const Value& v, bool replace) {
     DsMap* m = g_maps.get(id);
-    if (!m || (!replace && m->at(key) >= 0)) return;
+    if (!m || (!replace && m->has(key))) return;
     Slot& s = m->put(key);
     s.v = v;
     s.mark = MARK_NONE;
 }
 
 void ds_map_remove(int id, const Value& key) {
-    DsMap* m = g_maps.get(id);
-    int i = m ? m->at(key) : -1;
-    if (i >= 0) m->erase(i);
+    if (DsMap* m = g_maps.get(id)) m->remove(key);
 }
 
 void ds_map_free(int id) { free_map(id); }
@@ -336,12 +458,14 @@ static void json_value(const Slot& s, std::string& out);
 static void json_map(int id, std::string& out) {
     out += "{";
     if (DsMap* m = g_maps.get(id)) {
-        for (size_t i = 0; i < m->items.size(); i++) {
-            if (i) out += ",";
-            json_text(text(m->items[i].first), out);
+        bool first = true;
+        m->each([&](const Value& key, const Slot& slot) {
+            if (!first) out += ",";
+            first = false;
+            json_text(text(key), out);
             out += ":";
-            json_value(m->items[i].second, out);
-        }
+            json_value(slot, out);
+        });
     }
     out += "}";
 }
@@ -501,6 +625,7 @@ static Value v_ds_map_clear(Frame&, Value* a, int) {
         std::vector<std::pair<Value, Slot>> old;
         old.swap(m->items);
         m->index.clear();
+        m->text = nullptr;
         for (auto& e : old) free_marked(e.second);
     }
     return Value(0.0);
@@ -508,7 +633,7 @@ static Value v_ds_map_clear(Frame&, Value* a, int) {
 
 static Value map_add(Value* a, uint8_t mark) {
     DsMap* m = map_of(a[0]);
-    if (!m || m->at(a[1]) >= 0) return Value(false);
+    if (!m || m->has(a[1])) return Value(false);
     m->put(a[1]) = {a[2], mark};
     return Value(true);
 }
@@ -516,9 +641,9 @@ static Value map_add(Value* a, uint8_t mark) {
 static Value map_set(Value* a, uint8_t mark) {
     DsMap* m = map_of(a[0]);
     if (!m) return Value();
-    Slot& s = m->put(a[1]);
-    Value old = s.v;
-    s = {a[2], mark};
+    Value old;
+    m->get(a[1], old);
+    m->put(a[1]) = {a[2], mark};
     return old;
 }
 
@@ -550,13 +675,14 @@ static Value v_ds_map_replace_map(Frame&, Value* a, int) {
 
 static Value v_ds_map_find_value(Frame&, Value* a, int) {
     DsMap* m = map_of(a[0]);
-    Slot* s = m ? m->find(a[1]) : nullptr;
-    return s ? s->v : Value();
+    Value out;
+    if (m) m->get(a[1], out);
+    return out;
 }
 
 static Value v_ds_map_exists(Frame&, Value* a, int) {
     DsMap* m = map_of(a[0]);
-    return Value(m && m->at(a[1]) >= 0);
+    return Value(m && m->has(a[1]));
 }
 
 static Value v_ds_map_is_map(Frame&, Value* a, int) {
@@ -578,41 +704,41 @@ static Value v_ds_map_delete(Frame&, Value* a, int) {
 
 static Value v_ds_map_size(Frame&, Value* a, int) {
     DsMap* m = map_of(a[0]);
-    return Value(m ? (double)m->items.size() : 0.0);
+    return Value(m ? (double)m->size() : 0.0);
 }
 
 static Value v_ds_map_empty(Frame&, Value* a, int) {
     DsMap* m = map_of(a[0]);
-    return Value(!m || m->items.empty());
+    return Value(!m || !m->size());
 }
 
 static Value v_ds_map_find_first(Frame&, Value* a, int) {
     DsMap* m = map_of(a[0]);
-    return m && !m->items.empty() ? m->items.front().first : Value();
+    return m ? m->seek(0, 1) : Value();
 }
 
 static Value v_ds_map_find_last(Frame&, Value* a, int) {
     DsMap* m = map_of(a[0]);
-    return m && !m->items.empty() ? m->items.back().first : Value();
+    return m ? m->seek(m->span() - 1, -1) : Value();
 }
 
 static Value v_ds_map_find_next(Frame&, Value* a, int) {
     DsMap* m = map_of(a[0]);
-    int i = m ? m->at(a[1]) : -1;
-    return i >= 0 && i + 1 < (int)m->items.size() ? m->items[i + 1].first : Value();
+    int i = m ? m->pos_of(a[1]) : -1;
+    return i >= 0 ? m->seek(i + 1, 1) : Value();
 }
 
 static Value v_ds_map_find_previous(Frame&, Value* a, int) {
     DsMap* m = map_of(a[0]);
-    int i = m ? m->at(a[1]) : -1;
-    return i > 0 ? m->items[i - 1].first : Value();
+    int i = m ? m->pos_of(a[1]) : -1;
+    return i > 0 ? m->seek(i - 1, -1) : Value();
 }
 
 static Value map_to_array(Frame& f, Value* a, int n, bool keys) {
     Value out = n > 1 && a[1].is_arr() ? a[1] : new_array_value(array_owner(f));
     auto& items = array_items(out.a);
     if (DsMap* m = map_of(a[0])) {
-        for (auto& e : m->items) items.push_back(keys ? e.first : e.second.v);
+        m->each([&](const Value& key, const Slot& slot) { items.push_back(keys ? key : slot.v); });
     }
     return out;
 }
@@ -626,7 +752,8 @@ static Value v_ds_map_copy(Frame&, Value* a, int) {
     if (!d || !s || d == s) return Value(0.0);
     d->items.clear();
     d->index = s->index;
-    for (auto& e : s->items) d->items.push_back({e.first, {e.second.v, MARK_NONE}});
+    d->text = s->text;
+    for (auto& e : s->items) d->items.push_back({e.first, {e.second.v, e.second.mark == MARK_GONE ? MARK_GONE : MARK_NONE}});
     return Value(0.0);
 }
 
@@ -635,11 +762,11 @@ static Value v_ds_map_write(Frame&, Value* a, int) {
     if (!m) return Value(std::string());
     Packer p;
     p.u32(403);
-    p.u32((uint32_t)m->items.size());
-    for (auto& e : m->items) {
-        p.value(e.first);
-        p.value(e.second.v);
-    }
+    p.u32((uint32_t)m->size());
+    m->each([&](const Value& key, const Slot& slot) {
+        p.value(key);
+        p.value(slot.v);
+    });
     return p.hex();
 }
 
@@ -652,7 +779,7 @@ static Value v_ds_map_read(Frame& f, Value* a, int) {
     for (int n = u.s32(); n > 0 && u.ok; n--) {
         Value key = u.value();
         Value v = u.value();
-        if (u.ok && m->at(key) < 0) m->put(key).v = v;
+        if (u.ok && !m->has(key)) m->put(key) = {v, MARK_NONE};
     }
     return Value(u.ok);
 }

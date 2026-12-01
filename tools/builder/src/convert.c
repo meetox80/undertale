@@ -1,5 +1,6 @@
 #include "audio.h"
 #include "plnk.h"
+#include "ptxt.h"
 #include "image.h"
 #include "qoi.h"
 #include "sprite.h"
@@ -153,6 +154,16 @@ static void write_plnk(Buf* out, const Win* w, const char* path) {
     buf_u32(out, (uint32_t)plnk.len);
     buf_put(out, plnk.data, plnk.len);
     buf_free(&plnk);
+}
+
+static void write_ptxt(Buf* out, const Win* w, const char* path) {
+    Buf tables = {0};
+    if (ptxt_build(w, path, &tables)) {
+        buf_put(out, "PTXT", 4);
+        buf_u32(out, (uint32_t)tables.len);
+        buf_put(out, tables.data, tables.len);
+    }
+    buf_free(&tables);
 }
 
 typedef struct {
@@ -373,7 +384,10 @@ int convert_win(const char* path, Buf* out, Buf* menu_logo_out, int jobs) {
     if (nfonts) write_menu_fonts(out, fonts, nfonts);
     if (nlogos) write_menu_sprites(out, logos, nlogos);
     if (audo) write_audio(out, &w, audo);
-    if (g_target->id == TARGET_NDS) write_plnk(out, &w, path);
+    if (g_target->id == TARGET_NDS) {
+        write_plnk(out, &w, path);
+        write_ptxt(out, &w, path);
+    }
     put32(out, 4, (uint32_t)(out->len - 8));
     if (menu_logo_out && g_target->id == TARGET_NDS) menu_logo(&w, menu_logo_out);
     log_msg("%s: %d pages into %d sheets, %d split, scale %.2f", path, w.npages, a.nsheets, a.nsplits, scale);

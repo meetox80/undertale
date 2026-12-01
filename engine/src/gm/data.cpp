@@ -653,6 +653,21 @@ static void keep_strings(Loader& L) {
     g.strings.load_whole(std::move(L.strg.d), L.strg.base, std::move(offsets));
 }
 
+static void load_texts(Game& g, int64_t base, int64_t len) {
+    text_tables_load(g, base, len);
+    g.text_hooks.clear();
+    bool json = false;
+    for (size_t i = 0; i < g.texts.size(); i++) {
+        const TextTable& t = g.texts[i];
+        if (t.kind == 1 && json) continue;
+        const char* want = t.kind == 1 ? "gml_Script_scr_84_load_map_json" : t.name.c_str();
+        json = json || t.kind == 1;
+        for (size_t c = 0; c < g.codes.size(); c++) {
+            if (std::strcmp(g.codes[c].name, want) == 0) g.text_hooks.push_back({(int)c, t.kind == 1 ? -1 : (int)i});
+        }
+    }
+}
+
 bool load_game(Game& g, const std::string& dir, const std::string& file, bool assets_only) {
     g.dir = dir;
     g.file = file;
@@ -679,7 +694,7 @@ bool load_game(Game& g, const std::string& dir, const std::string& file, bool as
         std::memcpy(&key, h, 4);
         uint32_t len = bytes::le32(h + 4);
         L.dir[key] = {p + 8, len};
-        if (std::memcmp(h, "TXTR", 4) != 0 && std::memcmp(h, "AUDO", 4) != 0) g_load_total += len;
+        if (std::memcmp(h, "TXTR", 4) != 0 && std::memcmp(h, "AUDO", 4) != 0 && std::memcmp(h, "PTXT", 4) != 0) g_load_total += len;
         p += 8 + (int64_t)len;
     }
 #if defined(__NDS__)
@@ -762,6 +777,8 @@ bool load_game(Game& g, const std::string& dir, const std::string& file, bool as
         g.plnk.swap(pl.d);
     }
     keep_strings(L);
+    Chunk tables;
+    if (L.chunk("PTXT", tables)) load_texts(g, tables.base, tables.len);
     apply_console_ui(g);
     return true;
 }

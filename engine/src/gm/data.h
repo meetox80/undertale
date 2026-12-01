@@ -7,6 +7,7 @@
 
 #include "../core/fs.h"
 #include "strings.h"
+#include "text_table.h"
 
 namespace gm {
 
@@ -344,6 +345,8 @@ struct Game {
     float fps = 30;
     std::vector<Code> codes;
     std::vector<char> code_names;
+    std::vector<TextTable> texts;
+    std::vector<TextHook> text_hooks;
     std::vector<uint8_t> code_blob;
     StringTable strings;
     int64_t code_base = 0;

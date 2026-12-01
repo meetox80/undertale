@@ -235,6 +235,7 @@ bool builtin_is_array(int bid);
 bool link_game(Game& g);
 void unlink_game();
 Value run_code(int code, Instance* self, Instance* other, Value* args = nullptr, int argc = 0);
+bool run_text_hook(int table, Value* args, int argc, Value& out);
 Value call_script(int script, Frame& f, Value* args, int argc);
 Value call_function(int fn, Frame& f, Value* args, int argc);
 Value call_value(Frame& f, const Value& fn, Value* args, int argc);

@@ -1231,6 +1231,12 @@ Value run_code(int code, Instance* self, Instance* other, Value* args, int argc)
         plat::log("recursion too deep in %s", g_game->codes[code].name);
         return Value();
     }
+    for (const TextHook& h : g_game->text_hooks) {
+        if (h.code != code) continue;
+        Value out;
+        if (run_text_hook(h.table, args, argc, out)) return out;
+        break;
+    }
     const Code& c = g_game->codes[code];
     crumb::Code running(c.name);
 #if defined(PORT_DEV)
