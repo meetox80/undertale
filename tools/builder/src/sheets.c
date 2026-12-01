@@ -597,7 +597,7 @@ static void group_lines(const uint32_t* in, int w, int h, int want, int vertical
     free(from);
 }
 
-static void refit_glyph(const Atlas* a, uint8_t* px, int sw, int sh, const uint8_t* src, int pw, int ph, int gx, int gy, int gw, int gh, int ox, int oy) {
+static void refit_glyph(const Atlas* a, uint8_t* px, int sw, int sh, const uint8_t* src, int pw, int ph, int gx, int gy, int gw, int gh, int cx, int cy, int cw, int ch, int ox, int oy) {
     int ow = scaled(a, gw), oh = scaled(a, gh);
     if (ow <= 0 || oh <= 0) return;
     uint32_t* g = xcalloc((size_t)gw * gh, 4);
@@ -626,12 +626,12 @@ static void refit_glyph(const Atlas* a, uint8_t* px, int sw, int sh, const uint8
     uint32_t* m = xcalloc((size_t)ow * oh, 4);
     squeeze_runs(h, ow, gh, m, ow, oh, 1, a->num, a->den);
     free(cols);
-    for (int y = 0; y < oh; y++) {
-        for (int x = 0; x < ow; x++) {
+    for (int y = 0; y < ch && cy + y < oh; y++) {
+        for (int x = 0; x < cw && cx + x < ow; x++) {
             int tx = ox + x, ty = oy + y;
             if (tx < 0 || ty < 0 || tx >= sw || ty >= sh) continue;
             uint8_t* o = px + ((size_t)ty * sw + tx) * 4;
-            uint32_t v = m[(size_t)y * ow + x];
+            uint32_t v = m[(size_t)(cy + y) * ow + cx + x];
             o[0] = (uint8_t)v;
             o[1] = (uint8_t)(v >> 8);
             o[2] = (uint8_t)(v >> 16);
@@ -660,20 +660,29 @@ static void refit_glyphs(const Win* w, const Atlas* a, int si, uint8_t* px, cons
                 break;
             }
         }
-        if (r < 0 || a->regions[r].split >= 0 || a->regions[r].sheet != si) continue;
+        if (r < 0) continue;
         const Region* rg = &a->regions[r];
         const WinItem* wi = &w->items[it];
-        int bx = scaled(a, rg->dx), by = scaled(a, rg->dy);
-        for (int y = by; y < scaled(a, rg->dy + rg->h) && y < s->h; y++) {
-            for (int x = bx; x < scaled(a, rg->dx + rg->w) && x < s->w; x++) memset(px + ((size_t)y * s->w + x) * 4, 0, 4);
-        }
+        int parts = rg->split < 0 ? 1 : rg->npieces;
         uint32_t gc;
         uint32_t* glyphs = win_list(w, font_glyphs(w, p), &gc);
-        for (uint32_t g = 0; g < gc; g++) {
-            uint32_t q = glyphs[g];
-            int gx = win_u16(w, q + 2), gy = win_u16(w, q + 4), gw = win_u16(w, q + 6), gh = win_u16(w, q + 8);
-            if (gw <= 0 || gh <= 0) continue;
-            refit_glyph(a, px, s->w, s->h, src, pw, ph, (int)wi->sx + gx, (int)wi->sy + gy, gw, gh, bx + scaled(a, gx), by + scaled(a, gy));
+        for (int k = 0; k < parts; k++) {
+            Piece part = {0, 0, rg->w, rg->h, rg->sheet, rg->dx, rg->dy};
+            if (rg->split >= 0) part = a->pieces[rg->first_piece + k];
+            if (part.sheet != si) continue;
+            for (int y = scaled(a, part.dy); y < scaled(a, part.dy + part.h) && y < s->h; y++) {
+                for (int x = scaled(a, part.dx); x < scaled(a, part.dx + part.w) && x < s->w; x++) memset(px + ((size_t)y * s->w + x) * 4, 0, 4);
+            }
+            for (uint32_t g = 0; g < gc; g++) {
+                uint32_t q = glyphs[g];
+                int gx = win_u16(w, q + 2), gy = win_u16(w, q + 4), gw = win_u16(w, q + 6), gh = win_u16(w, q + 8);
+                int x0 = gx > part.x ? gx : part.x, y0 = gy > part.y ? gy : part.y;
+                int x1 = gx + gw < part.x + part.w ? gx + gw : part.x + part.w;
+                int y1 = gy + gh < part.y + part.h ? gy + gh : part.y + part.h;
+                if (x1 <= x0 || y1 <= y0) continue;
+                refit_glyph(a, px, s->w, s->h, src, pw, ph, (int)wi->sx + gx, (int)wi->sy + gy, gw, gh, scaled(a, x0 - gx), scaled(a, y0 - gy), scaled(a, x1 - x0),
+                            scaled(a, y1 - y0), scaled(a, part.dx + x0 - part.x), scaled(a, part.dy + y0 - part.y));
+            }
         }
         free(glyphs);
     }
