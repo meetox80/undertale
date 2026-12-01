@@ -814,17 +814,21 @@ struct Env {
     Value hold;
 };
 
+__attribute__((noinline, cold)) static void stack_underflow() { log_once("stack underflow at " + current_location()); }
+
+__attribute__((noinline, cold)) static void stack_overflow() { plat::log("stack overflow at %s", current_location().c_str()); }
+
 static inline Value pop() {
-    if (g_sp <= g_floor) {
-        log_once("stack underflow at " + current_location());
+    if (__builtin_expect(g_sp <= g_floor, 0)) {
+        stack_underflow();
         return Value();
     }
     return std::move(g_stack[--g_sp]);
 }
 
 static inline void push(Value v, uint8_t size = 16) {
-    if (g_sp >= STACK) {
-        plat::log("stack overflow at %s", current_location().c_str());
+    if (__builtin_expect(g_sp >= STACK, 0)) {
+        stack_overflow();
         return;
     }
     g_size[g_sp] = size;
