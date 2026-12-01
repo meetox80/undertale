@@ -71,7 +71,7 @@ static std::string drive_of(int argc, char** argv) {
     return "fat:";
 }
 
-#if defined(PORT_DEV)
+#if defined(PORT_CONSOLE)
 static PrintConsole g_console;
 #endif
 
@@ -109,7 +109,7 @@ static void on_terminate() {
 
 bool init(int argc, char** argv) {
     videoSetModeSub(MODE_0_2D);
-#if defined(PORT_DEV)
+#if defined(PORT_CONSOLE)
     vramSetBankH(VRAM_H_SUB_BG);
     consoleInit(&g_console, 0, BgType_Text4bpp, BgSize_T_256x256, 15, 0, false, true);
 #else
@@ -172,6 +172,11 @@ static void log_mark() {
     log("mark %u: room %s, script %s, frame %u, heap used %u KB, free %u KB", ++marks, crumb::g_room[0] ? crumb::g_room : "menu", crumb::g_code ? crumb::g_code : "none", (unsigned)g_frame,
         (unsigned)(mi.uordblks >> 10), (unsigned)((g_heap_limit - (size_t)mi.uordblks) >> 10));
     diag::sync();
+#if !defined(PORT_CONSOLE)
+    char shown[16];
+    std::snprintf(shown, sizeof(shown), "mark %u", marks);
+    loading::note(shown);
+#endif
 }
 #endif
 
@@ -252,7 +257,9 @@ void log(const char* fmt, ...) {
     size_t len = std::min((size_t)n, sizeof(line) - 2);
     line[len++] = '\n';
     line[len] = 0;
+#if defined(PORT_CONSOLE)
     std::fputs(line, stdout);
+#endif
     diag::write(line, len);
 }
 

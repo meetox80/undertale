@@ -55,6 +55,7 @@ static bool g_shown = false;
 static u32 g_shown_at = 0;
 static bool g_owner = false;
 static int g_drawn_fill = -1;
+static u32 g_note_until = 0;
 static float g_eased = -1.0f;
 
 static u32 now_ms() { return (u32)(tickGetCount() / (TICK_FREQ / 1000)); }
@@ -211,15 +212,38 @@ static void tick(TickTask*) {
 }
 
 void start() {
-#if !defined(PORT_DEV)
+#if !defined(PORT_CONSOLE)
     g_last = now_ms();
     g_running = true;
     tickTaskStart(&g_task, tick, ticksFromHz(30), ticksFromHz(30));
 #endif
 }
 
+static void text_screen() {
+    static PrintConsole console;
+    videoSetModeSub(MODE_0_2D);
+    vramSetBankH(VRAM_H_SUB_BG);
+    consoleInit(&console, 0, BgType_Text4bpp, BgSize_T_256x256, 15, 0, false, true);
+    consoleSelect(&console);
+    consoleClear();
+}
+
+void note(const char* text) {
+    if (g_shown) return;
+    text_screen();
+    std::printf("\x1b[11;%dH%s", (int)(32 - std::strlen(text)) / 2, text);
+    g_note_until = now_ms() + 1500;
+}
+
 void frame() {
     g_last = now_ms();
+    if (g_note_until && g_last >= g_note_until) {
+        g_note_until = 0;
+        if (!g_shown) {
+            videoSetModeSub(MODE_0_2D);
+            VRAM_H_CR = 0;
+        }
+    }
     plat::progress_clear();
 }
 
@@ -227,12 +251,7 @@ void fatal(const char* what) {
     g_running = false;
     g_owner = false;
     tickTaskStop(&g_task);
-    static PrintConsole console;
-    videoSetModeSub(MODE_0_2D);
-    vramSetBankH(VRAM_H_SUB_BG);
-    consoleInit(&console, 0, BgType_Text4bpp, BgSize_T_256x256, 15, 0, false, true);
-    consoleSelect(&console);
-    consoleClear();
+    text_screen();
     bool memory = what && std::strstr(what, "bad_alloc");
     std::printf("\x1b[9;0H");
     if (memory) {
