@@ -1126,6 +1126,9 @@ void run_game() {
     double acc = 0;
     const bool realtime = !plat::options().fast && !plat::options().headless;
     double last = plat::time_seconds();
+#if defined(__NDS__)
+    double step_cost = 0;
+#endif
     while (plat::running() && !R->end_game) {
         plat::poll();
         crumb::phase("input");
@@ -1137,6 +1140,9 @@ void run_game() {
         } else {
             acc += R->room_speed / 60.0;
         }
+#if defined(__NDS__)
+        if (step_cost * R->room_speed >= 1.0) acc = std::min(acc, 1.0);
+#endif
         while (acc >= 1.0 && plat::running()) {
             acc -= 1.0;
             input_update();
@@ -1144,7 +1150,13 @@ void run_game() {
             sound_update();
             crumb::phase("video");
             video_step();
+#if defined(__NDS__)
+            double step_from = plat::time_seconds();
             step();
+            step_cost = plat::time_seconds() - step_from;
+#else
+            step();
+#endif
             announce_gamepad();
             script_room_step();
             script_call_step();
