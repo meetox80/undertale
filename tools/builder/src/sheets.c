@@ -495,6 +495,191 @@ typedef struct {
     Atlas* a;
 } Job;
 
+static uint32_t font_glyphs(const Win* w, uint32_t p) {
+    for (uint32_t q = p + 40; q <= p + 56; q += 4) {
+        uint32_t n = win_u32(w, q);
+        if (!n || n > 0xFFFF || q + 4 + (uint64_t)n * 4 > w->data.len) continue;
+        uint32_t at = q + 4 + n * 4;
+        int ok = 1;
+        for (uint32_t i = 0; i < n && ok; i++) {
+            if (win_u32(w, q + 4 + i * 4) != at) ok = 0;
+            at += 16 + (uint32_t)win_u16(w, at + 14) * 4;
+        }
+        if (ok) return q;
+    }
+    return p + 40;
+}
+
+static int scaled(const Atlas* a, int v) { return (int)floor((double)v * a->num / a->den + 0.5); }
+
+static void squeeze_runs(const uint32_t* in, int iw, int ih, uint32_t* out, int ow, int oh, int vertical, int num, int den) {
+    int lines = vertical ? iw : ih, len = vertical ? ih : iw, olen = vertical ? oh : ow;
+    for (int l = 0; l < lines; l++) {
+        int i = 0;
+        while (i < len) {
+            uint32_t c = vertical ? in[(size_t)i * iw + l] : in[(size_t)l * iw + i];
+            if (!c) {
+                i++;
+                continue;
+            }
+            int a = i;
+            while (i < len && (vertical ? in[(size_t)i * iw + l] : in[(size_t)l * iw + i])) i++;
+            int o0 = (int)floor((double)a * num / den + 0.5), o1 = (int)floor((double)i * num / den + 0.5);
+            if (o1 <= o0) o1 = o0 + 1;
+            if (o1 > olen) o1 = olen;
+            if (o0 >= olen) o0 = olen - 1;
+            for (int o = o0; o < o1; o++) {
+                if (vertical) out[(size_t)o * ow + l] = c;
+                else out[(size_t)l * ow + o] = c;
+            }
+        }
+    }
+}
+
+static int group_cost(const uint32_t* m, int w, int h, int a, int b, int vertical, double ideal) {
+    int lines = vertical ? h : w;
+    int cost = 0;
+    for (int l = 0; l < lines; l++) {
+        int state = 0;
+        for (int i = a; i < b; i++) {
+            int ink = (vertical ? m[(size_t)l * w + i] : m[(size_t)i * w + l]) != 0;
+            if (state == 0 && ink) state = 1;
+            else if (state == 1 && !ink) state = 2;
+            else if (state == 2 && ink) {
+                cost += 100;
+                break;
+            }
+        }
+        if (a > 0) {
+            int left = (vertical ? m[(size_t)l * w + a - 1] : m[(size_t)(a - 1) * w + l]) != 0;
+            int first = (vertical ? m[(size_t)l * w + a] : m[(size_t)a * w + l]) != 0;
+            if (left && first) cost += 3;
+        }
+    }
+    double d = (b - a) - ideal;
+    return cost + (int)(d * d * 8);
+}
+
+static void group_lines(const uint32_t* in, int w, int h, int want, int vertical, int* starts) {
+    int n = vertical ? w : h;
+    double ideal = (double)n / want;
+    int* dp = xmalloc(sizeof(int) * (size_t)(n + 1) * (want + 1));
+    int* from = xmalloc(sizeof(int) * (size_t)(n + 1) * (want + 1));
+    for (int i = 0; i <= n; i++) {
+        for (int j = 0; j <= want; j++) dp[i * (want + 1) + j] = 1 << 29;
+    }
+    dp[0] = 0;
+    for (int b = 1; b <= n; b++) {
+        for (int j = 1; j <= want && j <= b; j++) {
+            for (int size = 1; size <= 4 && size <= b; size++) {
+                int a = b - size;
+                int prev = dp[a * (want + 1) + j - 1];
+                if (prev >= 1 << 29) continue;
+                int c = prev + group_cost(in, w, h, a, b, vertical, ideal);
+                if (c < dp[b * (want + 1) + j]) {
+                    dp[b * (want + 1) + j] = c;
+                    from[b * (want + 1) + j] = a;
+                }
+            }
+        }
+    }
+    if (dp[n * (want + 1) + want] >= 1 << 29) {
+        for (int j = 0; j <= want; j++) starts[j] = (int)floor((double)j * n / want + 0.5);
+    } else {
+        int b = n;
+        for (int j = want; j > 0; j--) {
+            starts[j] = b;
+            b = from[b * (want + 1) + j];
+        }
+        starts[0] = 0;
+    }
+    free(dp);
+    free(from);
+}
+
+static void refit_glyph(const Atlas* a, uint8_t* px, int sw, int sh, const uint8_t* src, int pw, int ph, int gx, int gy, int gw, int gh, int ox, int oy) {
+    int ow = scaled(a, gw), oh = scaled(a, gh);
+    if (ow <= 0 || oh <= 0) return;
+    uint32_t* g = xcalloc((size_t)gw * gh, 4);
+    for (int y = 0; y < gh; y++) {
+        for (int x = 0; x < gw; x++) {
+            int qx = gx + x, qy = gy + y;
+            if (qx < 0 || qy < 0 || qx >= pw || qy >= ph) continue;
+            const uint8_t* q = src + ((size_t)qy * pw + qx) * 4;
+            if (q[3] >= 128) g[(size_t)y * gw + x] = 0xFF000000u | q[0] | ((uint32_t)q[1] << 8) | ((uint32_t)q[2] << 16);
+        }
+    }
+    int* cols = xmalloc(sizeof(int) * (size_t)(ow + 1));
+    group_lines(g, gw, gh, ow, 1, cols);
+    uint32_t* h = xcalloc((size_t)ow * gh, 4);
+    for (int y = 0; y < gh; y++) {
+        for (int x = 0; x < ow; x++) {
+            for (int i = cols[x]; i < cols[x + 1]; i++) {
+                uint32_t v = g[(size_t)y * gw + i];
+                if (v) {
+                    h[(size_t)y * ow + x] = v;
+                    break;
+                }
+            }
+        }
+    }
+    uint32_t* m = xcalloc((size_t)ow * oh, 4);
+    squeeze_runs(h, ow, gh, m, ow, oh, 1, a->num, a->den);
+    free(cols);
+    for (int y = 0; y < oh; y++) {
+        for (int x = 0; x < ow; x++) {
+            int tx = ox + x, ty = oy + y;
+            if (tx < 0 || ty < 0 || tx >= sw || ty >= sh) continue;
+            uint8_t* o = px + ((size_t)ty * sw + tx) * 4;
+            uint32_t v = m[(size_t)y * ow + x];
+            o[0] = (uint8_t)v;
+            o[1] = (uint8_t)(v >> 8);
+            o[2] = (uint8_t)(v >> 16);
+            o[3] = (uint8_t)(v >> 24);
+        }
+    }
+    free(g);
+    free(h);
+    free(m);
+}
+
+static void refit_glyphs(const Win* w, const Atlas* a, int si, uint8_t* px, const uint8_t* src, int pw, int ph) {
+    const Sheet* s = &a->sheets[si];
+    const WinChunk* fc = win_chunk(w, "FONT");
+    if (!fc) return;
+    uint32_t n;
+    uint32_t* fonts = win_list(w, fc->at, &n);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t p = fonts[i];
+        uint32_t item = win_u32(w, p + 28);
+        int r = -1, it = -1;
+        for (int t = 0; t < w->nitems; t++) {
+            if (w->items[t].at == item) {
+                it = t;
+                r = a->item_region[t];
+                break;
+            }
+        }
+        if (r < 0 || a->regions[r].split >= 0 || a->regions[r].sheet != si) continue;
+        const Region* rg = &a->regions[r];
+        const WinItem* wi = &w->items[it];
+        int bx = scaled(a, rg->dx), by = scaled(a, rg->dy);
+        for (int y = by; y < scaled(a, rg->dy + rg->h) && y < s->h; y++) {
+            for (int x = bx; x < scaled(a, rg->dx + rg->w) && x < s->w; x++) memset(px + ((size_t)y * s->w + x) * 4, 0, 4);
+        }
+        uint32_t gc;
+        uint32_t* glyphs = win_list(w, font_glyphs(w, p), &gc);
+        for (uint32_t g = 0; g < gc; g++) {
+            uint32_t q = glyphs[g];
+            int gx = win_u16(w, q + 2), gy = win_u16(w, q + 4), gw = win_u16(w, q + 6), gh = win_u16(w, q + 8);
+            if (gw <= 0 || gh <= 0) continue;
+            refit_glyph(a, px, s->w, s->h, src, pw, ph, (int)wi->sx + gx, (int)wi->sy + gy, gw, gh, bx + scaled(a, gx), by + scaled(a, gy));
+        }
+        free(glyphs);
+    }
+    free(fonts);
+}
+
 static void page_job(void* ctx, int page) {
     Job* j = ctx;
     const Win* w = j->w;
@@ -543,6 +728,7 @@ static void page_job(void* ctx, int page) {
             s->w = s->lw;
             s->h = s->lh;
         }
+        if (g_target->layout == TEX_NDS && a->num < a->den) refit_glyphs(w, a, si, px, src, pw, ph);
         encode(s, px);
         free(px);
     }
