@@ -42,7 +42,7 @@ static int find_region(Atlas* a, const WinItem* it) {
 
 static int sheet_side(int used, int den) { return (den & (den - 1)) ? round_up(used > den ? used : den, den) : pow2_at_least(used, 16); }
 
-static void place(Atlas* a, Box* boxes, int nboxes, int page, int limit, int gutter, int align) {
+static void place(Atlas* a, Box* boxes, int nboxes, int page, int limit, int gutter, int align, int num) {
     qsort(boxes, (size_t)nboxes, sizeof(Box), cmp_box);
     int sheet = -1, cx = 0, cy = 0, shelf = 0, used_w = 0, used_h = 0;
     for (int i = 0; i <= nboxes; i++) {
@@ -66,6 +66,7 @@ static void place(Atlas* a, Box* boxes, int nboxes, int page, int limit, int gut
             a->sheets = xrealloc(a->sheets, sizeof(Sheet) * (size_t)(a->nsheets + 1));
             memset(&a->sheets[a->nsheets], 0, sizeof(Sheet));
             a->sheets[a->nsheets].page = page;
+            a->sheets[a->nsheets].num = num;
             sheet = a->nsheets++;
             cx = cy = shelf = used_w = used_h = 0;
         }
@@ -510,7 +511,7 @@ static uint32_t font_glyphs(const Win* w, uint32_t p) {
     return p + 40;
 }
 
-static int scaled(const Atlas* a, int v) { return (int)floor((double)v * a->num / a->den + 0.5); }
+static int scaled(int num, int den, int v) { return (int)floor((double)v * num / den + 0.5); }
 
 static void squeeze_runs(const uint32_t* in, int iw, int ih, uint32_t* out, int ow, int oh, int vertical, int num, int den) {
     int lines = vertical ? iw : ih, len = vertical ? ih : iw, olen = vertical ? oh : ow;
@@ -597,8 +598,8 @@ static void group_lines(const uint32_t* in, int w, int h, int want, int vertical
     free(from);
 }
 
-static void refit_glyph(const Atlas* a, uint8_t* px, int sw, int sh, const uint8_t* src, int pw, int ph, int gx, int gy, int gw, int gh, int cx, int cy, int cw, int ch, int ox, int oy) {
-    int ow = scaled(a, gw), oh = scaled(a, gh);
+static void refit_glyph(int num, int den, uint8_t* px, int sw, int sh, const uint8_t* src, int pw, int ph, int gx, int gy, int gw, int gh, int cx, int cy, int cw, int ch, int ox, int oy) {
+    int ow = scaled(num, den, gw), oh = scaled(num, den, gh);
     if (ow <= 0 || oh <= 0) return;
     uint32_t* g = xcalloc((size_t)gw * gh, 4);
     for (int y = 0; y < gh; y++) {
@@ -624,7 +625,7 @@ static void refit_glyph(const Atlas* a, uint8_t* px, int sw, int sh, const uint8
         }
     }
     uint32_t* m = xcalloc((size_t)ow * oh, 4);
-    squeeze_runs(h, ow, gh, m, ow, oh, 1, a->num, a->den);
+    squeeze_runs(h, ow, gh, m, ow, oh, 1, num, den);
     free(cols);
     for (int y = 0; y < ch && cy + y < oh; y++) {
         for (int x = 0; x < cw && cx + x < ow; x++) {
@@ -645,6 +646,7 @@ static void refit_glyph(const Atlas* a, uint8_t* px, int sw, int sh, const uint8
 
 static void refit_glyphs(const Win* w, const Atlas* a, int si, uint8_t* px, const uint8_t* src, int pw, int ph) {
     const Sheet* s = &a->sheets[si];
+    int num = s->num, den = a->den;
     const WinChunk* fc = win_chunk(w, "FONT");
     if (!fc) return;
     uint32_t n;
@@ -670,8 +672,8 @@ static void refit_glyphs(const Win* w, const Atlas* a, int si, uint8_t* px, cons
             Piece part = {0, 0, rg->w, rg->h, rg->sheet, rg->dx, rg->dy};
             if (rg->split >= 0) part = a->pieces[rg->first_piece + k];
             if (part.sheet != si) continue;
-            for (int y = scaled(a, part.dy); y < scaled(a, part.dy + part.h) && y < s->h; y++) {
-                for (int x = scaled(a, part.dx); x < scaled(a, part.dx + part.w) && x < s->w; x++) memset(px + ((size_t)y * s->w + x) * 4, 0, 4);
+            for (int y = scaled(num, den, part.dy); y < scaled(num, den, part.dy + part.h) && y < s->h; y++) {
+                for (int x = scaled(num, den, part.dx); x < scaled(num, den, part.dx + part.w) && x < s->w; x++) memset(px + ((size_t)y * s->w + x) * 4, 0, 4);
             }
             for (uint32_t g = 0; g < gc; g++) {
                 uint32_t q = glyphs[g];
@@ -680,12 +682,67 @@ static void refit_glyphs(const Win* w, const Atlas* a, int si, uint8_t* px, cons
                 int x1 = gx + gw < part.x + part.w ? gx + gw : part.x + part.w;
                 int y1 = gy + gh < part.y + part.h ? gy + gh : part.y + part.h;
                 if (x1 <= x0 || y1 <= y0) continue;
-                refit_glyph(a, px, s->w, s->h, src, pw, ph, (int)wi->sx + gx, (int)wi->sy + gy, gw, gh, scaled(a, x0 - gx), scaled(a, y0 - gy), scaled(a, x1 - x0),
-                            scaled(a, y1 - y0), scaled(a, part.dx + x0 - part.x), scaled(a, part.dy + y0 - part.y));
+                refit_glyph(num, den, px, s->w, s->h, src, pw, ph, (int)wi->sx + gx, (int)wi->sy + gy, gw, gh, scaled(num, den, x0 - gx), scaled(num, den, y0 - gy),
+                            scaled(num, den, x1 - x0), scaled(num, den, y1 - y0), scaled(num, den, part.dx + x0 - part.x), scaled(num, den, part.dy + y0 - part.y));
             }
         }
         free(glyphs);
     }
+    free(fonts);
+}
+
+static int font_is_fine(const Win* w, uint32_t p, const WinItem* wi, const uint8_t* src, int pw, int ph) {
+    uint32_t gc;
+    uint32_t* glyphs = win_list(w, font_glyphs(w, p), &gc);
+    long runs = 0, odd = 0;
+    for (uint32_t g = 0; g < gc; g++) {
+        uint32_t q = glyphs[g];
+        int ch = win_u16(w, q), gx = win_u16(w, q + 2), gy = win_u16(w, q + 4), gw = win_u16(w, q + 6), gh = win_u16(w, q + 8);
+        if (ch < 33 || ch > 126) continue;
+        for (int vertical = 0; vertical < 2; vertical++) {
+            int lines = vertical ? gw : gh, len = vertical ? gh : gw;
+            for (int l = 0; l < lines; l++) {
+                int n = 0;
+                for (int i = 0; i <= len; i++) {
+                    int x = (int)wi->sx + gx + (vertical ? l : i), y = (int)wi->sy + gy + (vertical ? i : l);
+                    if (i < len && x < pw && y < ph && src[((size_t)y * pw + x) * 4 + 3] >= 128) {
+                        n++;
+                    } else if (n) {
+                        runs++;
+                        odd += n & 1;
+                        n = 0;
+                    }
+                }
+            }
+        }
+    }
+    free(glyphs);
+    return odd * 10 > runs;
+}
+
+static void mark_fine_fonts(const Win* w, Atlas* a) {
+    const WinChunk* fc = win_chunk(w, "FONT");
+    if (!fc) return;
+    uint32_t n;
+    uint32_t* fonts = win_list(w, fc->at, &n);
+    uint8_t* src = NULL;
+    int page = -1, pw = 0, ph = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t item = win_u32(w, fonts[i] + 28);
+        for (int t = 0; t < w->nitems; t++) {
+            if (w->items[t].at != item || a->item_region[t] < 0) continue;
+            const WinItem* wi = &w->items[t];
+            if (wi->page != page) {
+                free(src);
+                page = wi->page;
+                src = gm_texture_decode(w->data.data + w->pages[page].data_at, w->pages[page].size, &pw, &ph);
+                if (!src) fatal("can't decode texture page %d", page);
+            }
+            if (font_is_fine(w, fonts[i], wi, src, pw, ph)) a->regions[a->item_region[t]].fine = 1;
+            break;
+        }
+    }
+    free(src);
     free(fonts);
 }
 
@@ -721,23 +778,23 @@ static void page_job(void* ctx, int page) {
                 if (p->sheet == si) copy_box(px, s->lw, s->lh, src, pw, ph, rg->sx + p->x, rg->sy + p->y, p->w, p->h, p->dx, p->dy, gutter);
             }
         }
-        if (a->num == 1 && a->den == 2) {
+        if (s->num == 1 && a->den == 2) {
             uint8_t* half = halve(px, s->lw, s->lh);
             free(px);
             px = half;
             s->w = s->lw / 2;
             s->h = s->lh / 2;
-        } else if (a->num < a->den) {
-            uint8_t* small = shrink(px, s->lw, s->lh, a->num, a->den);
+        } else if (s->num < a->den) {
+            uint8_t* small = shrink(px, s->lw, s->lh, s->num, a->den);
             free(px);
             px = small;
-            s->w = s->lw * a->num / a->den;
-            s->h = s->lh * a->num / a->den;
+            s->w = s->lw * s->num / a->den;
+            s->h = s->lh * s->num / a->den;
         } else {
             s->w = s->lw;
             s->h = s->lh;
         }
-        if (g_target->layout == TEX_NDS && a->num < a->den) refit_glyphs(w, a, si, px, src, pw, ph);
+        if (g_target->layout == TEX_NDS && s->num < a->den) refit_glyphs(w, a, si, px, src, pw, ph);
         encode(s, px);
         free(px);
     }
@@ -778,41 +835,44 @@ int atlas_build(const Win* w, double scale, Atlas* a, int jobs) {
         }
         a->item_region[i] = r;
     }
-    int limit = (int)(g_target->max_tex / scale + 1e-6);
-    limit -= limit % a->den;
+    if (g_target->layout == TEX_NDS && a->num * 2 <= a->den) mark_fine_fonts(w, a);
     int gutter = scale < 1 ? (a->den > 2 ? a->den : 2) : 1;
     int align = scale < 1 ? a->den : 1;
-    int span = limit - gutter * 2 - 2;
     for (int page = 0; page < w->npages; page++) {
-        Box* boxes = NULL;
-        int nb = 0;
-        for (int r = 0; r < a->nregions; r++) {
-            Region* rg = &a->regions[r];
-            if (rg->page != page) continue;
-            if (rg->w + gutter * 2 <= limit && rg->h + gutter * 2 <= limit) {
-                boxes = xrealloc(boxes, sizeof(Box) * (size_t)(nb + 1));
-                boxes[nb++] = (Box){r, -1, 0, 0, rg->w, rg->h};
-                continue;
-            }
-            rg->split = a->nsplits++;
-            rg->first_piece = a->npieces;
-            for (int y = 0; y < rg->h; y += span) {
-                for (int x = 0; x < rg->w; x += span) {
-                    a->pieces = xrealloc(a->pieces, sizeof(Piece) * (size_t)(a->npieces + 1));
-                    Piece* p = &a->pieces[a->npieces];
-                    p->x = x;
-                    p->y = y;
-                    p->w = rg->w - x < span ? rg->w - x : span;
-                    p->h = rg->h - y < span ? rg->h - y : span;
+        for (int fine = 0; fine < 2; fine++) {
+            int limit = (int)(g_target->max_tex / (scale * (fine + 1)) + 1e-6);
+            limit -= limit % a->den;
+            int span = limit - gutter * 2 - 2;
+            Box* boxes = NULL;
+            int nb = 0;
+            for (int r = 0; r < a->nregions; r++) {
+                Region* rg = &a->regions[r];
+                if (rg->page != page || rg->fine != fine) continue;
+                if (rg->w + gutter * 2 <= limit && rg->h + gutter * 2 <= limit) {
                     boxes = xrealloc(boxes, sizeof(Box) * (size_t)(nb + 1));
-                    boxes[nb++] = (Box){r, a->npieces, x, y, p->w, p->h};
-                    a->npieces++;
-                    rg->npieces++;
+                    boxes[nb++] = (Box){r, -1, 0, 0, rg->w, rg->h};
+                    continue;
+                }
+                rg->split = a->nsplits++;
+                rg->first_piece = a->npieces;
+                for (int y = 0; y < rg->h; y += span) {
+                    for (int x = 0; x < rg->w; x += span) {
+                        a->pieces = xrealloc(a->pieces, sizeof(Piece) * (size_t)(a->npieces + 1));
+                        Piece* p = &a->pieces[a->npieces];
+                        p->x = x;
+                        p->y = y;
+                        p->w = rg->w - x < span ? rg->w - x : span;
+                        p->h = rg->h - y < span ? rg->h - y : span;
+                        boxes = xrealloc(boxes, sizeof(Box) * (size_t)(nb + 1));
+                        boxes[nb++] = (Box){r, a->npieces, x, y, p->w, p->h};
+                        a->npieces++;
+                        rg->npieces++;
+                    }
                 }
             }
+            if (nb) place(a, boxes, nb, page, limit, gutter, align, a->num * (fine + 1));
+            free(boxes);
         }
-        if (nb) place(a, boxes, nb, page, limit, gutter, align);
-        free(boxes);
     }
     Job j = {w, a};
     run_jobs(page_job, &j, w->npages, jobs);

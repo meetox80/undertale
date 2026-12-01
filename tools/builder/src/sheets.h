@@ -18,6 +18,7 @@ typedef struct {
     int split;
     int first_piece;
     int npieces;
+    int fine;
 } Region;
 
 typedef struct {
@@ -26,6 +27,7 @@ typedef struct {
     int format;
     int stride, rows;
     int page;
+    int num;
     Buf data;
     uint32_t raw_len;
     uint32_t palette[256];
