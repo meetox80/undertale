@@ -58,7 +58,7 @@ static uint64_t g_stat_load_bytes = 0;
 static uint64_t g_stat_evictions = 0;
 static uint64_t g_stat_failures = 0;
 #if defined(__NDS__)
-static size_t g_tex_budget = 384u << 10;
+static size_t g_tex_budget = 512u << 10;
 #else
 static size_t g_tex_budget = 256u << 20;
 #endif
@@ -2058,11 +2058,19 @@ bool texture_ready(int tex) {
     if ((tex & ~TEX_INDEX) != TEX_PAGE) return false;
     int page = tex & TEX_INDEX;
     slot(-1);
+#if defined(__NDS__)
+    return page < (int)g_slots.size();
+#else
     return page < (int)g_slots.size() && g_slots[page].tex != nullptr;
+#endif
 }
 
 void texture_fetch(int tex) {
+#if defined(__NDS__)
+    (void)tex;
+#else
     if ((tex & ~TEX_INDEX) == TEX_PAGE) slot(tex & TEX_INDEX);
+#endif
 }
 
 gfx::Texture* surface_gfx(int id) {

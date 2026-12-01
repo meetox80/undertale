@@ -238,7 +238,7 @@ void init() {
     vramSetBankA(VRAM_A_TEXTURE);
     vramSetBankB(VRAM_B_TEXTURE);
     vramSetBankC(VRAM_C_TEXTURE);
-    vramSetBankD(VRAM_D_LCD);
+    vramSetBankD(VRAM_D_TEXTURE);
     vramSetBankE(VRAM_E_TEX_PALETTE);
     glInit();
     glEnable(GL_TEXTURE_2D | GL_BLEND);
@@ -330,6 +330,7 @@ static void resolve(Texture* t) {
     submit(list);
     glFlush(GL_TRANS_MANUALSORT);
     swiWaitForVBlank();
+    vramSetBankD(VRAM_D_LCD);
     REG_DISPCAPCNT = DCAP_ENABLE | DCAP_MODE(DCAP_MODE_A) | DCAP_SRC_A(DCAP_SRC_A_3DONLY) | DCAP_SIZE(DCAP_SIZE_256x192) | DCAP_BANK(DCAP_BANK_VRAM_D);
     swiWaitForVBlank();
     while (REG_DISPCAPCNT & DCAP_ENABLE) swiWaitForVBlank();
@@ -345,6 +346,7 @@ static void resolve(Texture* t) {
             for (int x = 0; x < t->w; x++) dst[x] = src[x];
         }
     }
+    vramSetBankD(VRAM_D_TEXTURE);
     if (!t->copy || !upload_into(t, GL_RGBA, t->copy, nullptr, bytes)) plat::log("gfx: no memory to keep a %d x %d target", t->w, t->h);
     REG_MASTER_BRIGHT = 0;
 #if defined(PORT_DEV)
