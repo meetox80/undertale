@@ -105,7 +105,7 @@ static std::vector<uint8_t> g_static_ok;
 static int64_t g_owner = 0;
 
 #if defined(__NDS__)
-constexpr int STACK = 4096;
+constexpr int STACK = 2048;
 #else
 constexpr int STACK = 32768;
 #endif
