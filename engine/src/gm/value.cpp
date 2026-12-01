@@ -59,13 +59,9 @@ std::vector<Value>& array_items(Array* a) {
     return a->rows[0];
 }
 
-int64_t Value::integer() const {
+int64_t Value::integer_slow() const {
     switch (k) {
         case Kind::Real: {
-            if (r > -2147483648.0 && r < 2147483648.0) {
-                int32_t t = (int32_t)r;
-                if ((double)t == r) return t;
-            }
             if (std::isnan(r)) return 0;
             if (r >= 9.2e18) return INT64_MAX;
             if (r <= -9.2e18) return INT64_MIN;

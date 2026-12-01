@@ -134,7 +134,14 @@ struct Value {
             default: return 0;
         }
     }
-    int64_t integer() const;
+    int64_t integer() const {
+        if (k == Kind::Real && r > -2147483648.0 && r < 2147483648.0) {
+            int32_t t = (int32_t)r;
+            if ((double)t == r) return t;
+        }
+        return integer_slow();
+    }
+    int64_t integer_slow() const;
     int as_int() const { return (int)integer(); }
     bool truthy() const {
         switch (k) {

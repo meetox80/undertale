@@ -552,16 +552,27 @@ int64_t array_owner(Frame& f) { return g_flat_arrays ? g_owner : (int64_t)(intpt
 
 static inline int64_t owner_for(const void* p) { return g_flat_arrays ? g_owner : (int64_t)(intptr_t)p; }
 
-static int arg_slot(int id, int index) {
+static constexpr int ARG_UNKNOWN = -3;
+static constexpr int ARG_INDEXED = -2;
+static std::vector<int> g_arg_kind;
+
+static int arg_kind(int id) {
     const std::string& n = g_vars.names[id];
     if (n.size() < 8 || n.compare(0, 8, "argument") != 0) return -1;
-    if (n.size() == 8) return index;
+    if (n.size() == 8) return ARG_INDEXED;
     int k = 0;
     for (size_t i = 8; i < n.size(); i++) {
         if (n[i] < '0' || n[i] > '9') return -1;
         k = k * 10 + (n[i] - '0');
     }
     return k;
+}
+
+static int arg_slot(int id, int index) {
+    if (id >= (int)g_arg_kind.size()) g_arg_kind.resize(g_vars.names.size(), ARG_UNKNOWN);
+    int& k = g_arg_kind[id];
+    if (k == ARG_UNKNOWN) k = arg_kind(id);
+    return k == ARG_INDEXED ? index : k;
 }
 
 static Value* local_by_id(Frame& f, uint32_t cls, uint32_t id) {
@@ -1004,7 +1015,17 @@ Value run_code(int code, Instance* self, Instance* other, Value* args, int argc)
                         if (vt == VT_ARRAY) {
                             int index = (int)pop().integer();
                             Value who = pop_target();
-                            push(get_var(f, who, ref, index));
+                            uint32_t cls = (ref >> 24) & 7;
+                            uint32_t id = ref & 0xFFFFFF;
+                            const Value* hit = nullptr;
+                            if (cls == VC_LOCAL) hit = &f.locals[id];
+                            else if (cls == VC_NORMAL && who.k == Kind::Real) {
+                                int wi = who.as_int();
+                                if (wi == GLOBAL) hit = R->global_self.vars.find((int)id);
+                                else if (wi == SELF && f.self && !plain_struct(f.self)) hit = f.self->vars.find((int)id);
+                            }
+                            if (hit) push(index_of(*hit, index));
+                            else push(get_var(f, who, ref, index));
                         } else if (vt == VT_STACKTOP) {
                             Value who = pop_target();
                             push(get_var(f, who, ref, -1));
@@ -1043,7 +1064,14 @@ Value run_code(int code, Instance* self, Instance* other, Value* args, int argc)
                             Value who = pop_target();
                             push(get_var(f, who, ref, -1));
                         } else {
-                            push(get_var(f, Value((double)inst), ref, -1));
+                            uint32_t cls = (ref >> 24) & 7;
+                            uint32_t id = ref & 0xFFFFFF;
+                            const Value* hit = nullptr;
+                            if (cls == VC_LOCAL) hit = &f.locals[id];
+                            else if (cls == VC_NORMAL && inst == GLOBAL) hit = R->global_self.vars.find((int)id);
+                            else if (cls == VC_NORMAL && inst == SELF && f.self && !plain_struct(f.self)) hit = f.self->vars.find((int)id);
+                            if (hit) push(*hit);
+                            else push(get_var(f, Value((double)inst), ref, -1));
                         }
                         pc += 8;
                         break;
@@ -1071,6 +1099,19 @@ Value run_code(int code, Instance* self, Instance* other, Value* args, int argc)
                 }
                 uint32_t ref = word(base + pc + 4);
                 uint32_t vt = (ref >> 24) & 0xF8;
+                if (vt != VT_ARRAY && vt != VT_STACKTOP && t1 != T_INT) {
+                    uint32_t cls = (ref >> 24) & 7;
+                    uint32_t id = ref & 0xFFFFFF;
+                    Value* slot = nullptr;
+                    if (cls == VC_LOCAL) slot = &f.locals[id];
+                    else if (cls == VC_NORMAL && lo == GLOBAL) slot = &R->global_self.vars.get((int)id);
+                    else if (cls == VC_NORMAL && lo == SELF && f.self) slot = &f.self->vars.get((int)id);
+                    if (slot) {
+                        *slot = pop();
+                        pc += 8;
+                        break;
+                    }
+                }
                 Value v;
                 if (t1 == T_INT) v = pop();
                 Value who((double)lo);
@@ -1087,7 +1128,8 @@ Value run_code(int code, Instance* self, Instance* other, Value* args, int argc)
                 break;
             }
             case OP_POPZ:
-                pop();
+                if (g_sp > g_floor && g_stack[g_sp - 1].k == Kind::Real) g_sp--;
+                else pop();
                 pc += 4;
                 break;
             case OP_DUP: {
@@ -1112,7 +1154,9 @@ Value run_code(int code, Instance* self, Instance* other, Value* args, int argc)
                 if (g_sp > frame_base) {
                     Value& v = g_stack[g_sp - 1];
                     if (t2 == T_BOOL && !v.is_str()) v = Value(v.truthy());
-                    else if ((t2 == T_INT || t2 == T_LONG) && v.k == Kind::Real) v = Value(std::trunc(v.r));
+                    else if ((t2 == T_INT || t2 == T_LONG) && v.k == Kind::Real) {
+                        if (!(v.r > -2147483648.0 && v.r < 2147483648.0 && (double)(int32_t)v.r == v.r)) v.r = std::trunc(v.r);
+                    }
                     else if (t2 == T_DOUBLE && v.k == Kind::Int64) v = Value((double)v.i);
                     g_size[g_sp - 1] = SIZE[t2];
                 }
@@ -1130,6 +1174,16 @@ Value run_code(int code, Instance* self, Instance* other, Value* args, int argc)
             case OP_XOR:
             case OP_SHL:
             case OP_SHR: {
+                if ((op == OP_ADD || op == OP_SUB || op == OP_MUL) && g_sp - 2 >= g_floor && g_stack[g_sp - 1].k == Kind::Real &&
+                    g_stack[g_sp - 2].k == Kind::Real) {
+                    double y = g_stack[g_sp - 1].r;
+                    double& x = g_stack[g_sp - 2].r;
+                    x = op == OP_ADD ? x + y : (op == OP_SUB ? x - y : x * y);
+                    g_sp--;
+                    g_size[g_sp - 1] = std::max(SIZE[t1], SIZE[t2]);
+                    pc += 4;
+                    break;
+                }
                 Value b = pop();
                 Value a = pop();
                 push(arith(op, a, b), std::max(SIZE[t1], SIZE[t2]));
@@ -1151,6 +1205,24 @@ Value run_code(int code, Instance* self, Instance* other, Value* args, int argc)
                 break;
             }
             case OP_CMP: {
+                if (g_sp - 2 >= g_floor && g_stack[g_sp - 1].k == Kind::Real && g_stack[g_sp - 2].k == Kind::Real) {
+                    double x = g_stack[g_sp - 2].r, y = g_stack[g_sp - 1].r;
+                    int c = std::fabs(x - y) < 0.00001 ? 0 : (x < y ? -1 : 1);
+                    bool res = false;
+                    switch ((w >> 8) & 0xFF) {
+                        case 1: res = c < 0; break;
+                        case 2: res = c <= 0; break;
+                        case 3: res = c == 0; break;
+                        case 4: res = c != 0; break;
+                        case 5: res = c >= 0; break;
+                        case 6: res = c > 0; break;
+                    }
+                    g_sp--;
+                    g_stack[g_sp - 1].r = res ? 1 : 0;
+                    g_size[g_sp - 1] = 4;
+                    pc += 4;
+                    break;
+                }
                 Value b = pop();
                 Value a = pop();
                 push(Value(cmp((w >> 8) & 0xFF, a, b)), 4);
@@ -1158,8 +1230,14 @@ Value run_code(int code, Instance* self, Instance* other, Value* args, int argc)
                 break;
             }
             case OP_B: pc = branch_target(w, pc); break;
-            case OP_BT: pc = pop().truthy() ? branch_target(w, pc) : pc + 4; break;
-            case OP_BF: pc = !pop().truthy() ? branch_target(w, pc) : pc + 4; break;
+            case OP_BT:
+            case OP_BF: {
+                bool t;
+                if (g_sp > g_floor && g_stack[g_sp - 1].k == Kind::Real) t = g_stack[--g_sp].r > 0.5;
+                else t = pop().truthy();
+                pc = t == (op == OP_BT) ? branch_target(w, pc) : pc + 4;
+                break;
+            }
             case OP_PUSHENV: {
                 Value target = pop_target();
                 Env e;
