@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -45,6 +46,8 @@ enum Op : uint8_t {
     OP_PUSHLOC = 0xC1,
     OP_PUSHGLB = 0xC2,
     OP_PUSHBLTN = 0xC3,
+    OP_FUSED_FIRST = 0xE0,
+    OP_FUSED_LAST = 0xE3,
     OP_CALL = 0xD9,
     OP_BREAK = 0xFF,
 };
@@ -320,7 +323,7 @@ bool plnk_names(const Plnk& p, uint32_t count, uint32_t at, bool flagged, std::v
 
 static bool link_prelinked(Game& g) {
     Plnk p{g.plnk.data(), g.plnk.size()};
-    if (p.n < 64 || p.at(0) != 1) return false;
+    if (p.n < 64 || p.at(0) != 2) return false;
     if (p.at(4) != g.code_blob.size() || p.at(8) != g.vari.size() || p.at(12) != g.func.size() || p.at(16) != g.codes.size()) return false;
     std::vector<std::string> names, funcs;
     std::vector<uint8_t> flags;
@@ -423,7 +426,11 @@ static bool plnk_matches(Game& g) {
     std::vector<std::string> got_funcs;
     for (auto& f : g_funcs) got_funcs.push_back(f.name);
     size_t diff = 0;
-    for (size_t i = 0; i < want_code.size(); i++) diff += want_code[i] != g.code_blob[i];
+    for (size_t i = 0; i < want_code.size(); i++) {
+        const uint8_t got = g.code_blob[i];
+        const bool fused = (i & 3) == 3 && got >= OP_FUSED_FIRST && got <= OP_FUSED_LAST && want_code[i] == got - 0x20;
+        diff += want_code[i] != got && !fused;
+    }
     bool slots_ok = true;
     for (size_t c = 0; c < g.codes.size(); c++) slots_ok = slots_ok && g.codes[c].slots == want_slots[c];
     bool ok = !diff && slots_ok && g_local_ids == want_locals && g_builtin_var == want_builtin && got_funcs == want_funcs;
@@ -574,7 +581,7 @@ static bool link_paged(Game& g) {
     g.plnk.clear();
     if (g.plnk_len < 64 || !read_range(g, g.plnk_base, h, 64)) return false;
     Plnk hp{h, 64};
-    if (hp.at(0) != 1 || hp.at(4) != g.code_len || hp.at(8) != g.vari_len || hp.at(12) != g.func_len || hp.at(16) != g.codes.size()) return false;
+    if (hp.at(0) != 2 || hp.at(4) != g.code_len || hp.at(8) != g.vari_len || hp.at(12) != g.func_len || hp.at(16) != g.codes.size()) return false;
     uint32_t roots_at = hp.at(44), nroots = hp.at(40);
     if (roots_at > g.plnk_len || (size_t)roots_at + (size_t)nroots * 32 > g.plnk_len) return false;
     struct Reader {
@@ -1039,7 +1046,7 @@ static void set_var(Frame& f, const Value& who, uint32_t ref, int index, const V
             }
             int slot = arg_slot((int)id, index);
             if (slot < 0 || slot >= f.cap) return;
-            while (f.argc <= slot) f.args[f.argc++] = Value();
+            while (f.argc <= slot) new (&f.args[f.argc++]) Value();
             if (g_vars.names[id].size() == 8) f.args[slot] = v;
             else assign(f.args[slot], index, v, owner_for(f.args));
             return;
@@ -1069,7 +1076,7 @@ static Value* write_slot(Frame& f, const Value& who, uint32_t ref) {
         if (inst == ARGUMENT) {
             int slot = arg_slot((int)id, 0);
             if (slot < 0 || slot >= f.cap) return nullptr;
-            while (f.argc <= slot) f.args[f.argc++] = Value();
+            while (f.argc <= slot) new (&f.args[f.argc++]) Value();
             return &f.args[slot];
         }
         if (inst == GLOBAL && cls != VC_BUILTIN) return &R->global_self.vars.get((int)id);
@@ -1282,6 +1289,14 @@ static uint8_t g_hot_size[16] PORT_FAST_DATA = {8, 4, 4, 8, 4, 16, 4, 4, 4, 4, 4
 #define HOT_FN __attribute__((noinline))
 #endif
 
+__attribute__((always_inline)) static inline bool same_text(const std::string& a, const std::string& b) {
+    const size_t n = a.size();
+    if (n != b.size()) return false;
+    if (n == 0) return true;
+    if (a[0] != b[0]) return false;
+    return n == 1 || std::memcmp(a.data() + 1, b.data() + 1, n - 1) == 0;
+}
+
 HOT_FN static uint32_t hot_run(const uint8_t* base, uint32_t pc, uint32_t len, Frame& f) {
     Value* const stk = g_stack;
     uint8_t* const sz = g_size;
@@ -1401,6 +1416,66 @@ HOT_FN static uint32_t hot_run(const uint8_t* base, uint32_t pc, uint32_t len, F
                 sp++;
                 break;
             }
+            case OP_FUSED_FIRST:
+            case OP_FUSED_FIRST + 1:
+            case OP_FUSED_FIRST + 2:
+            case OP_FUSED_LAST: {
+                const uint32_t ref = iword(base + pc + 4);
+                const uint32_t op = (w >> 24) - 0x20;
+                const int inst = op == OP_PUSHLOC ? LOCAL : (op == OP_PUSHGLB ? GLOBAL : (int)(int16_t)(w & 0xFFFF));
+                const uint32_t cls = (ref >> 24) & 7;
+                const int id = (int)(ref & 0xFFFFFF);
+                const Value* hit = nullptr;
+                double builtin_value = 0;
+                if (cls == VC_LOCAL) hit = &locals[id];
+                else if (cls == VC_NORMAL) {
+                    if (inst == GLOBAL) hit = R->global_self.vars.find(id);
+                    else if (inst == SELF && self_ok) hit = self->vars.find(id);
+                    if (!hit) goto out;
+                } else if (cls == VC_BUILTIN) {
+                    if (inst != SELF || !self_ok || id >= boff_count || boff[id] < 0) goto out;
+                    builtin_value = *(const double*)((const char*)self + boff[id]);
+                } else goto out;
+                const uint32_t cw = iword(base + pc + 8);
+                const uint32_t ct = (cw >> 16) & 15;
+                uint32_t n;
+                bool res;
+                if (ct == T_STRING) {
+                    String* const c = const_string((int)iword(base + pc + 12));
+                    if (!hit || hit->k != Kind::Str || !c) goto out;
+                    const String* const x = hit->s;
+                    n = 8;
+                    res = (x == c || same_text(x->s, c->s)) == (((iword(base + pc + 8 + n) >> 8) & 0xFF) == 3);
+                } else {
+                    double y;
+                    if (ct == T_SHORT) {
+                        y = (double)(int16_t)(cw & 0xFFFF);
+                        n = 4;
+                    } else if (ct == T_INT || ct == T_BOOL) {
+                        y = (double)(int32_t)iword(base + pc + 12);
+                        n = 8;
+                    } else {
+                        const uint64_t b = (uint64_t)iword(base + pc + 12) | ((uint64_t)iword(base + pc + 16) << 32);
+                        std::memcpy(&y, &b, 8);
+                        n = 12;
+                    }
+                    if (hit && hit->k != Kind::Real) goto out;
+                    const double x = hit ? hit->r : builtin_value;
+                    const int c = real_cmp(x, y);
+                    switch ((iword(base + pc + 8 + n) >> 8) & 0xFF) {
+                        case 1: res = c < 0; break;
+                        case 2: res = c <= 0; break;
+                        case 3: res = c == 0; break;
+                        case 4: res = c != 0; break;
+                        case 5: res = c >= 0; break;
+                        case 6: res = c > 0; break;
+                        default: res = false; break;
+                    }
+                }
+                const uint32_t bw = iword(base + pc + 12 + n);
+                pc = res == ((bw >> 24) == OP_BT) ? branch_target(bw, pc + 12 + n) : pc + 16 + n;
+                break;
+            }
             case OP_POP: {
                 if (t1 == T_SHORT || sp <= floor) goto out;
                 const uint32_t ref = iword(base + pc + 4);
@@ -1441,7 +1516,7 @@ HOT_FN static uint32_t hot_run(const uint8_t* base, uint32_t pc, uint32_t len, F
                 if (sp <= floor || stk[sp - 1].k != Kind::Real) goto out;
                 Value& v = stk[sp - 1];
                 const uint32_t t2 = (w >> 20) & 15;
-                if (t2 == T_BOOL) v.r = v.r > 0.5 ? 1 : 0;
+                if (t2 == T_BOOL) v.r = real_truthy(v.r) ? 1 : 0;
                 else if (t2 == T_INT || t2 == T_LONG) {
                     if (!(v.r > -2147483648.0 && v.r < 2147483648.0 && (double)(int32_t)v.r == v.r)) v.r = __builtin_trunc(v.r);
                 }
@@ -1485,6 +1560,13 @@ HOT_FN static uint32_t hot_run(const uint8_t* base, uint32_t pc, uint32_t len, F
                         case 6: res = c > 0; break;
                         default: res = false; break;
                     }
+                } else if (ra.k == Kind::Str && rb.k == Kind::Str && (kind == 3 || kind == 4)) {
+                    String* const x = ra.s;
+                    String* const y = rb.s;
+                    res = (x == y || same_text(x->s, y->s)) == (kind == 3);
+                    if (!y->pinned) drop_string(y);
+                    if (!x->pinned) drop_string(x);
+                    rb.k = Kind::Undef;
                 } else {
                     res = cmp((int)kind, ra, rb);
                     rb.release();
@@ -1504,7 +1586,7 @@ HOT_FN static uint32_t hot_run(const uint8_t* base, uint32_t pc, uint32_t len, F
                 Value& top = stk[--sp];
                 bool t;
                 if (top.k == Kind::Real) {
-                    t = top.r > 0.5;
+                    t = real_truthy(top.r);
                 } else {
                     t = top.truthy();
                     top.release();
@@ -1730,15 +1812,21 @@ Value run_code(int code, Instance* self, Instance* other, Value* args, int argc)
     int outer_floor = g_floor;
     g_floor = frame_base;
     int cap = std::max(std::max(argc, c.args), 16);
-    Value small[16];
-    std::vector<Value> big;
-    Value* argv = small;
+    alignas(Value) unsigned char small[16 * sizeof(Value)];
+    std::unique_ptr<unsigned char[]> big;
+    Value* argv = reinterpret_cast<Value*>(small);
     if (cap > 16) {
-        big.resize(cap);
-        argv = big.data();
+        big.reset(new unsigned char[(size_t)cap * sizeof(Value)]);
+        argv = reinterpret_cast<Value*>(big.get());
     }
-    for (int i = 0; i < argc; i++) argv[i] = args[i];
+    for (int i = 0; i < argc; i++) new (&argv[i]) Value(args[i]);
     Frame f{self ? self : &R->global_self, other ? other : &R->global_self, locals, argv, argc, code, cap};
+    struct ArgGuard {
+        Frame& f;
+        ~ArgGuard() {
+            for (int i = 0; i < f.argc; i++) f.args[i].release();
+        }
+    } arg_guard{f};
     std::vector<Env> envs;
     Value result(0.0);
     if (g_flat_arrays) result = Value();
@@ -1750,6 +1838,7 @@ Value run_code(int code, Instance* self, Instance* other, Value* args, int argc)
         pc = hot_run(base, pc, len, f);
         if (pc >= len) break;
         uint32_t w = iword(base + pc);
+        if ((w >> 26) == (OP_FUSED_FIRST >> 2)) w -= 0x20000000u;
         uint8_t op = (uint8_t)(w >> 24);
         uint8_t t1 = (w >> 16) & 15;
         uint8_t t2 = (w >> 20) & 15;
@@ -2023,7 +2112,7 @@ Value run_code(int code, Instance* self, Instance* other, Value* args, int argc)
             case OP_BF: {
                 bool t;
                 if (g_sp > g_floor && g_stack[g_sp - 1].k == Kind::Real) {
-                    t = g_stack[--g_sp].r > 0.5;
+                    t = real_truthy(g_stack[--g_sp].r);
                 } else {
                     SYNC();
                     t = pop().truthy();

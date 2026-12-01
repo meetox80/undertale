@@ -4,6 +4,7 @@
 
 #include "crypto.h"
 #include "pak.h"
+#include "plnk.h"
 #include "ps2disc.h"
 #include "ps3pkg.h"
 #include "qoi.h"
@@ -343,6 +344,39 @@ static void test_video(void) {
     remove(path);
 }
 
+static void put_words(uint8_t* out, const uint32_t* w, int n) {
+    for (int i = 0; i < n; i++) {
+        out[i * 4] = (uint8_t)w[i];
+        out[i * 4 + 1] = (uint8_t)(w[i] >> 8);
+        out[i * 4 + 2] = (uint8_t)(w[i] >> 16);
+        out[i * 4 + 3] = (uint8_t)(w[i] >> 24);
+    }
+}
+
+static void test_plnk_fuse(void) {
+    const uint32_t words[] = {
+        0xC005FFFF, 0xA0000007, 0x840F0003, 0x15220300, 0xB8000004,
+        0xC005FFFB, 0xA0000009, 0xC0060000, 0x00000011, 0x15660300, 0xB7000002,
+        0xC0050000, 0x00000005, 0x840F0001, 0x15220300, 0xB8000002,
+        0xC005FFFE, 0xA0000007, 0x840F0003, 0x15220300, 0xB8000004,
+        0xC005FFFF, 0xA0000007, 0xC0060000, 0x00000011, 0x15660100, 0xB8000002,
+        0xC1050000, 0xA2000001, 0xC0000000, 0x00000000, 0x40240000, 0x15200600, 0xB7000002,
+        0xC2050000, 0xA0000004, 0xC0020000, 0x00000009, 0x15220400, 0xB8000002,
+        0xC005FFFF, 0xA0000001, 0x840F0001, 0x0B000000, 0xB8000002,
+    };
+    enum { N = (int)(sizeof(words) / sizeof(words[0])) };
+    const int fused[] = {0, 5, 27, 34};
+    uint8_t code[N * 4], want[N * 4];
+    put_words(code, words, N);
+    memcpy(want, code, sizeof(want));
+    for (size_t i = 0; i < sizeof(fused) / sizeof(fused[0]); i++) want[fused[i] * 4 + 3] |= 0x20;
+    CHECK(plnk_fuse(code, sizeof(code)) == 4);
+    CHECK(!memcmp(code, want, sizeof(code)));
+    CHECK(rd32(code) == 0xE005FFFF && rd32(code + 27 * 4) == 0xE1050000 && rd32(code + 34 * 4) == 0xE2050000);
+    CHECK(plnk_fuse(code, sizeof(code)) == 0 && !memcmp(code, want, sizeof(code)));
+    CHECK(plnk_fuse(code, 12) == 0 && plnk_fuse(code, 0) == 0);
+}
+
 int main(void) {
     test_crypto();
     test_3dsx_pack();
@@ -354,6 +388,7 @@ int main(void) {
     test_texture_order();
     test_theme_text();
     test_video();
+    test_plnk_fuse();
     printf("%d checks, %d failed\n", g_run, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -8,8 +8,28 @@
 #define LOCAL_INST (-7)
 #define VC_BUILTIN_FLAG 0x80000000u
 #define OP_PUSH 0xC0
+#define OP_PUSHLOC 0xC1
+#define OP_PUSHGLB 0xC2
+#define OP_PUSHBLTN 0xC3
+#define OP_PUSHI 0x84
+#define OP_POP 0x45
+#define OP_CMP 0x15
+#define OP_BT 0xB7
+#define OP_BF 0xB8
+#define OP_CALL 0xD9
+#define OP_BREAK 0xFF
+#define OP_FUSED 0x20
+#define T_DOUBLE 0
 #define T_INT 2
+#define T_LONG 3
+#define T_BOOL 4
+#define T_VAR 5
+#define T_STRING 6
 #define T_FUNC 9
+#define T_SHORT 15
+#define VT_NORMAL 0xA0u
+#define INST_SELF (-1)
+#define INST_GLOBAL (-5)
 
 typedef struct {
     uint32_t at, len;
@@ -109,6 +129,65 @@ static void put_names(Buf* out, char** names, const uint32_t* lens, const uint8_
         buf_u16(out, (uint16_t)lens[i]);
         buf_put(out, names[i], lens[i]);
     }
+}
+
+static uint32_t insn_len(uint32_t w) {
+    uint32_t op = w >> 24, t1 = (w >> 16) & 15;
+    if (op >> 2 == (OP_PUSH | OP_FUSED) >> 2) op -= OP_FUSED;
+    if (op >= OP_PUSH && op <= OP_PUSHBLTN) return t1 == T_DOUBLE || t1 == T_LONG ? 12 : t1 == T_SHORT ? 4 : 8;
+    if (op == OP_POP) return t1 == T_SHORT ? 4 : 8;
+    if (op == OP_CALL) return 8;
+    if (op == OP_BREAK) return t1 == T_INT ? 8 : 4;
+    return 4;
+}
+
+static uint32_t const_len(uint32_t w, int* text) {
+    uint32_t op = w >> 24, t1 = (w >> 16) & 15;
+    *text = 0;
+    if (op == OP_PUSHI) return t1 == T_SHORT ? 4 : 0;
+    if (op != OP_PUSH) return 0;
+    if (t1 == T_SHORT) return 4;
+    if (t1 == T_INT || t1 == T_BOOL) return 8;
+    if (t1 == T_DOUBLE) return 12;
+    if (t1 == T_STRING) {
+        *text = 1;
+        return 8;
+    }
+    return 0;
+}
+
+static int fusable(const uint8_t* code, uint32_t pc, uint32_t len) {
+    uint32_t w = rd32(code + pc);
+    uint32_t op = w >> 24;
+    if (op < OP_PUSH || op > OP_PUSHBLTN || ((w >> 16) & 15) != T_VAR || pc + 8 > len) return 0;
+    if (((rd32(code + pc + 4) >> 24) & 0xF8u) != VT_NORMAL) return 0;
+    int inst = (int16_t)(w & 0xFFFF);
+    if (!(op == OP_PUSHLOC || op == OP_PUSHGLB || inst == INST_SELF || (op == OP_PUSH && inst == INST_GLOBAL))) return 0;
+    if (pc + 12 > len) return 0;
+    int text;
+    uint32_t n = const_len(rd32(code + pc + 8), &text);
+    if (!n || (uint64_t)pc + 8 + n + 8 > len) return 0;
+    uint32_t cmp = rd32(code + pc + 8 + n);
+    uint32_t kind = (cmp >> 8) & 0xFF;
+    if ((cmp >> 24) != OP_CMP || kind < 1 || kind > 6 || (text && kind != 3 && kind != 4)) return 0;
+    uint32_t br = rd32(code + pc + 12 + n) >> 24;
+    return br == OP_BT || br == OP_BF;
+}
+
+int plnk_fuse(uint8_t* code, uint32_t len) {
+    int fused = 0;
+    uint32_t pc = 0;
+    while (pc + 4 <= len) {
+        uint32_t w = rd32(code + pc);
+        uint32_t n = insn_len(w);
+        if (pc + n > len) break;
+        if (fusable(code, pc, len)) {
+            wr32(code + pc, w | ((uint32_t)OP_FUSED << 24));
+            fused++;
+        }
+        pc += n;
+    }
+    return fused;
 }
 
 int plnk_build(const Win* w, Buf* out) {
@@ -228,6 +307,11 @@ int plnk_build(const Win* w, Buf* out) {
             if ((op >> 24) == OP_PUSH && ((op >> 16) & 15) == T_INT) wr32(code + at, (op & 0xFFF0FFFFu) | ((uint32_t)T_FUNC << 16));
             addr += ref & 0x07FFFFFFu;
         }
+    }
+
+    for (int r = 0; r < nroots; r++) {
+        const Code* c = &codes[roots[r].code];
+        if ((uint64_t)c->at + c->len <= cc->len) plnk_fuse(code + c->at, c->len);
     }
 
     buf_zero(out, 64);

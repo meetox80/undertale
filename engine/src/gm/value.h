@@ -33,7 +33,46 @@ __attribute__((always_inline)) static inline bool integral_bits(uint32_t hi, uin
     if (e < 20) return lo == 0 && (hi & (0xFFFFFu >> e)) == 0;
     return (lo & (0xFFFFFFFFu >> (e - 20))) == 0;
 }
+
+__attribute__((always_inline)) static inline bool bits_to_int(uint32_t hi, uint32_t lo, int32_t& out) {
+    const uint32_t exp = (hi >> 20) & 0x7FF;
+    if (exp < 1023) {
+        out = 0;
+        return ((hi << 1) | lo) == 0;
+    }
+    const uint32_t e = exp - 1023;
+    if (e > 30) return false;
+    const uint32_t mhi = (hi & 0xFFFFFu) | 0x100000u;
+    const uint32_t s = 52 - e;
+    uint32_t v;
+    if (s >= 32) {
+        const uint32_t sh = s - 32;
+        if (lo != 0 || (mhi & ((1u << sh) - 1)) != 0) return false;
+        v = mhi >> sh;
+    } else {
+        if ((lo & ((1u << s) - 1)) != 0) return false;
+        v = (mhi << (32 - s)) | (lo >> s);
+    }
+    out = (hi >> 31) ? -(int32_t)v : (int32_t)v;
+    return true;
+}
+
+__attribute__((always_inline)) static inline bool bits_over_half(uint32_t hi, uint32_t lo) {
+    if ((int32_t)hi < 0) return false;
+    if (hi < 0x7FF00000u) return hi > 0x3FE00000u || (hi == 0x3FE00000u && lo != 0);
+    return hi == 0x7FF00000u && lo == 0;
+}
 #endif
+
+__attribute__((always_inline)) static inline bool real_truthy(double x) {
+#if defined(__NDS__)
+    uint64_t u;
+    std::memcpy(&u, &x, 8);
+    return bits_over_half((uint32_t)(u >> 32), (uint32_t)u);
+#else
+    return x > 0.5;
+#endif
+}
 
 __attribute__((always_inline)) static inline int real_cmp(double x, double y) {
 #if defined(__NDS__)
@@ -162,17 +201,26 @@ struct Value {
         }
     }
     int64_t integer() const {
+#if defined(__NDS__)
+        if (k == Kind::Real) {
+            uint64_t u;
+            std::memcpy(&u, &r, 8);
+            int32_t t;
+            if (bits_to_int((uint32_t)(u >> 32), (uint32_t)u, t)) return t;
+        }
+#else
         if (k == Kind::Real && r > -2147483648.0 && r < 2147483648.0) {
             int32_t t = (int32_t)r;
             if ((double)t == r) return t;
         }
+#endif
         return integer_slow();
     }
     int64_t integer_slow() const;
     int as_int() const { return (int)integer(); }
     bool truthy() const {
         switch (k) {
-            case Kind::Real: return r > 0.5;
+            case Kind::Real: return real_truthy(r);
             case Kind::Int64: return i > 0;
             case Kind::Ptr: return p != nullptr;
             case Kind::Struct:
