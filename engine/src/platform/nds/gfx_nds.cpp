@@ -236,10 +236,10 @@ bool texture_lost(const Texture*) { return false; }
 static void projection(int w, int h) {
     glViewport(0, 0, 255, 191);
     glMatrixMode(GL_PROJECTION);
-    glLoadIdentity();
     (void)w;
     (void)h;
-    glOrthof32(0, inttof32(1), inttof32(3) / 4, 0, -inttof32(1), inttof32(1));
+    static const m4x4 ortho = {{8192, 0, 0, 0, 0, -10923, 0, 0, 0, 0, -4096, 0, -4096, 4096, 0, 4096}};
+    glLoadMatrix4x4(&ortho);
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
 }
