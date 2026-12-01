@@ -177,6 +177,7 @@ alignas(8) static uint8_t g_watcher_stack[8192];
 static int watcher(void*) {
     uint64_t last = 0;
     unsigned still = 0;
+    unsigned loading = 0;
     for (;;) {
         threadSleep(1000000);
         if (g_crashed) continue;
@@ -184,12 +185,19 @@ static int watcher(void*) {
         if (now != last) {
             if (still >= 3) note("stall: frames resumed after %u s", still);
             still = 0;
+            loading = 0;
             last = now;
+            continue;
+        }
+        const char* phase = crumb::g_phase ? crumb::g_phase : "";
+        if (std::strncmp(phase, "game: load", 10) == 0) {
+            float done = plat::progress();
+            if (++loading % 3 == 0) plat::log("loading: %d%% after %u s", done > 0 ? (int)(done * 100) : 0, loading);
             continue;
         }
         still++;
         if (still == 3 || still % 10 == 0) {
-            note("stall: no frame for %u s, in %s, script %s, room %s, card reads running %u", still, crumb::g_phase ? crumb::g_phase : "",
+            note("stall: no frame for %u s, in %s, script %s, room %s, card reads running %u", still, phase,
                  crumb::g_code ? crumb::g_code : "", crumb::g_room, (unsigned)crumb::io_in_flight());
             sync();
         }
