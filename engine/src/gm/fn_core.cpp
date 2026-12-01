@@ -58,7 +58,11 @@ static uint32_t first_cp(const std::string& s) {
 static std::string substr_chars(const std::string& s, int start, int count) {
     if (count <= 0) return std::string();
     size_t a = utf8_offset(s, (size_t)std::max(0, start));
-    size_t b = utf8_offset(s.substr(a), (size_t)count) + a;
+    size_t b = a;
+    for (; b < s.size() && count > 0; count--) {
+        b++;
+        while (b < s.size() && ((unsigned char)s[b] & 0xC0) == 0x80) b++;
+    }
     return s.substr(a, b - a);
 }
 
@@ -226,7 +230,10 @@ static Value v_string_upper(Frame&, Value* a, int) { return Value(upper(text(a[0
 static Value v_string_char_at(Frame&, Value* a, int) {
     int i = inum(a[1]);
     if (i < 1) i = 1;
-    return Value(substr_chars(text(a[0]), i - 1, 1));
+    std::string made;
+    if (!a[0].is_str()) made = to_string(a[0]);
+    const std::string& s = a[0].is_str() ? a[0].str() : made;
+    return Value(substr_chars(s, i - 1, 1));
 }
 
 static Value v_string_copy(Frame&, Value* a, int) {

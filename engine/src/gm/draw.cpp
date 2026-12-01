@@ -200,7 +200,7 @@ static void free_effects() {
 }
 
 static uint32_t argb(uint32_t c, double a) {
-    int al = (int)std::lround(std::clamp(a, 0.0, 1.0) * 255.0);
+    int al = a >= 1.0 ? 255 : (int)std::lround(std::clamp(a, 0.0, 1.0) * 255.0);
     return (c & 0xFFFFFFu) | ((uint32_t)al << 24);
 }
 
@@ -1426,6 +1426,15 @@ static std::vector<std::u32string> split_lines(const std::string& s, double sep_
     return out;
 }
 
+static bool lone_char(const std::string& s, std::u32string& out) {
+    if (s.empty() || s.size() > 4) return false;
+    size_t i = 0;
+    uint32_t ch = next_char(s, i);
+    if (i != s.size() || ch == '\n' || ch == '\r' || (ch == '#' && newline_hash())) return false;
+    out.assign(1, ch);
+    return true;
+}
+
 static double u32_width(const Font* f, const std::u32string& s) {
     if (!f) return 0;
     int units = 0;
@@ -1484,29 +1493,43 @@ void draw_text(double x, double y, const std::string& s, double sep, double w, d
             ys *= k;
         }
     }
-    auto lines = split_lines(s, w, f);
-    double lh = sep < 0 ? line_height(f) : sep;
-    double total_h = lh * (double)lines.size();
+    std::u32string lone;
+    std::vector<std::u32string> split;
+    const std::u32string* lines = &lone;
+    size_t count = 1;
+    if (!lone_char(s, lone)) {
+        split = split_lines(s, w, f);
+        lines = split.data();
+        count = split.size();
+    }
     double asc = g_game->gms2() ? f->ascender_offset : 0;
     bool grad = !(c1 == c2 && c2 == c3 && c3 == c4);
+    bool measured = count > 1 || g_draw.valign != 0 || grad;
+    double lh = !measured ? 0 : sep < 0 ? line_height(f) : sep;
+    double total_h = measured ? lh * (double)count : 0;
     double max_w = 0;
     if (grad) {
-        for (const auto& line : lines) max_w = std::max(max_w, u32_width(f, line));
+        for (size_t n = 0; n < count; n++) max_w = std::max(max_w, u32_width(f, lines[n]));
     }
     double oy = 0;
     if (g_draw.valign == 1) oy = -total_h / 2;
     else if (g_draw.valign == 2) oy = -total_h;
-    double r = -angle * M_PI / 180.0;
-    double ca = std::cos(r), sa = std::sin(r);
     bool plain = angle == 0;
+    double ca = 1, sa = 0;
+    if (!plain) {
+        double r = -angle * M_PI / 180.0;
+        ca = std::cos(r);
+        sa = std::sin(r);
+    }
     float left_x = (float)x, wide = (float)xs, tall = (float)ys, font_x = f->sx, font_y = f->sy;
     uint32_t base = argb(c1, alpha);
     double ly = oy - asc;
-    for (const auto& line : lines) {
+    for (size_t n = 0; n < count; n++) {
+        const std::u32string& line = lines[n];
         float lx = 0;
         if (g_draw.halign == 1) lx = (float)-std::floor(u32_width(f, line) / 2);
         else if (g_draw.halign == 2) lx = (float)-u32_width(f, line);
-        float row = (float)ly, row_y = (float)(y + ly * ys);
+        float row = (float)ly, row_y = ly == 0 ? (float)y : (float)(y + ly * ys);
         for (uint32_t ch : line) {
             const Glyph* g = f->find(ch);
             if (!g) {

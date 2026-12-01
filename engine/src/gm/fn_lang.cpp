@@ -1758,6 +1758,7 @@ static Value v_string_trim_start(Frame&, Value* a, int n) {
 }
 
 static Value v_string_hash_to_newline(Frame&, Value* a, int) {
+    if (a[0].is_str() && a[0].str().find('#') == std::string::npos) return a[0];
     std::string s = text(a[0]), out;
     out.reserve(s.size() + 8);
     for (size_t i = 0; i < s.size(); i++) {

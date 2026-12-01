@@ -470,11 +470,12 @@ void pager_evict(size_t need) {
 }
 
 PagedRoot* pager_fetch(int code) {
-    for (PagedRoot* r : g_pager.cache) {
-        if (r->code == code) {
-            r->used = ++g_pager.clock;
-            return r;
-        }
+    for (size_t i = 0; i < g_pager.cache.size(); i++) {
+        PagedRoot* r = g_pager.cache[i];
+        if (r->code != code) continue;
+        r->used = ++g_pager.clock;
+        if (i) std::swap(g_pager.cache[i], g_pager.cache[i / 2]);
+        return r;
     }
     if (code < 0 || code >= (int)g_pager.entry_of_code.size() || g_pager.entry_of_code[code] == 0xFFFF) return nullptr;
     uint8_t e[32];
@@ -1170,6 +1171,32 @@ static int branch_target(uint32_t w, uint32_t pc) {
     return (int)pc + off * 4;
 }
 
+class CallArgs {
+    union {
+        Value small[16];
+    };
+    std::vector<Value> big;
+    int used = 0;
+
+public:
+    Value* data;
+
+    explicit CallArgs(int count) {
+        if (count > 16) {
+            big.resize(count);
+            data = big.data();
+            return;
+        }
+        for (Value& v : small) new (&v) Value();
+        used = count;
+        data = small;
+    }
+
+    ~CallArgs() {
+        for (int i = 0; i < used; i++) small[i].~Value();
+    }
+};
+
 Value call_function(int fn, Frame& f, Value* args, int argc) {
     if (fn < 0 || fn >= (int)g_funcs.size()) return Value();
     FuncRef& r = g_funcs[fn];
@@ -1642,13 +1669,8 @@ Value run_code(int code, Instance* self, Instance* other, Value* args, int argc)
                     fnv = pop();
                     selfv = pop();
                 }
-                Value small_args[16];
-                std::vector<Value> big_args;
-                Value* av = small_args;
-                if (count > 16) {
-                    big_args.resize(count);
-                    av = big_args.data();
-                }
+                CallArgs call_args(count);
+                Value* av = call_args.data;
                 for (int i = 0; i < count; i++) av[i] = pop();
                 if (op == OP_CALL) {
                     push(call_function((int)(word(base + pc + 4) & 0xFFFFFF), f, av, count));
