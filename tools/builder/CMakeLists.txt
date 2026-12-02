@@ -35,6 +35,15 @@ add_custom_command(OUTPUT ${GEN}/embedded_banner_template.c
   COMMAND undertale_embed ${CMAKE_CURRENT_SOURCE_DIR}/assets/banner.bin ${GEN}/embedded_banner_template.c embedded_banner_template
   DEPENDS undertale_embed ${CMAKE_CURRENT_SOURCE_DIR}/assets/banner.bin)
 set(ASSET_BLOBS ${GEN}/embedded_banner_template.c)
+foreach(pair "undertale.usage:embedded_usage_undertale" "deltarune-chapter1.usage:embedded_usage_deltarune_chapter1")
+  string(REPLACE ":" ";" parts ${pair})
+  list(GET parts 0 usage_file)
+  list(GET parts 1 usage_sym)
+  add_custom_command(OUTPUT ${GEN}/${usage_sym}.c
+    COMMAND undertale_embed ${CMAKE_CURRENT_SOURCE_DIR}/assets/usage/${usage_file} ${GEN}/${usage_sym}.c ${usage_sym}
+    DEPENDS undertale_embed ${CMAKE_CURRENT_SOURCE_DIR}/assets/usage/${usage_file})
+  list(APPEND ASSET_BLOBS ${GEN}/${usage_sym}.c)
+endforeach()
 
 file(GLOB BUILDER_SRC CONFIGURE_DEPENDS src/*.c)
 list(APPEND BUILDER_SRC ${SHARED_DIR}/buf.c ${SHARED_DIR}/bz.c ${SHARED_DIR}/qoi.c)

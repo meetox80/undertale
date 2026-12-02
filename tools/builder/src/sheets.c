@@ -9,12 +9,6 @@
 #include "target.h"
 #include "util.h"
 
-typedef struct {
-    int region;
-    int piece;
-    int x, y, w, h;
-} Box;
-
 static int pow2_at_least(int n, int min) {
     int p = min;
     while (p < n) p <<= 1;
@@ -42,7 +36,7 @@ static int find_region(Atlas* a, const WinItem* it) {
 
 static int sheet_side(int used, int den) { return (den & (den - 1)) ? round_up(used > den ? used : den, den) : pow2_at_least(used, 16); }
 
-static void place(Atlas* a, Box* boxes, int nboxes, int page, int limit, int gutter, int align, int num) {
+void atlas_place(Atlas* a, Box* boxes, int nboxes, int page, int limit, int gutter, int align, int num) {
     qsort(boxes, (size_t)nboxes, sizeof(Box), cmp_box);
     int sheet = -1, cx = 0, cy = 0, shelf = 0, used_w = 0, used_h = 0;
     for (int i = 0; i <= nboxes; i++) {
@@ -711,10 +705,85 @@ static void mark_fine_fonts(const Win* w, Atlas* a) {
     free(fonts);
 }
 
+static void mark_font_regions(const Win* w, Atlas* a) {
+    const WinChunk* fc = win_chunk(w, "FONT");
+    if (!fc) return;
+    uint32_t n;
+    uint32_t* fonts = win_list(w, fc->at, &n);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t item = win_u32(w, fonts[i] + 28);
+        for (int t = 0; t < w->nitems; t++) {
+            if (w->items[t].at != item || a->item_region[t] < 0) continue;
+            a->regions[a->item_region[t]].pinned = 1;
+            break;
+        }
+    }
+    free(fonts);
+}
+
 static void mark_fine_sprites(Atlas* a) {
     for (int r = 0; r < a->nregions; r++) {
         if (a->regions[r].w <= NDS_FINE_SIDE && a->regions[r].h <= NDS_FINE_SIDE) a->regions[r].fine = 1;
     }
+}
+
+static uint8_t* resample(const Atlas* a, Sheet* s, uint8_t* px) {
+    if (s->num == 1 && a->den == 2) {
+        uint8_t* half = halve(px, s->lw, s->lh);
+        free(px);
+        s->w = s->lw / 2;
+        s->h = s->lh / 2;
+        return half;
+    }
+    if (s->num < a->den) {
+        uint8_t* small = shrink(px, s->lw, s->lh, s->num, a->den);
+        free(px);
+        s->w = s->lw * s->num / a->den;
+        s->h = s->lh * s->num / a->den;
+        return small;
+    }
+    s->w = s->lw;
+    s->h = s->lh;
+    return px;
+}
+
+static void blit_job(void* ctx, int page) {
+    Job* j = ctx;
+    const Win* w = j->w;
+    Atlas* a = j->a;
+    int used = 0;
+    for (int r = 0; r < a->nregions && !used; r++) used = a->regions[r].clustered && a->regions[r].page == page;
+    if (!used) return;
+    const WinPage* pg = &w->pages[page];
+    int pw, ph;
+    uint8_t* src = gm_texture_decode(w->data.data + pg->data_at, pg->size, &pw, &ph);
+    if (!src) fatal("can't decode texture page %d", page);
+    int gutter = a->scale < 1 ? (a->den > 2 ? a->den : 2) : 1;
+    for (int r = 0; r < a->nregions; r++) {
+        Region* rg = &a->regions[r];
+        if (!rg->clustered || rg->page != page) continue;
+        if (rg->split < 0) {
+            Sheet* s = &a->sheets[rg->sheet];
+            copy_box(s->work, s->lw, s->lh, src, pw, ph, rg->sx, rg->sy, rg->w, rg->h, rg->dx, rg->dy, gutter);
+            continue;
+        }
+        for (int k = 0; k < rg->npieces; k++) {
+            Piece* p = &a->pieces[rg->first_piece + k];
+            Sheet* s = &a->sheets[p->sheet];
+            copy_box(s->work, s->lw, s->lh, src, pw, ph, rg->sx + p->x, rg->sy + p->y, p->w, p->h, p->dx, p->dy, gutter);
+        }
+    }
+    free(src);
+}
+
+static void encode_job(void* ctx, int si) {
+    Job* j = ctx;
+    Sheet* s = &j->a->sheets[si];
+    if (!s->work) return;
+    uint8_t* px = resample(j->a, s, s->work);
+    s->work = NULL;
+    encode(s, px);
+    free(px);
 }
 
 static void page_job(void* ctx, int page) {
@@ -749,22 +818,7 @@ static void page_job(void* ctx, int page) {
                 if (p->sheet == si) copy_box(px, s->lw, s->lh, src, pw, ph, rg->sx + p->x, rg->sy + p->y, p->w, p->h, p->dx, p->dy, gutter);
             }
         }
-        if (s->num == 1 && a->den == 2) {
-            uint8_t* half = halve(px, s->lw, s->lh);
-            free(px);
-            px = half;
-            s->w = s->lw / 2;
-            s->h = s->lh / 2;
-        } else if (s->num < a->den) {
-            uint8_t* small = shrink(px, s->lw, s->lh, s->num, a->den);
-            free(px);
-            px = small;
-            s->w = s->lw * s->num / a->den;
-            s->h = s->lh * s->num / a->den;
-        } else {
-            s->w = s->lw;
-            s->h = s->lh;
-        }
+        px = resample(a, s, px);
         if (g_target->layout == TEX_NDS && s->num < a->den) refit_glyphs(w, a, si, px, src, pw, ph);
         encode(s, px);
         free(px);
@@ -772,7 +826,7 @@ static void page_job(void* ctx, int page) {
     free(src);
 }
 
-int atlas_build(const Win* w, double scale, Atlas* a, int jobs) {
+int atlas_build(const Win* w, double scale, Atlas* a, int jobs, const Usage* usage) {
     memset(a, 0, sizeof *a);
     a->scale = scale;
     a->num = 0;
@@ -810,6 +864,11 @@ int atlas_build(const Win* w, double scale, Atlas* a, int jobs) {
         mark_fine_fonts(w, a);
         mark_fine_sprites(a);
     }
+    int grouped = 0;
+    if (usage && g_target->layout == TEX_NDS) {
+        mark_font_regions(w, a);
+        grouped = atlas_group(a, usage);
+    }
     int gutter = scale < 1 ? (a->den > 2 ? a->den : 2) : 1;
     int align = scale < 1 ? a->den : 1;
     for (int page = 0; page < w->npages; page++) {
@@ -821,7 +880,7 @@ int atlas_build(const Win* w, double scale, Atlas* a, int jobs) {
             int nb = 0;
             for (int r = 0; r < a->nregions; r++) {
                 Region* rg = &a->regions[r];
-                if (rg->page != page || rg->fine != fine) continue;
+                if (rg->page != page || rg->fine != fine || rg->clustered) continue;
                 if (rg->w + gutter * 2 <= limit && rg->h + gutter * 2 <= limit) {
                     boxes = xrealloc(boxes, sizeof(Box) * (size_t)(nb + 1));
                     boxes[nb++] = (Box){r, -1, 0, 0, rg->w, rg->h};
@@ -844,12 +903,21 @@ int atlas_build(const Win* w, double scale, Atlas* a, int jobs) {
                     }
                 }
             }
-            if (nb) place(a, boxes, nb, page, limit, gutter, align, a->num * (fine + 1));
+            if (nb) atlas_place(a, boxes, nb, page, limit, gutter, align, a->num * (fine + 1));
             free(boxes);
         }
     }
     Job j = {w, a};
     run_jobs(page_job, &j, w->npages, jobs);
+    if (grouped) {
+        for (int i = 0; i < a->nsheets; i++) {
+            if (a->sheets[i].page < 0) a->sheets[i].work = xcalloc((size_t)a->sheets[i].lw * (size_t)a->sheets[i].lh, 4);
+        }
+        run_jobs(blit_job, &j, w->npages, jobs);
+        run_jobs(encode_job, &j, a->nsheets, jobs);
+        a->grouped = 1;
+        atlas_report(a, usage);
+    }
     return 1;
 }
 

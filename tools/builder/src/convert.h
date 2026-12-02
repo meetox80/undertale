@@ -3,6 +3,6 @@
 
 #include "buf.h"
 
-int convert_win(const char* path, Buf* out, Buf* menu_logo, int jobs);
+int convert_win(const char* path, const char* prefix, Buf* out, Buf* menu_logo, int jobs);
 
 #endif

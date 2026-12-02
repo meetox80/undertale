@@ -65,7 +65,7 @@ static int pak_win(Walk* w, const char* src, const char* prefix) {
     Buf out = {0};
     char* name = str_fmt("%s/game.win", prefix);
     Buf logo = {0};
-    int ok = convert_win(src, &out, &logo, w->jobs);
+    int ok = convert_win(src, prefix, &out, &logo, w->jobs);
     if (!ok) fprintf(stderr, "error: can't convert %s\n", src);
     if (ok && g_target->id == TARGET_NDS) ok = pak_align(w->pak, PLNK_PAGE);
     ok = ok && pak_add(w->pak, name, out.data, out.len);

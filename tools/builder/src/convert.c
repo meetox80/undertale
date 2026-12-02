@@ -356,7 +356,7 @@ static void menu_logo(const Win* w, Buf* out) {
     }
 }
 
-int convert_win(const char* path, Buf* out, Buf* menu_logo_out, int jobs) {
+int convert_win(const char* path, const char* prefix, Buf* out, Buf* menu_logo_out, int jobs) {
     Win w;
     if (!win_load(path, &w)) return 0;
     const WinChunk* txtr = win_chunk(&w, "TXTR");
@@ -372,7 +372,10 @@ int convert_win(const char* path, Buf* out, Buf* menu_logo_out, int jobs) {
     if (scale > 1) scale = 1;
     if (scale < g_target->min_scale) scale = g_target->min_scale;
     Atlas a;
-    atlas_build(&w, scale, &a, jobs);
+    Usage usage;
+    int profiled = g_target->id == TARGET_NDS && usage_for(prefix, w.nitems, &usage);
+    atlas_build(&w, scale, &a, jobs, profiled ? &usage : NULL);
+    if (profiled) usage_free(&usage);
     patch_items(&w, &a);
     MenuFont fonts[2];
     int nfonts = g_target->id == TARGET_NDS && scale < 1 ? menu_fonts(&w, &a, fonts, 2) : 0;
@@ -390,7 +393,7 @@ int convert_win(const char* path, Buf* out, Buf* menu_logo_out, int jobs) {
     }
     put32(out, 4, (uint32_t)(out->len - 8));
     if (menu_logo_out && g_target->id == TARGET_NDS) menu_logo(&w, menu_logo_out);
-    log_msg("%s: %d pages into %d sheets, %d split, scale %.2f", path, w.npages, a.nsheets, a.nsplits, scale);
+    log_msg("%s: %d pages into %d sheets, %d split, scale %.2f%s", path, w.npages, a.nsheets, a.nsplits, scale, a.grouped ? ", grouped by room" : "");
     atlas_free(&a);
     win_free(&w);
     return 1;

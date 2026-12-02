@@ -10,6 +10,7 @@
 #include "qoi.h"
 #include "target.h"
 #include "theme.h"
+#include "usage.h"
 #include "util.h"
 #include "video.h"
 #include "wuhb.h"
@@ -377,6 +378,27 @@ static void test_plnk_fuse(void) {
     CHECK(plnk_fuse(code, 12) == 0 && plnk_fuse(code, 0) == 0);
 }
 
+static void test_usage(void) {
+    const char* text = "room_a 0 3 70\nroom_b 3\nroom_c\n";
+    Usage u;
+    CHECK(usage_parse(text, strlen(text), 100, &u));
+    CHECK(u.nrooms == 3 && u.nitems == 100 && u.words == 1);
+    CHECK(usage_item(&u, 0)[0] == 1);
+    CHECK(usage_item(&u, 3)[0] == 3);
+    CHECK(usage_item(&u, 70)[0] == 1);
+    CHECK(usage_item(&u, 5)[0] == 0);
+    usage_free(&u);
+    CHECK(!usage_parse("", 0, 100, &u));
+    CHECK(!usage_parse(text, strlen(text), 0, &u));
+    CHECK(usage_parse("r 5 900\n", 8, 10, &u) && usage_item(&u, 5)[0] == 1);
+    usage_free(&u);
+    CHECK(usage_for("undertale", 60000, &u) && u.nrooms > 300);
+    usage_free(&u);
+    CHECK(usage_for("deltarune/chapter1_windows", 60000, &u) && u.nrooms > 100);
+    usage_free(&u);
+    CHECK(!usage_for("deltarune/chapter2_windows", 60000, &u));
+}
+
 int main(void) {
     test_crypto();
     test_3dsx_pack();
@@ -389,6 +411,7 @@ int main(void) {
     test_theme_text();
     test_video();
     test_plnk_fuse();
+    test_usage();
     printf("%d checks, %d failed\n", g_run, g_fail);
     return g_fail ? 1 : 0;
 }
