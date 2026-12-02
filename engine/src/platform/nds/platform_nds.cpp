@@ -29,6 +29,22 @@ namespace audio_out {
 void pump();
 }
 
+#if defined(PORT_DEV)
+static size_t g_failed_new = 0;
+
+void* operator new(size_t n) {
+    for (;;) {
+        if (void* p = std::malloc(n ? n : 1)) return p;
+        g_failed_new = n;
+        std::new_handler h = std::get_new_handler();
+        if (!h) throw std::bad_alloc();
+        h();
+    }
+}
+
+void* operator new[](size_t n) { return operator new(n); }
+#endif
+
 namespace plat {
 
 static Options g_opt;
@@ -93,7 +109,7 @@ static size_t largest_free_block() {
     size_t lo = 0, hi = g_heap_limit;
     while (hi - lo > 1024) {
         size_t mid = lo + (hi - lo) / 2;
-        void* p = std::malloc(mid);
+        void* volatile p = std::malloc(mid);
         if (p) {
             std::free(p);
             lo = mid;
@@ -117,8 +133,13 @@ static void on_terminate() {
         }
     }
     struct mallinfo mi = mallinfo();
+#if defined(PORT_DEV)
+    log("fatal: uncaught exception (%s), heap used %u KB of %u KB, largest free block %u KB, last failed request %u bytes", what, (unsigned)(mi.uordblks >> 10),
+        (unsigned)(g_heap_limit >> 10), (unsigned)(largest_free_block() >> 10), (unsigned)g_failed_new);
+#else
     log("fatal: uncaught exception (%s), heap used %u KB of %u KB, largest free block %u KB", what, (unsigned)(mi.uordblks >> 10), (unsigned)(g_heap_limit >> 10),
         (unsigned)(largest_free_block() >> 10));
+#endif
     diag::sync();
     loading::fatal(what);
     for (;;) swiWaitForVBlank();
