@@ -45,13 +45,38 @@ static u16* const CAPTURE_VRAM = (u16*)0x06860000;
 
 static Texture* g_cur = nullptr;
 static std::vector<Texture*> g_targets;
-static std::vector<Cmd> g_screen;
 static bool g_screen_cleared = false;
 static uint32_t g_clear = 0xFF000000u;
 static int g_sx0 = 0, g_sy0 = 0, g_sx1 = SCREEN_W, g_sy1 = SCREEN_H;
 static int g_dropped = 0;
 static int g_oversize = 0;
 static int g_bound = -1;
+
+struct CmdList {
+    static constexpr size_t CHUNK = 256;
+    std::vector<Cmd*> chunks;
+    size_t n = 0;
+    Cmd& operator[](size_t i) { return chunks[i / CHUNK][i % CHUNK]; }
+    size_t size() const { return n; }
+    bool empty() const { return n == 0; }
+    void clear() { n = 0; }
+    bool grow() {
+        Cmd* p = (Cmd*)std::malloc(CHUNK * sizeof(Cmd));
+        if (!p) return false;
+        chunks.push_back(p);
+        return true;
+    }
+    void push(const Cmd& c) {
+        if (n >= (size_t)MAX_POLYS || (n == chunks.size() * CHUNK && !grow())) {
+            g_dropped++;
+            return;
+        }
+        chunks[n / CHUNK][n % CHUNK] = c;
+        n++;
+    }
+};
+
+static CmdList g_screen;
 
 void* alloc(size_t bytes) { return memalign(32, bytes ? bytes : 16); }
 static void* g_scratch = nullptr;
@@ -216,7 +241,13 @@ static void forget(Texture* t) {
             }
         }
     };
-    drop_refs(g_screen);
+    for (size_t i = 0; i < g_screen.size(); i++) {
+        Cmd& c = g_screen[i];
+        if (c.tex == t) {
+            c.tex = nullptr;
+            c.alpha = 0;
+        }
+    }
     for (Texture* o : g_targets) drop_refs(o->cmds);
     g_targets.erase(std::remove(g_targets.begin(), g_targets.end(), t), g_targets.end());
 }
@@ -263,7 +294,9 @@ void init() {
     glClearPolyID(63);
     glClearDepth(GL_MAX_DEPTH);
     projection(SCREEN_W, SCREEN_H);
-    g_screen.reserve(512);
+    g_screen.chunks.reserve((MAX_POLYS + CmdList::CHUNK - 1) / CmdList::CHUNK);
+    g_screen.grow();
+    g_screen.grow();
     begin_frame();
 }
 
@@ -351,6 +384,15 @@ PORT_HOT static void emit(Emit& e, const Cmd* list, size_t n) {
 static void submit(const std::vector<Cmd>& list) {
     Emit e;
     emit(e, list.data(), list.size());
+}
+
+static void emit_screen(Emit& e, size_t from, size_t to) {
+    while (from < to) {
+        size_t off = from % CmdList::CHUNK;
+        size_t take = std::min(to - from, CmdList::CHUNK - off);
+        emit(e, g_screen.chunks[from / CmdList::CHUNK] + off, take);
+        from += take;
+    }
 }
 
 struct Inline {
@@ -472,7 +514,7 @@ void end_frame() {
     Emit e;
     size_t from = 0;
     for (const Inline& in : g_inline) {
-        emit(e, g_screen.data() + from, in.at - from);
+        emit_screen(e, from, in.at);
         if ((in.tex->clear_color >> 24) >= 128) {
             Cmd bg{};
             bg.count = 4;
@@ -489,7 +531,7 @@ void end_frame() {
         emit(e, in.cmds, in.n);
         from = in.at + 1;
     }
-    emit(e, g_screen.data() + from, g_screen.size() - from);
+    emit_screen(e, from, g_screen.size());
     g_inline.clear();
     g_kept.clear();
     glFlush(GL_TRANS_MANUALSORT);
@@ -551,13 +593,14 @@ void set_mask(bool, bool, bool, bool) {}
 
 constexpr size_t TARGET_LIST_MAX = 1024;
 
-static std::vector<Cmd>& list() {
-    if (g_cur) {
-        if (g_cur->cmds.size() >= TARGET_LIST_MAX) resolve(g_cur);
-        g_cur->pending = true;
-        return g_cur->cmds;
+static void push_cmd(const Cmd& c) {
+    if (!g_cur) {
+        g_screen.push(c);
+        return;
     }
-    return g_screen;
+    if (g_cur->cmds.size() >= TARGET_LIST_MAX) resolve(g_cur);
+    g_cur->pending = true;
+    g_cur->cmds.push_back(c);
 }
 
 static int alpha5(uint32_t color, Blend blend) {
@@ -675,12 +718,11 @@ PORT_HOT void quad_fx(Texture* tex, int U0, int V0, int U1, int V1, int X0, int 
     c.x[2] = px1, c.y[2] = py1, c.u[2] = tu1, c.v[2] = tv1;
     c.x[3] = px1, c.y[3] = py0, c.u[3] = tu1, c.v[3] = tv0;
     for (int k = 0; k < 4; k++) c.color[k] = color;
-    list().push_back(c);
+    push_cmd(c);
 }
 
 void draw(Texture* tex, const Vertex* v, int count, Blend blend, bool) {
     if (tex && tex == g_cur) return;
-    std::vector<Cmd>& out = list();
     for (int i = 0; i + 2 < count; i += 3) {
         const Vertex* t = v + i;
         float minx = std::min(t[0].x, std::min(t[1].x, t[2].x)), maxx = std::max(t[0].x, std::max(t[1].x, t[2].x));
@@ -700,7 +742,7 @@ void draw(Texture* tex, const Vertex* v, int count, Blend blend, bool) {
             c.v[k] = fx(t[k].v);
             c.color[k] = t[k].color;
         }
-        out.push_back(c);
+        push_cmd(c);
     }
 }
 
