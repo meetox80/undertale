@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -190,6 +191,43 @@ struct RoomTile {
     uint32_t color;
 };
 
+template <typename T, size_t N>
+class Chunked {
+public:
+    class const_iterator {
+    public:
+        const_iterator(const Chunked* c, size_t i) : c_(c), i_(i) {}
+        const T& operator*() const { return c_->parts_[i_ / N][i_ % N]; }
+        const_iterator& operator++() {
+            i_++;
+            return *this;
+        }
+        bool operator!=(const const_iterator& o) const { return i_ != o.i_; }
+
+    private:
+        const Chunked* c_;
+        size_t i_;
+    };
+    void push_back(const T& v) {
+        if (n_ == parts_.size() * N) parts_.emplace_back(new T[N]);
+        parts_[n_ / N][n_ % N] = v;
+        n_++;
+    }
+    size_t size() const { return n_; }
+    bool empty() const { return n_ == 0; }
+    void clear() {
+        parts_.clear();
+        n_ = 0;
+    }
+    void shrink_to_fit() { parts_.shrink_to_fit(); }
+    const_iterator begin() const { return const_iterator(this, 0); }
+    const_iterator end() const { return const_iterator(this, n_); }
+
+private:
+    std::vector<std::unique_ptr<T[]>> parts_;
+    size_t n_ = 0;
+};
+
 enum LayerType { LAYER_PATH = 0, LAYER_BACKGROUND = 1, LAYER_INSTANCES = 2, LAYER_ASSETS = 3, LAYER_TILES = 4, LAYER_EFFECT = 6 };
 
 struct LayerSprite {
@@ -222,7 +260,7 @@ struct RoomLayer {
     int tileset = -1;
     int tiles_w = 0, tiles_h = 0;
     std::vector<uint32_t> cells;
-    std::vector<RoomTile> tiles;
+    Chunked<RoomTile, 64> tiles;
     std::vector<LayerSprite> sprites;
 };
 
@@ -240,7 +278,7 @@ struct Room {
     bool loaded = false;
     std::unique_ptr<RoomLayout> layout;
     std::vector<RoomInstance> insts;
-    std::vector<RoomTile> tiles;
+    Chunked<RoomTile, 64> tiles;
     std::vector<RoomLayer> layers;
 };
 

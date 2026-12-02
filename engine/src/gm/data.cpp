@@ -34,9 +34,15 @@ struct Chunk {
     bool whole = false;
     mutable int64_t win_at = -1;
     mutable std::vector<uint8_t> win;
+    mutable int64_t prev_at = -1;
+    mutable std::vector<uint8_t> prev;
     bool has(int64_t p, size_t n) const { return p >= base && p + (int64_t)n <= base + len; }
     const uint8_t* at(int64_t p, size_t n) const {
         if (whole) return &d[(size_t)(p - base)];
+        if (win_at < 0 || p < win_at || p + (int64_t)n > win_at + (int64_t)win.size()) {
+            win.swap(prev);
+            std::swap(win_at, prev_at);
+        }
         if (win_at < 0 || p < win_at || p + (int64_t)n > win_at + (int64_t)win.size()) {
             int64_t start = p & ~(CACHE_BLOCK - 1);
             if (start < base) start = base;
@@ -79,8 +85,32 @@ struct Chunk {
         uint32_t n = u32(p);
         if (!has(p, 4 + (size_t)n * 4)) return out;
         out.reserve(n);
-        for (uint32_t i = 0; i < n; i++) out.push_back(u32(p + 4 + i * 4));
+        for (uint32_t i = 0; i < n;) {
+            uint32_t k = std::min<uint32_t>(n - i, 1024);
+            const uint8_t* b = at(p + 4 + (int64_t)i * 4, (size_t)k * 4);
+            if (!b) {
+                for (; i < n; i++) out.push_back(u32(p + 4 + (int64_t)i * 4));
+                break;
+            }
+            for (uint32_t j = 0; j < k; j++) out.push_back(bytes::le32(b + j * 4));
+            i += k;
+        }
         return out;
+    }
+};
+
+struct Fields {
+    const Chunk& c;
+    int64_t q;
+    const uint8_t* b;
+    Fields(const Chunk& chunk, int64_t at, size_t n) : c(chunk), q(at), b(chunk.has(at, n) ? chunk.at(at, n) : nullptr) {}
+    uint32_t u32(int k) const { return b ? bytes::le32(b + k) : c.u32(q + k); }
+    int32_t i32(int k) const { return (int32_t)u32(k); }
+    float f32(int k) const {
+        uint32_t v = u32(k);
+        float f;
+        std::memcpy(&f, &v, 4);
+        return f;
     }
 };
 
@@ -864,9 +894,11 @@ bool load_room(Game& g, Room& r) {
     c.g = &g;
     c.base = r.at;
     c.len = r.end - r.at;
+#if !defined(__NDS__)
     c.whole = true;
     c.d.resize((size_t)c.len);
     if (!read_range(g, c.base, c.d.data(), c.d.size())) return false;
+#endif
     auto in_room = [&](uint32_t p) { return p >= r.at && p < r.end; };
     auto list = [&](uint32_t p) {
         std::vector<uint32_t> out;
@@ -913,45 +945,46 @@ bool load_room(Game& g, Room& r) {
     std::vector<uint32_t> inst_list = list(c.u32(p + 48));
     r.insts.reserve(inst_list.size());
     for (uint32_t q : inst_list) {
+        Fields f(c, q, 40 + (image_fields ? 8 : 0));
         RoomInstance in;
-        in.x = c.i32(q);
-        in.y = c.i32(q + 4);
-        in.object = c.i32(q + 8);
-        in.id = c.i32(q + 12);
-        in.code = c.i32(q + 16);
-        in.sx = c.f32(q + 20);
-        in.sy = c.f32(q + 24);
+        in.x = f.i32(0);
+        in.y = f.i32(4);
+        in.object = f.i32(8);
+        in.id = f.i32(12);
+        in.code = f.i32(16);
+        in.sx = f.f32(20);
+        in.sy = f.f32(24);
         in.image_speed = 1;
         in.image_index = 0;
-        int64_t k = q + 28;
+        int k = 28;
         if (image_fields) {
-            in.image_speed = c.f32(k);
-            in.image_index = (float)c.i32(k + 4);
+            in.image_speed = f.f32(k);
+            in.image_index = (float)f.i32(k + 4);
             k += 8;
         }
-        in.color = c.u32(k);
-        in.rotation = c.f32(k + 4);
-        in.pre_code = g.bytecode >= 16 ? c.i32(k + 8) : -1;
+        in.color = f.u32(k);
+        in.rotation = f.f32(k + 4);
+        in.pre_code = g.bytecode >= 16 ? f.i32(k + 8) : -1;
         r.insts.push_back(in);
     }
     auto read_tile = [&](int64_t q) {
+        Fields f(c, q, 48);
         RoomTile t;
-        t.x = c.i32(q);
-        t.y = c.i32(q + 4);
-        t.bg = c.i32(q + 8);
-        t.sx = c.i32(q + 12);
-        t.sy = c.i32(q + 16);
-        t.w = c.i32(q + 20);
-        t.h = c.i32(q + 24);
-        t.depth = c.i32(q + 28);
-        t.id = c.i32(q + 32);
-        t.scx = c.f32(q + 36);
-        t.scy = c.f32(q + 40);
-        t.color = c.u32(q + 44);
+        t.x = f.i32(0);
+        t.y = f.i32(4);
+        t.bg = f.i32(8);
+        t.sx = f.i32(12);
+        t.sy = f.i32(16);
+        t.w = f.i32(20);
+        t.h = f.i32(24);
+        t.depth = f.i32(28);
+        t.id = f.i32(32);
+        t.scx = f.f32(36);
+        t.scy = f.f32(40);
+        t.color = f.u32(44);
         return t;
     };
     std::vector<uint32_t> tile_list = list(c.u32(p + 52));
-    r.tiles.reserve(tile_list.size());
     for (uint32_t q : tile_list) r.tiles.push_back(read_tile(q));
     if (g.gms2()) {
         std::vector<uint32_t> layer_list = list(c.u32(p + 88));
@@ -998,29 +1031,38 @@ bool load_room(Game& g, Room& r) {
                     size_t n = (size_t)l.tiles_w * (size_t)l.tiles_h;
                     if (c.has(q + 12, n * 4)) {
                         l.cells.resize(n);
-                        for (size_t i = 0; i < n; i++) l.cells[i] = c.u32(q + 12 + (int64_t)i * 4);
+                        for (size_t i = 0; i < n;) {
+                            size_t k = std::min<size_t>(n - i, 1024);
+                            const uint8_t* b = c.at(q + 12 + (int64_t)i * 4, k * 4);
+                            if (!b) {
+                                for (; i < n; i++) l.cells[i] = c.u32(q + 12 + (int64_t)i * 4);
+                                break;
+                            }
+                            for (size_t j = 0; j < k; j++) l.cells[i + j] = bytes::le32(b + j * 4);
+                            i += k;
+                        }
                     }
                     break;
                 }
                 case LAYER_ASSETS: {
                     std::vector<uint32_t> asset_tiles = list(c.u32(q));
-                    l.tiles.reserve(asset_tiles.size());
                     for (uint32_t tp : asset_tiles) l.tiles.push_back(read_tile(tp));
                     std::vector<uint32_t> asset_sprites = list(c.u32(q + 4));
                     l.sprites.reserve(asset_sprites.size());
                     for (uint32_t sp : asset_sprites) {
+                        Fields f(c, sp, 44);
                         LayerSprite e;
-                        e.name = string_ref(g, c.u32(sp));
-                        e.sprite = c.i32(sp + 4);
-                        e.x = c.i32(sp + 8);
-                        e.y = c.i32(sp + 12);
-                        e.sx = c.f32(sp + 16);
-                        e.sy = c.f32(sp + 20);
-                        e.color = c.u32(sp + 24);
-                        e.speed = c.f32(sp + 28);
-                        e.speed_type = c.i32(sp + 32);
-                        e.frame = c.f32(sp + 36);
-                        e.rotation = c.f32(sp + 40);
+                        e.name = string_ref(g, f.u32(0));
+                        e.sprite = f.i32(4);
+                        e.x = f.i32(8);
+                        e.y = f.i32(12);
+                        e.sx = f.f32(16);
+                        e.sy = f.f32(20);
+                        e.color = f.u32(24);
+                        e.speed = f.f32(28);
+                        e.speed_type = f.i32(32);
+                        e.frame = f.f32(36);
+                        e.rotation = f.f32(40);
                         l.sprites.push_back(e);
                     }
                     break;
