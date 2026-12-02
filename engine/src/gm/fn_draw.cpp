@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "dialogue.h"
 #include "draw.h"
 #include "natives.h"
 
@@ -232,37 +233,49 @@ static Value v_draw_ellipse_color(Frame&, Value* a, int) {
 
 static std::string text_of(const Value& v) { return v.is_str() ? v.str() : to_string(v); }
 
-static Value v_draw_text(Frame&, Value* a, int) {
+static Value v_draw_text(Frame& f, Value* a, int) {
+    std::string text = text_of(a[2]);
+    dialogue_text(f, num(a[0]), num(a[1]), text);
     uint32_t c = dcol();
-    draw_text(num(a[0]), num(a[1]), text_of(a[2]), -1, -1, 1, 1, 0, c, c, c, c, alpha());
+    draw_text(num(a[0]), num(a[1]), text, -1, -1, 1, 1, 0, c, c, c, c, alpha());
     return Value(0.0);
 }
 
-static Value v_draw_text_ext(Frame&, Value* a, int) {
+static Value v_draw_text_ext(Frame& f, Value* a, int) {
+    std::string text = text_of(a[2]);
+    dialogue_text(f, num(a[0]), num(a[1]), text);
     uint32_t c = dcol();
-    draw_text(num(a[0]), num(a[1]), text_of(a[2]), num(a[3]), num(a[4]), 1, 1, 0, c, c, c, c, alpha());
+    draw_text(num(a[0]), num(a[1]), text, num(a[3]), num(a[4]), 1, 1, 0, c, c, c, c, alpha());
     return Value(0.0);
 }
 
-static Value v_draw_text_transformed(Frame&, Value* a, int) {
+static Value v_draw_text_transformed(Frame& f, Value* a, int) {
+    std::string text = text_of(a[2]);
+    dialogue_text(f, num(a[0]), num(a[1]), text);
     uint32_t c = dcol();
-    draw_text(num(a[0]), num(a[1]), text_of(a[2]), -1, -1, num(a[3]), num(a[4]), num(a[5]), c, c, c, c, alpha());
+    draw_text(num(a[0]), num(a[1]), text, -1, -1, num(a[3]), num(a[4]), num(a[5]), c, c, c, c, alpha());
     return Value(0.0);
 }
 
-static Value v_draw_text_ext_transformed(Frame&, Value* a, int) {
+static Value v_draw_text_ext_transformed(Frame& f, Value* a, int) {
+    std::string text = text_of(a[2]);
+    dialogue_text(f, num(a[0]), num(a[1]), text);
     uint32_t c = dcol();
-    draw_text(num(a[0]), num(a[1]), text_of(a[2]), num(a[3]), num(a[4]), num(a[5]), num(a[6]), num(a[7]), c, c, c, c, alpha());
+    draw_text(num(a[0]), num(a[1]), text, num(a[3]), num(a[4]), num(a[5]), num(a[6]), num(a[7]), c, c, c, c, alpha());
     return Value(0.0);
 }
 
-static Value v_draw_text_color(Frame&, Value* a, int) {
-    draw_text(num(a[0]), num(a[1]), text_of(a[2]), -1, -1, 1, 1, 0, col(a[3]), col(a[4]), col(a[5]), col(a[6]), num(a[7]));
+static Value v_draw_text_color(Frame& f, Value* a, int) {
+    std::string text = text_of(a[2]);
+    dialogue_text(f, num(a[0]), num(a[1]), text);
+    draw_text(num(a[0]), num(a[1]), text, -1, -1, 1, 1, 0, col(a[3]), col(a[4]), col(a[5]), col(a[6]), num(a[7]));
     return Value(0.0);
 }
 
-static Value v_draw_text_transformed_color(Frame&, Value* a, int) {
-    draw_text(num(a[0]), num(a[1]), text_of(a[2]), -1, -1, num(a[3]), num(a[4]), num(a[5]), col(a[6]), col(a[7]), col(a[8]), col(a[9]), num(a[10]));
+static Value v_draw_text_transformed_color(Frame& f, Value* a, int) {
+    std::string text = text_of(a[2]);
+    dialogue_text(f, num(a[0]), num(a[1]), text);
+    draw_text(num(a[0]), num(a[1]), text, -1, -1, num(a[3]), num(a[4]), num(a[5]), col(a[6]), col(a[7]), col(a[8]), col(a[9]), num(a[10]));
     return Value(0.0);
 }
 

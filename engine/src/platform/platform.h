@@ -83,4 +83,6 @@ void progress_set(float fraction);
 void progress_clear();
 float progress();
 
+void bottom_text(const std::string* lines, int count);
+
 }

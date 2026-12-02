@@ -4,6 +4,7 @@
 #include <zlib.h>
 
 #include "../core/fs.h"
+#include "dialogue.h"
 #include "draw.h"
 #include "motion.h"
 #include "natives.h"
@@ -391,8 +392,10 @@ static Value v_draw_surface_tiled_ext(Frame&, Value* a, int) {
     return Value(0.0);
 }
 
-static Value v_draw_text_ext_transformed_color(Frame&, Value* a, int) {
-    draw_text(num(a[0]), num(a[1]), text_of(a[2]), num(a[3]), num(a[4]), num(a[5]), num(a[6]), num(a[7]), col(a[8]), col(a[9]), col(a[10]), col(a[11]),
+static Value v_draw_text_ext_transformed_color(Frame& f, Value* a, int) {
+    std::string text = text_of(a[2]);
+    dialogue_text(f, num(a[0]), num(a[1]), text);
+    draw_text(num(a[0]), num(a[1]), text, num(a[3]), num(a[4]), num(a[5]), num(a[6]), num(a[7]), col(a[8]), col(a[9]), col(a[10]), col(a[11]),
               num(a[12]));
     return Value(0.0);
 }

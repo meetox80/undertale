@@ -211,6 +211,8 @@ static void tick(TickTask*) {
     if (g_shown) draw(now - g_shown_at);
 }
 
+bool busy() { return g_shown; }
+
 void start() {
 #if !defined(PORT_CONSOLE)
     g_last = now_ms();

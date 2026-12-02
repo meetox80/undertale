@@ -8,6 +8,7 @@
 #include "../platform/crumb.h"
 #include "../platform/platform.h"
 #include "bottom_ui.h"
+#include "dialogue.h"
 #include "draw.h"
 #include "input.h"
 #include "natives.h"
@@ -1093,7 +1094,10 @@ static void step(bool draw) {
     }
     lap(PROF_WORLD);
     crumb::phase("draw");
-    if (draw) draw_frame();
+    if (draw) {
+        draw_frame();
+        dialogue_commit();
+    }
     bottom_ui_step();
     lap(PROF_DRAW);
     crumb::phase("step: cleanup");
