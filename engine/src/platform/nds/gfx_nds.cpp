@@ -552,10 +552,13 @@ PORT_HOT void quad(Texture* tex, float u0, float v0, float u1, float v1, float x
         int aw = std::abs(tw), ah = std::abs(th);
         if (std::abs(aw - (X1 - X0)) < 192 && std::abs(ah - (Y1 - Y0)) < 192) {
             int pw = whole(aw), ph = whole(ah);
+            int ex1 = X1, ey1 = Y1;
             X0 = whole(X0);
             Y0 = whole(Y0);
             X1 = X0 + pw;
             Y1 = Y0 + ph;
+            if (aw >= (32 << 8)) X1 = std::clamp(whole(ex1), X1, X1 + 256);
+            if (ah >= (32 << 8)) Y1 = std::clamp(whole(ey1), Y1, Y1 + 256);
             U0 = whole(U0);
             V0 = whole(V0);
             U1 = U0 + (tw < 0 ? -pw : pw);
