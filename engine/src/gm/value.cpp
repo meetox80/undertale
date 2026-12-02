@@ -192,7 +192,7 @@ void array_set(Value& slot, int index, const Value& v, int64_t owner) {
     auto& rows = slot.a->rows;
     if (row >= (int)rows.size()) rows.resize(row + 1);
     auto& r = rows[row];
-    if (col >= (int)r.size()) r.resize(col + 1, Value(0.0));
+    if (col >= (int)r.size()) grow_items(r, (size_t)col + 1);
     r[col] = v;
 }
 

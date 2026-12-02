@@ -1358,7 +1358,7 @@ static void break_op(uint32_t w, const uint8_t* base, uint32_t pc, int code) {
             Value v = pop();
             if (arr.is_arr() && index >= 0) {
                 auto& items = array_items(arr.a);
-                if (index >= (int)items.size()) items.resize(index + 1, Value(0.0));
+                if (index >= (int)items.size()) grow_items(items, (size_t)index + 1);
                 items[index] = std::move(v);
             }
             break;
@@ -2027,7 +2027,7 @@ Value run_code(int code, Instance* self, Instance* other, Value* args, int argc)
                                     *slot = Value::array(a);
                                 }
                                 auto& items = array_items(slot->a);
-                                if (index >= (int)items.size()) items.resize(index + 1, Value(0.0));
+                                if (index >= (int)items.size()) grow_items(items, (size_t)index + 1);
                                 Value& e = items[index];
                                 if (!e.is_arr()) e = new_array_value(g_owner);
                                 else if (e.a->owner != g_owner && e.a->refs > 1) {

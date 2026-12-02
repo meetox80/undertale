@@ -233,6 +233,13 @@ struct Value {
     const std::string& str() const;
 };
 
+inline void grow_items(std::vector<Value>& v, size_t n) {
+#if defined(__NDS__)
+    if (n > v.capacity() && n > 1024) v.reserve(n > v.capacity() + 1024 ? n : v.capacity() + 1024);
+#endif
+    v.resize(n, Value(0.0));
+}
+
 struct Method {
     int refs;
     int fn;
