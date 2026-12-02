@@ -252,7 +252,7 @@ static int try_palette(Sheet* s, const uint8_t* px, uint8_t** out) {
 }
 
 #define NDS_ALPHA_CUT 102
-#define NDS_FINE_SIDE 48
+#define NDS_FINE_SIDE 256
 
 typedef struct {
     uint16_t color;
