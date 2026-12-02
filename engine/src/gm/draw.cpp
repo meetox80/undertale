@@ -1411,7 +1411,7 @@ PORT_HOT static const PageFx& page_fx(const TexSlot* s) {
     return m;
 }
 
-static inline bool fxf(float v, int frac, int& out) {
+static PORT_HOT_INLINE bool fxf(float v, int frac, int& out) {
     uint32_t b;
     std::memcpy(&b, &v, 4);
     int e = (int)((b >> 23) & 0xFFu) - 127;
