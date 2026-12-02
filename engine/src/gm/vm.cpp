@@ -652,7 +652,12 @@ struct PagePin {
 size_t script_cache_trim(size_t want) { return pager_trim(want); }
 
 static void trim_on_exhaustion() {
-    if (pager_trim(64u << 10) == 0) throw std::bad_alloc();
+    if (pager_trim(64u << 10) > 0) return;
+#if defined(PORT_DEV)
+    plat::log("out of memory in %s (%s), heap used %u KB, script cache %u KB", crumb::g_phase ? crumb::g_phase : "", crumb::g_code ? crumb::g_code : "",
+              (unsigned)(plat::heap_used() >> 10), (unsigned)(g_pager.bytes >> 10));
+#endif
+    throw std::bad_alloc();
 }
 
 static bool link_paged(Game& g) {
