@@ -281,6 +281,9 @@ struct Emit {
     int polys = 0;
     int trans_id = 1;
     int cur_tex = -2;
+    int prim = -1;
+    u32 fmt = 0xFFFFFFFFu;
+    u32 col = 0xFFFFFFFFu;
     uint32_t sent = 0;
 };
 
@@ -289,6 +292,9 @@ PORT_HOT static void emit(Emit& e, const Cmd* list, size_t n) {
     int polys = e.polys;
     int trans_id = e.trans_id;
     int cur_tex = e.cur_tex;
+    int prim = e.prim;
+    u32 fmt = e.fmt;
+    u32 col = e.col;
     e.sent += (uint32_t)n;
     for (size_t i = 0; i < n; i++) {
         const Cmd& c = list[i];
@@ -302,20 +308,34 @@ PORT_HOT static void emit(Emit& e, const Cmd* list, size_t n) {
         if (name != cur_tex) {
             bind(name);
             cur_tex = name;
+            prim = -1;
         }
         u32 id = 0;
         if (c.alpha < 31) {
             id = (u32)trans_id;
             trans_id = trans_id % 62 + 1;
         }
-        glPolyFmt(POLY_ALPHA(c.alpha) | POLY_CULL_NONE | POLY_ID(id) | POLY_MODULATION);
-        glBegin(c.count == 4 ? GL_QUAD : GL_TRIANGLE);
-        for (int k = 0; k < c.count; k++) {
-            GFX_COLOR = rgb15(c.color[k]);
-            if (c.tex) GFX_TEX_COORD = (u32)(((int)c.u[k] & 0xFFFF) | (((int)c.v[k] & 0xFFFF) << 16));
-            vert(c.x[k], c.y[k], z);
+        u32 f = POLY_ALPHA(c.alpha) | POLY_CULL_NONE | POLY_ID(id) | POLY_MODULATION;
+        if (f != fmt) {
+            GFX_POLY_FORMAT = f;
+            fmt = f;
+            prim = -1;
         }
-        glEnd();
+        int type = c.count == 4 ? GL_QUAD : GL_TRIANGLE;
+        if (type != prim) {
+            GFX_BEGIN = (u32)type;
+            prim = type;
+        }
+        for (int k = 0; k < c.count; k++) {
+            u32 rgb = rgb15(c.color[k]);
+            if (rgb != col) {
+                GFX_COLOR = rgb;
+                col = rgb;
+            }
+            if (c.tex) GFX_TEX_COORD = (u32)(((int)c.u[k] & 0xFFFF) | (((int)c.v[k] & 0xFFFF) << 16));
+            if (k == 0) vert(c.x[k], c.y[k], z);
+            else GFX_VERTEX_XY = (u32)(((int)c.x[k] & 0xFFFF) | (((int)c.y[k] & 0xFFFF) << 16));
+        }
         z++;
         polys++;
     }
@@ -323,6 +343,9 @@ PORT_HOT static void emit(Emit& e, const Cmd* list, size_t n) {
     e.polys = polys;
     e.trans_id = trans_id;
     e.cur_tex = cur_tex;
+    e.prim = prim;
+    e.fmt = fmt;
+    e.col = col;
 }
 
 static void submit(const std::vector<Cmd>& list) {
