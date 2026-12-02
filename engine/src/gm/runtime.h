@@ -311,6 +311,7 @@ void layers_set_depth(Instance* i, double depth);
 void layers_remove(Instance* i);
 void layers_step();
 void layers_clear();
+void layers_release_static();
 Layer* layer_by_id(int id);
 Layer* layer_at_depth(double depth, bool create);
 extern uint32_t g_anim_serial;

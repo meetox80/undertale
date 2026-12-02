@@ -134,8 +134,27 @@ bool layer_drawable(Instance* i) {
 void layers_clear() {
     g_tile_gen++;
     g_anim_serial++;
+    tile_bake_purge();
     R->layers.clear();
     R->elements.clear();
+}
+
+void layers_release_static() {
+    g_tile_gen++;
+    g_anim_serial++;
+    tile_bake_purge();
+    for (auto it = R->elements.begin(); it != R->elements.end();) {
+        if (it->second.type == EL_INSTANCE) ++it;
+        else it = R->elements.erase(it);
+    }
+    for (Layer& l : R->layers) {
+        std::vector<int> kept;
+        for (int id : l.elements) {
+            if (R->elements.count(id)) kept.push_back(id);
+        }
+        l.elements.swap(kept);
+        l.tgen++;
+    }
 }
 
 void layers_enter_room(Room& rm, std::unordered_map<int, int>& inst_layer) {

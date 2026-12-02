@@ -89,6 +89,21 @@ static void on_out_of_memory() {
     throw std::bad_alloc();
 }
 
+static size_t largest_free_block() {
+    size_t lo = 0, hi = g_heap_limit;
+    while (hi - lo > 1024) {
+        size_t mid = lo + (hi - lo) / 2;
+        void* p = std::malloc(mid);
+        if (p) {
+            std::free(p);
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
 static void on_terminate() {
     const char* what = "unknown";
     std::string text;
@@ -102,7 +117,8 @@ static void on_terminate() {
         }
     }
     struct mallinfo mi = mallinfo();
-    log("fatal: uncaught exception (%s), heap used %u KB of %u KB", what, (unsigned)(mi.uordblks >> 10), (unsigned)(g_heap_limit >> 10));
+    log("fatal: uncaught exception (%s), heap used %u KB of %u KB, largest free block %u KB", what, (unsigned)(mi.uordblks >> 10), (unsigned)(g_heap_limit >> 10),
+        (unsigned)(largest_free_block() >> 10));
     diag::sync();
     loading::fatal(what);
     for (;;) swiWaitForVBlank();

@@ -958,6 +958,7 @@ static void change_room() {
     else drop_room_instances();
     if (R->room >= 0 && R->room != target) unload_room(R->game->rooms[R->room]);
     purge();
+    layers_release_static();
     enter_room(target);
 }
 

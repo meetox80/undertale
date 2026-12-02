@@ -910,7 +910,9 @@ bool load_room(Game& g, Room& r) {
         v.object = c.i32(q + 52);
     }
     bool image_fields = g.v2022_8 || g.major > 2 || (g.major == 2 && (g.minor > 2 || (g.minor == 2 && g.release >= 2)));
-    for (uint32_t q : list(c.u32(p + 48))) {
+    std::vector<uint32_t> inst_list = list(c.u32(p + 48));
+    r.insts.reserve(inst_list.size());
+    for (uint32_t q : inst_list) {
         RoomInstance in;
         in.x = c.i32(q);
         in.y = c.i32(q + 4);
@@ -948,9 +950,13 @@ bool load_room(Game& g, Room& r) {
         t.color = c.u32(q + 44);
         return t;
     };
-    for (uint32_t q : list(c.u32(p + 52))) r.tiles.push_back(read_tile(q));
+    std::vector<uint32_t> tile_list = list(c.u32(p + 52));
+    r.tiles.reserve(tile_list.size());
+    for (uint32_t q : tile_list) r.tiles.push_back(read_tile(q));
     if (g.gms2()) {
-        for (uint32_t lp : list(c.u32(p + 88))) {
+        std::vector<uint32_t> layer_list = list(c.u32(p + 88));
+        r.layers.reserve(layer_list.size());
+        for (uint32_t lp : layer_list) {
             RoomLayer l;
             l.name = string_ref(g, c.u32(lp));
             l.id = c.i32(lp + 4);
@@ -981,6 +987,7 @@ bool load_room(Game& g, Room& r) {
                     break;
                 case LAYER_INSTANCES: {
                     uint32_t n = c.u32(q);
+                    if (c.has(q + 4, (size_t)n * 4)) l.inst_ids.reserve(n);
                     for (uint32_t i = 0; i < n && c.has(q + 4 + i * 4, 4); i++) l.inst_ids.push_back(c.i32(q + 4 + i * 4));
                     break;
                 }
@@ -996,8 +1003,12 @@ bool load_room(Game& g, Room& r) {
                     break;
                 }
                 case LAYER_ASSETS: {
-                    for (uint32_t tp : list(c.u32(q))) l.tiles.push_back(read_tile(tp));
-                    for (uint32_t sp : list(c.u32(q + 4))) {
+                    std::vector<uint32_t> asset_tiles = list(c.u32(q));
+                    l.tiles.reserve(asset_tiles.size());
+                    for (uint32_t tp : asset_tiles) l.tiles.push_back(read_tile(tp));
+                    std::vector<uint32_t> asset_sprites = list(c.u32(q + 4));
+                    l.sprites.reserve(asset_sprites.size());
+                    for (uint32_t sp : asset_sprites) {
                         LayerSprite e;
                         e.name = string_ref(g, c.u32(sp));
                         e.sprite = c.i32(sp + 4);

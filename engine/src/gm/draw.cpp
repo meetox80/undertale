@@ -1473,6 +1473,13 @@ void tile_bake_enter() {
 
 void tile_bake_leave() { g_bake_depth--; }
 
+void tile_bake_purge() {
+    if (g_bake_depth) return;
+    std::unordered_map<int, TileBake>().swap(g_bakes);
+    g_bake_bytes = 0;
+    g_bakes_gen = g_tile_gen;
+}
+
 bool tile_bake_stale(const TileBake& b, const Layer& l) { return b.gen != g_tile_gen || b.lgen != l.tgen || b.count != l.elements.size(); }
 
 static int bake_tile(const Element& e, BakedEnt& be) {
@@ -1596,6 +1603,7 @@ void tile_pass_draw(const TilePass&, const Element&) {}
 
 void tile_bake_enter() {}
 void tile_bake_leave() {}
+void tile_bake_purge() {}
 TileBake* tile_bake_get(const TilePass&, const Layer&) { return nullptr; }
 bool tile_bake_stale(const TileBake&, const Layer&) { return true; }
 size_t tile_bake_run(const TilePass&, const TileBake&, size_t i) { return i; }

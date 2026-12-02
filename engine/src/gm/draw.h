@@ -90,6 +90,7 @@ struct TileBake {
 
 void tile_bake_enter();
 void tile_bake_leave();
+void tile_bake_purge();
 TileBake* tile_bake_get(const TilePass& p, const Layer& l);
 bool tile_bake_stale(const TileBake& b, const Layer& l);
 size_t tile_bake_run(const TilePass& p, const TileBake& b, size_t i);
