@@ -1091,8 +1091,18 @@ struct Ratio {
 
 static Ratio g_ratio;
 
+#if defined(__NDS__) || defined(UT_TILE_FIXED)
+static bool textured_fx(TexSlot* s, float u0, float v0, float u1, float v1, float lx0, float ly0, float lx1, float ly1, float x, float y, float xs, float ys,
+                        uint32_t color);
+#endif
+
 PORT_HOT static void textured(TexSlot* s, float u0, float v0, float u1, float v1, float lx0, float ly0, float lx1, float ly1, float x, float y, float xs,
                               float ys, float angle, uint32_t color) {
+#if defined(__NDS__) || defined(UT_TILE_FIXED)
+    if (angle == 0 && flat() && !g_draw.fog && !g_draw.alpha_test && !g_draw.sep_alpha && !shader_on()) {
+        if (textured_fx(s, u0, v0, u1, v1, lx0, ly0, lx1, ly1, x, y, xs, ys, color)) return;
+    }
+#endif
     int tw = gfx::texture_width(s->tex), th = gfx::texture_height(s->tex);
     if (tw != g_ratio.tw || th != g_ratio.th || s->lw != g_ratio.lw || s->lh != g_ratio.lh) g_ratio = {tw, th, s->lw, s->lh, (float)tw / s->lw, (float)th / s->lh};
     u0 *= g_ratio.pu;
@@ -1176,7 +1186,13 @@ PORT_HOT static void draw_region(const TexItem* t, float ix0, float iy0, float i
     int split = -t->page - 1;
     if (split >= (int)g_game->splits.size()) return;
     float kx = (lx1 - lx0) / (ix1 - ix0), ky = (ly1 - ly0) / (iy1 - iy0);
+    int fx0 = (int)ix0, fy0 = (int)iy0, cx1 = (int)ix1, cy1 = (int)iy1;
+    if ((float)fx0 > ix0) fx0--;
+    if ((float)fy0 > iy0) fy0--;
+    if ((float)cx1 < ix1) cx1++;
+    if ((float)cy1 < iy1) cy1++;
     for (const Piece& p : g_game->splits[split]) {
+        if (p.x >= cx1 || p.y >= cy1 || p.x + p.w <= fx0 || p.y + p.h <= fy0) continue;
         float a0 = std::max(ix0, (float)p.x), b0 = std::max(iy0, (float)p.y);
         float a1 = std::min(ix1, (float)(p.x + p.w)), b1 = std::min(iy1, (float)(p.y + p.h));
         if (a1 <= a0 || b1 <= b0) continue;
@@ -1311,14 +1327,14 @@ struct PageFx {
     int pu = 65536, pv = 65536;
 };
 
-static PageFx g_page_fx;
+static PageFx g_page_fx[8];
 
 static const PageFx& page_fx(const TexSlot* s) {
     int tw = gfx::texture_width(s->tex), th = gfx::texture_height(s->tex);
     uint32_t lw, lh;
     std::memcpy(&lw, &s->lw, 4);
     std::memcpy(&lh, &s->lh, 4);
-    PageFx& m = g_page_fx;
+    PageFx& m = g_page_fx[((uintptr_t)s / sizeof(TexSlot)) & 7u];
     if (m.slot != s || m.tex != s->tex || m.tw != tw || m.th != th || m.lw != lw || m.lh != lh) {
         m.slot = s;
         m.tex = s->tex;
@@ -1330,6 +1346,48 @@ static const PageFx& page_fx(const TexSlot* s) {
         m.pv = (int)std::lround((double)th / (double)s->lh * 65536.0);
     }
     return m;
+}
+
+static inline bool fxf(float v, int frac, int& out) {
+    uint32_t b;
+    std::memcpy(&b, &v, 4);
+    int e = (int)((b >> 23) & 0xFFu) - 127;
+    int sh = e - 23 + frac;
+    uint32_t m = (b & 0x7FFFFFu) | 0x800000u;
+    int r;
+    if (sh >= 0) {
+        if (sh > 7) return false;
+        r = (int)(m << sh);
+    } else {
+        r = -sh >= 25 ? 0 : (int)(m >> -sh);
+    }
+    out = (b >> 31) ? -r : r;
+    return true;
+}
+
+static bool textured_fx(TexSlot* s, float u0, float v0, float u1, float v1, float lx0, float ly0, float lx1, float ly1, float x, float y, float xs, float ys,
+                        uint32_t color) {
+    int U0, V0, U1, V1, A0, B0, A1, B1, X, Y, XS, YS, AX, AY, OX, OY;
+    if (!fxf(u0, 8, U0) || !fxf(v0, 8, V0) || !fxf(u1, 8, U1) || !fxf(v1, 8, V1)) return false;
+    if (!fxf(lx0, 8, A0) || !fxf(ly0, 8, B0) || !fxf(lx1, 8, A1) || !fxf(ly1, 8, B1)) return false;
+    if (!fxf(x, 8, X) || !fxf(y, 8, Y) || !fxf(xs, 16, XS) || !fxf(ys, 16, YS)) return false;
+    if (!fxf(g_xf.sx, 16, AX) || !fxf(g_xf.sy, 16, AY) || !fxf(g_xf.ox, 8, OX) || !fxf(g_xf.oy, 8, OY)) return false;
+    const PageFx& pg = page_fx(s);
+    if (pg.pu != 65536) {
+        U0 = (int)(((int64_t)U0 * pg.pu) >> 16);
+        U1 = (int)(((int64_t)U1 * pg.pu) >> 16);
+    }
+    if (pg.pv != 65536) {
+        V0 = (int)(((int64_t)V0 * pg.pv) >> 16);
+        V1 = (int)(((int64_t)V1 * pg.pv) >> 16);
+    }
+    int X0 = (int)(((int64_t)(X + (int)(((int64_t)A0 * XS) >> 16)) * AX) >> 16) + OX;
+    int X1 = (int)(((int64_t)(X + (int)(((int64_t)A1 * XS) >> 16)) * AX) >> 16) + OX;
+    int Y0 = (int)(((int64_t)(Y + (int)(((int64_t)B0 * YS) >> 16)) * AY) >> 16) + OY;
+    int Y1 = (int)(((int64_t)(Y + (int)(((int64_t)B1 * YS) >> 16)) * AY) >> 16) + OY;
+    g_alpha_serial++;
+    gfx::quad_fx(s->tex, U0, V0, U1, V1, X0, Y0, X1, Y1, color, blend_now());
+    return true;
 }
 
 bool tile_pass_begin(TilePass& p, const Layer& l) {
@@ -1930,6 +1988,18 @@ static bool room_in(std::initializer_list<const char*> names) {
     return std::any_of(names.begin(), names.end(), [&](const char* name) { return room == name; });
 }
 
+static bool tiny_text_room() {
+    static const void* game = nullptr;
+    static int room = -2;
+    static bool value = false;
+    int now = R ? R->room : -1;
+    if ((const void*)g_game == game && now == room) return value;
+    game = g_game;
+    room = now;
+    value = room_in({"room_introimage", "PLACE_CHAPTER_SELECT", "PLACE_CHAPTER_SELECT_2x"});
+    return value;
+}
+
 void draw_text(double x, double y, const std::string& s, double sep, double w, double xs, double ys, double angle, uint32_t c1, uint32_t c2, uint32_t c3,
                uint32_t c4, double alpha) {
     const Font* f = cur_font();
@@ -1937,7 +2007,7 @@ void draw_text(double x, double y, const std::string& s, double sep, double w, d
     const SpriteFont* sf = sprite_font(f);
     const TexItem* t = item(f->tex);
     if (!t && !sf) return;
-    if (profile::SCALE < 0.5f && room_in({"room_introimage", "PLACE_CHAPTER_SELECT", "PLACE_CHAPTER_SELECT_2x"})) {
+    if (profile::SCALE < 0.5f && tiny_text_room()) {
         constexpr double MIN_LINE_PX = 8.0;
         double px = line_height(f) * std::fabs(ys) * std::fabs(g_xf.sy);
         if (px > 0 && px < MIN_LINE_PX) {

@@ -67,6 +67,7 @@ Layer* layer_at_depth(double depth, bool create) {
 }
 
 uint32_t g_tile_gen = 1;
+uint32_t g_anim_serial = 1;
 
 Element* element_by_id(int id) {
     auto it = R->elements.find(id);
@@ -132,6 +133,7 @@ bool layer_drawable(Instance* i) {
 
 void layers_clear() {
     g_tile_gen++;
+    g_anim_serial++;
     R->layers.clear();
     R->elements.clear();
 }
@@ -229,19 +231,37 @@ void animate_sprite(double& index, double speed, int speed_type, int sprite) {
 }
 
 void layers_step() {
+    static std::vector<int> animated;
+    static const void* seen_room = nullptr;
+    static uint32_t seen_serial = 0;
+    static int seen_next = 0;
+    static size_t seen_size = 0;
     for (Layer& l : R->layers) {
         l.x += l.hspeed;
         l.y += l.vspeed;
-        for (int id : l.elements) {
-            Element* e = element_by_id(id);
-            if (!e) continue;
-            if (e->type == EL_SPRITE && e->speed != 0) animate_sprite(e->index, e->speed, e->speed_type, e->asset);
-            if (e->type == EL_BACKGROUND && e->speed != 0) {
-                double fps = R->game->fps > 0 ? R->game->fps : 30;
-                e->index += e->speed_type == 0 ? e->speed / fps : e->speed;
-                int n = sprite_frames(e->asset);
-                if (n > 0 && e->index >= n) e->index = std::fmod(e->index, n);
+    }
+    if (seen_room != (const void*)R || seen_serial != g_anim_serial || seen_next != R->next_element_id || seen_size != R->elements.size()) {
+        animated.clear();
+        for (Layer& l : R->layers) {
+            for (int id : l.elements) {
+                Element* e = element_by_id(id);
+                if (e && (e->type == EL_SPRITE || e->type == EL_BACKGROUND) && e->speed != 0) animated.push_back(id);
             }
+        }
+        seen_room = R;
+        seen_serial = g_anim_serial;
+        seen_next = R->next_element_id;
+        seen_size = R->elements.size();
+    }
+    for (int id : animated) {
+        Element* e = element_by_id(id);
+        if (!e) continue;
+        if (e->type == EL_SPRITE && e->speed != 0) animate_sprite(e->index, e->speed, e->speed_type, e->asset);
+        if (e->type == EL_BACKGROUND && e->speed != 0) {
+            double fps = R->game->fps > 0 ? R->game->fps : 30;
+            e->index += e->speed_type == 0 ? e->speed / fps : e->speed;
+            int n = sprite_frames(e->asset);
+            if (n > 0 && e->index >= n) e->index = std::fmod(e->index, n);
         }
     }
 }
@@ -371,24 +391,38 @@ static void draw_element(const Layer& l, const Element& e) {
     }
 }
 
+struct LayerRef {
+    int id;
+    Layer* cur = nullptr;
+    explicit LayerRef(int i) : id(i) {}
+    Layer* get() {
+        std::vector<Layer>& all = R->layers;
+        Layer* base = all.data();
+        if (cur && (size_t)(cur - base) < all.size() && cur->id == id) return cur;
+        cur = layer_by_id(id);
+        return cur;
+    }
+};
+
 static void draw_baked(int id, TileBake& b) {
     size_t n = b.ents.size();
     size_t i = 0;
+    LayerRef ref(id);
     while (i < n) {
         if (b.ents[i].page >= 0) {
             i = tile_bake_run(g_tiles.pass, b, i);
             continue;
         }
         int eid = b.ents[i++].id;
-        Layer* cur = layer_by_id(id);
+        Layer* cur = ref.get();
         if (!cur) return;
         Element* e = element_by_id(eid);
         if (e && e->layer == id) draw_element(*cur, *e);
-        cur = layer_by_id(id);
+        cur = ref.get();
         if (!cur) return;
         if (tile_bake_stale(b, *cur)) {
             for (; i < n; i++) {
-                cur = layer_by_id(id);
+                cur = ref.get();
                 if (!cur) return;
                 e = element_by_id(b.ents[i].id);
                 if (e && e->layer == id) draw_element(*cur, *e);
@@ -420,8 +454,9 @@ void draw_layers() {
             bake->busy = false;
         } else {
             std::vector<int> els = l->elements;
+            LayerRef ref(id);
             for (int eid : els) {
-                Layer* cur = layer_by_id(id);
+                Layer* cur = ref.get();
                 if (!cur) break;
                 Element* e = element_by_id(eid);
                 if (e && e->layer == id) draw_element(*cur, *e);
@@ -708,6 +743,7 @@ static Value v_layer_background_exists(Frame&, Value* a, int) {
 #define BG_SET(fname, field, expr)                         \
     static Value fname(Frame&, Value* a, int) {            \
         if (Element* e = typed(a[0], EL_BACKGROUND)) {     \
+            g_anim_serial++;                               \
             e->field = expr;                               \
         }                                                  \
         return Value(0.0);                                 \
@@ -772,6 +808,7 @@ static Value v_layer_sprite_exists(Frame&, Value* a, int) {
 #define SP_SET(fname, field, expr)                     \
     static Value fname(Frame&, Value* a, int) {        \
         if (Element* e = typed(a[0], EL_SPRITE)) {     \
+            g_anim_serial++;                           \
             e->field = expr;                           \
         }                                              \
         return Value(0.0);                             \

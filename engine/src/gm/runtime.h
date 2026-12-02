@@ -313,6 +313,7 @@ void layers_step();
 void layers_clear();
 Layer* layer_by_id(int id);
 Layer* layer_at_depth(double depth, bool create);
+extern uint32_t g_anim_serial;
 Element* element_by_id(int id);
 extern uint32_t g_tile_gen;
 int camera_create(double x, double y, double w, double h);

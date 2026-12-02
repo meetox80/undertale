@@ -9,6 +9,7 @@ namespace gm {
 struct String {
     int refs;
     bool pinned;
+    int8_t ascii = -1;
     std::string s;
 };
 

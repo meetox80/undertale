@@ -761,6 +761,7 @@ static void enter_room(int index) {
             }
             R->layers = saved.layers;
             g_tile_gen++;
+            g_anim_serial++;
             R->elements.clear();
             for (const Element& e : saved.elements) R->elements[e.id] = e;
             for (const Element& e : keep) {

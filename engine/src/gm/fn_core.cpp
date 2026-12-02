@@ -227,9 +227,38 @@ static Value v_string_byte_length(Frame&, Value* a, int) { return Value((double)
 static Value v_string_lower(Frame&, Value* a, int) { return Value(lower(text(a[0]))); }
 static Value v_string_upper(Frame&, Value* a, int) { return Value(upper(text(a[0]))); }
 
+static String* ascii_char(unsigned char c) {
+    static String* table[128];
+    String*& t = table[c];
+    if (!t) {
+        t = new_string(std::string(1, (char)c));
+        t->pinned = true;
+    }
+    return t;
+}
+
+static bool is_ascii(String* s) {
+    if (s->ascii < 0) {
+        bool ok = true;
+        for (unsigned char c : s->s) {
+            if (c & 0x80) {
+                ok = false;
+                break;
+            }
+        }
+        s->ascii = ok ? 1 : 0;
+    }
+    return s->ascii == 1;
+}
+
 static Value v_string_char_at(Frame&, Value* a, int) {
     int i = inum(a[1]);
     if (i < 1) i = 1;
+    if (a[0].is_str() && is_ascii(a[0].s)) {
+        const std::string& t = a[0].s->s;
+        if ((size_t)i > t.size()) return Value(std::string());
+        return Value(ascii_char((unsigned char)t[(size_t)(i - 1)]));
+    }
     std::string made;
     if (!a[0].is_str()) made = to_string(a[0]);
     const std::string& s = a[0].is_str() ? a[0].str() : made;
