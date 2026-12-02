@@ -2,6 +2,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 
 #include "../platform/common/testing.h"
@@ -193,22 +194,35 @@ static int g_prof_depth = 0;
 #if defined(PORT_DEV)
 struct EventTime {
     int object, type, sub;
-    double time;
+    uint64_t time;
     int count;
 };
 static EventTime g_event_time[96];
 static int g_event_used = 0;
+static int8_t g_event_slot[128];
+static bool g_event_slot_ready = false;
 
-static void event_time_add(int object, int type, int sub, double dt) {
-    for (int i = 0; i < g_event_used; i++) {
-        EventTime& e = g_event_time[i];
+static void event_time_add(int object, int type, int sub, uint64_t dt) {
+    if (!g_event_slot_ready) {
+        std::memset(g_event_slot, -1, sizeof(g_event_slot));
+        g_event_slot_ready = true;
+    }
+    unsigned h = ((unsigned)object * 13u + (unsigned)type * 5u + (unsigned)sub) & 127u;
+    for (;;) {
+        int at = g_event_slot[h];
+        if (at < 0) break;
+        EventTime& e = g_event_time[at];
         if (e.object == object && e.type == type && e.sub == sub) {
             e.time += dt;
             e.count++;
             return;
         }
+        h = (h + 1) & 127u;
     }
-    if (g_event_used < 96) g_event_time[g_event_used++] = {object, type, sub, dt, 1};
+    if (g_event_used < 96) {
+        g_event_slot[h] = (int8_t)g_event_used;
+        g_event_time[g_event_used++] = {object, type, sub, dt, 1};
+    }
 }
 #endif
 
@@ -218,13 +232,15 @@ FrameProfile frame_profile_take() {
 #if defined(PORT_DEV)
     for (int i = 0; i < g_event_used; i++) {
         const EventTime& e = g_event_time[i];
+        double et = plat::ticks_to_seconds(e.time);
         int at = FrameProfile::TOP;
-        while (at > 0 && p.top[at - 1].time < e.time) at--;
+        while (at > 0 && p.top[at - 1].time < et) at--;
         if (at >= FrameProfile::TOP) continue;
         for (int j = FrameProfile::TOP - 1; j > at; j--) p.top[j] = p.top[j - 1];
-        p.top[at] = {e.object, e.type, e.sub, e.time, e.count};
+        p.top[at] = {e.object, e.type, e.sub, et, e.count};
     }
     g_event_used = 0;
+    g_event_slot_ready = false;
 #endif
     return p;
 }
@@ -248,7 +264,7 @@ void perform_event(Instance* inst, Instance* other, int type, int sub) {
     if (!inst || inst->dead) return;
     const EventRef* r = lookup(inst->object, type, sub);
     bool top = g_prof_depth == 0;
-    double t0 = top ? plat::time_seconds() : 0;
+    uint64_t t0 = top ? plat::ticks() : 0;
     g_prof_depth++;
     bool redirect = type == EV_DRAW && sub == 0 && bottom_ui_redirect_begin(inst);
     if (!r) {
@@ -259,12 +275,13 @@ void perform_event(Instance* inst, Instance* other, int type, int sub) {
     if (redirect) bottom_ui_redirect_end();
     g_prof_depth--;
     if (top) {
-        double dt = plat::time_seconds() - t0;
+        uint64_t dt = plat::ticks() - t0;
 #if defined(PORT_DEV)
         event_time_add(inst->object, type, sub, dt);
 #endif
-        if (dt > g_prof.worst_event) {
-            g_prof.worst_event = dt;
+        if (dt > g_prof.worst_ticks) {
+            g_prof.worst_ticks = dt;
+            g_prof.worst_event = plat::ticks_to_seconds(dt);
             g_prof.worst_object = inst->object;
             g_prof.worst_type = type;
             g_prof.worst_sub = sub;

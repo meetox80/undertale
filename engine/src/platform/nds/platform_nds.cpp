@@ -209,6 +209,8 @@ uint64_t frame_count() { return g_frame; }
 
 uint64_t time_us() { return tickGetCount() * 1000000ull / TICK_FREQ; }
 double time_seconds() { return (double)tickGetCount() / (double)TICK_FREQ; }
+uint64_t ticks() { return tickGetCount(); }
+double ticks_to_seconds(uint64_t t) { return (double)t / (double)TICK_FREQ; }
 
 size_t heap_used() {
     struct mallinfo mi = mallinfo();

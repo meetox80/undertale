@@ -335,6 +335,7 @@ struct FrameProfile {
     double phase[PROF_COUNT] = {};
     int steps = 0;
     double worst_event = 0;
+    uint64_t worst_ticks = 0;
     int worst_object = -1;
     int worst_type = -1;
     int worst_sub = -1;

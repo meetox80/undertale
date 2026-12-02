@@ -48,6 +48,13 @@ uint32_t buttons();
 uint64_t frame_count();
 double time_seconds();
 uint64_t time_us();
+#if defined(__NDS__)
+uint64_t ticks();
+double ticks_to_seconds(uint64_t t);
+#else
+inline uint64_t ticks() { return time_us(); }
+inline double ticks_to_seconds(uint64_t t) { return (double)t * 1e-6; }
+#endif
 size_t heap_used();
 size_t heap_limit();
 void frame_end();
