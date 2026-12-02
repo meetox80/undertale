@@ -1392,7 +1392,7 @@ struct PageFx {
 
 static PageFx g_page_fx[8];
 
-static const PageFx& page_fx(const TexSlot* s) {
+PORT_HOT static const PageFx& page_fx(const TexSlot* s) {
     int tw = gfx::texture_width(s->tex), th = gfx::texture_height(s->tex);
     uint32_t lw, lh;
     std::memcpy(&lw, &s->lw, 4);
@@ -1428,8 +1428,8 @@ static inline bool fxf(float v, int frac, int& out) {
     return true;
 }
 
-static bool textured_fx(TexSlot* s, float u0, float v0, float u1, float v1, float lx0, float ly0, float lx1, float ly1, float x, float y, float xs, float ys,
-                        uint32_t color) {
+PORT_HOT static bool textured_fx(TexSlot* s, float u0, float v0, float u1, float v1, float lx0, float ly0, float lx1, float ly1, float x, float y, float xs, float ys,
+                                 uint32_t color) {
     int U0, V0, U1, V1, A0, B0, A1, B1, X, Y, XS, YS, AX, AY, OX, OY;
     if (!fxf(u0, 8, U0) || !fxf(v0, 8, V0) || !fxf(u1, 8, U1) || !fxf(v1, 8, V1)) return false;
     if (!fxf(lx0, 8, A0) || !fxf(ly0, 8, B0) || !fxf(lx1, 8, A1) || !fxf(ly1, 8, B1)) return false;
@@ -1615,7 +1615,7 @@ TileBake* tile_bake_get(const TilePass& p, const Layer& l) {
     return b.usable ? &b : nullptr;
 }
 
-size_t tile_bake_run(const TilePass& p, const TileBake& b, size_t i) {
+PORT_HOT size_t tile_bake_run(const TilePass& p, const TileBake& b, size_t i) {
     const BakedEnt* a = b.ents.data();
     size_t n = b.ents.size();
     int page = -2;
