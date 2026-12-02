@@ -276,12 +276,22 @@ static inline void vert(int x, int y, int z) {
 
 static void resolve(Texture* t);
 
-PORT_HOT static void submit(const std::vector<Cmd>& list) {
+struct Emit {
     int z = Z_START;
     int polys = 0;
     int trans_id = 1;
     int cur_tex = -2;
-    for (const Cmd& c : list) {
+    uint32_t sent = 0;
+};
+
+PORT_HOT static void emit(Emit& e, const Cmd* list, size_t n) {
+    int z = e.z;
+    int polys = e.polys;
+    int trans_id = e.trans_id;
+    int cur_tex = e.cur_tex;
+    e.sent += (uint32_t)n;
+    for (size_t i = 0; i < n; i++) {
+        const Cmd& c = list[i];
         if (c.alpha == 0) continue;
         if (polys >= MAX_POLYS) {
             g_dropped++;
@@ -309,10 +319,38 @@ PORT_HOT static void submit(const std::vector<Cmd>& list) {
         z++;
         polys++;
     }
+    e.z = z;
+    e.polys = polys;
+    e.trans_id = trans_id;
+    e.cur_tex = cur_tex;
+}
+
+static void submit(const std::vector<Cmd>& list) {
+    Emit e;
+    emit(e, list.data(), list.size());
+}
+
+struct Inline {
+    size_t at;
+    Texture* tex;
+    const Cmd* cmds;
+    size_t n;
+};
+
+static std::vector<Inline> g_inline;
+static std::vector<std::vector<Cmd>> g_kept;
+
+static void protect_inline(Texture* t) {
+    for (Inline& in : g_inline) {
+        if (in.tex != t || in.cmds != t->cmds.data()) continue;
+        g_kept.emplace_back(t->cmds);
+        in.cmds = g_kept.back().data();
+    }
 }
 
 static void resolve(Texture* t) {
     if (!t || !t->target || !t->pending) return;
+    protect_inline(t);
     t->pending = false;
     for (Cmd& c : t->cmds) {
         if (c.tex && c.tex != t && c.tex->target && c.tex->pending) resolve(c.tex);
@@ -390,42 +428,47 @@ static bool inline_target(const Cmd& c) {
     return x0 == 0 && y0 == 0 && x1 == SCREEN_W * 16 && y1 == SCREEN_H * 16;
 }
 
-static std::vector<Cmd> g_flat;
-
 void end_frame() {
-    g_flat.clear();
-    bool flattened = false;
-    for (const Cmd& c : g_screen) {
+    g_inline.clear();
+    for (size_t i = 0; i < g_screen.size(); i++) {
+        const Cmd& c = g_screen[i];
         if (c.alpha && inline_target(c)) {
             Texture* t = c.tex;
             for (const Cmd& in : t->cmds) {
                 if (in.tex && in.tex->target && in.tex->pending) resolve(in.tex);
             }
-            if ((t->clear_color >> 24) >= 128) {
-                Cmd bg{};
-                bg.count = 4;
-                bg.alpha = 31;
-                int16_t xs[4] = {0, 0, (int16_t)(SCREEN_W * 16), (int16_t)(SCREEN_W * 16)};
-                int16_t ys[4] = {0, (int16_t)(SCREEN_H * 16), (int16_t)(SCREEN_H * 16), 0};
-                for (int k = 0; k < 4; k++) {
-                    bg.x[k] = xs[k];
-                    bg.y[k] = ys[k];
-                    bg.color[k] = t->clear_color | 0xFF000000u;
-                }
-                g_flat.push_back(bg);
-            }
-            g_flat.insert(g_flat.end(), t->cmds.begin(), t->cmds.end());
-            flattened = true;
+            g_inline.push_back({i, t, t->cmds.data(), t->cmds.size()});
             continue;
         }
         if (c.tex && c.tex->target && c.tex->pending) resolve(c.tex);
-        g_flat.push_back(c);
     }
     glClearColor((g_clear & 255) >> 3, ((g_clear >> 8) & 255) >> 3, ((g_clear >> 16) & 255) >> 3, 31);
 #if defined(PORT_DEV)
     uint64_t t0 = tickGetCount();
 #endif
-    submit(flattened ? g_flat : g_screen);
+    Emit e;
+    size_t from = 0;
+    for (const Inline& in : g_inline) {
+        emit(e, g_screen.data() + from, in.at - from);
+        if ((in.tex->clear_color >> 24) >= 128) {
+            Cmd bg{};
+            bg.count = 4;
+            bg.alpha = 31;
+            int16_t xs[4] = {0, 0, (int16_t)(SCREEN_W * 16), (int16_t)(SCREEN_W * 16)};
+            int16_t ys[4] = {0, (int16_t)(SCREEN_H * 16), (int16_t)(SCREEN_H * 16), 0};
+            for (int k = 0; k < 4; k++) {
+                bg.x[k] = xs[k];
+                bg.y[k] = ys[k];
+                bg.color[k] = in.tex->clear_color | 0xFF000000u;
+            }
+            emit(e, &bg, 1);
+        }
+        emit(e, in.cmds, in.n);
+        from = in.at + 1;
+    }
+    emit(e, g_screen.data() + from, g_screen.size() - from);
+    g_inline.clear();
+    g_kept.clear();
     glFlush(GL_TRANS_MANUALSORT);
 #if defined(PORT_DEV)
     uint64_t t1 = tickGetCount();
@@ -434,7 +477,7 @@ void end_frame() {
 #if defined(PORT_DEV)
     diag::submit_ticks += (uint32_t)(t1 - t0);
     diag::wait_ticks += (uint32_t)(tickGetCount() - t1);
-    diag::polys += (uint32_t)(flattened ? g_flat : g_screen).size();
+    diag::polys += e.sent;
 #endif
     if (g_dropped || g_oversize) {
         plat::log("gfx: %d polygons over the frame limit", g_dropped);
@@ -509,7 +552,7 @@ static inline int16_t fx(float v) {
 
 void clear(uint32_t color) {
     if (g_cur) {
-        std::vector<Cmd>().swap(g_cur->cmds);
+        g_cur->cmds.clear();
         g_cur->pending = true;
         g_cur->cleared = true;
         g_cur->clear_color = color;
