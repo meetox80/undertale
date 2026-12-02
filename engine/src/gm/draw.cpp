@@ -260,12 +260,12 @@ static bool evict_one(const char* why) {
     return true;
 }
 
-static void evict(size_t need) {
-    while (over_vram(need)) {
+static void evict(size_t vram, size_t heap) {
+    while (over_vram(vram)) {
         if (!evict_one("budget")) break;
     }
-    while (over_heap(need)) {
-        size_t want = plat::heap_used() + profile::HEAP_RESERVE + need - plat::heap_limit();
+    while (over_heap(heap)) {
+        size_t want = plat::heap_used() + profile::HEAP_RESERVE + heap - plat::heap_limit();
         if (script_cache_trim(want) > 0) continue;
 #if defined(__NDS__)
         break;
@@ -327,7 +327,7 @@ void texture_page_drop_all() {
     }
 }
 
-void texture_cache_trim() { evict(0); }
+void texture_cache_trim() { evict(0, 0); }
 
 void texture_slots_reset() {
     for (TexSlot& s : g_slots) {
@@ -417,8 +417,12 @@ static bool inflate_page(const Page& p, void* dst) {
 }
 #endif
 
+static bool g_vram_refused = false;
+static constexpr uint64_t LOAD_RETRY_FRAMES = 6;
+
 static gfx::Texture* load_page(int index) {
     Game& g = *g_game;
+    g_vram_refused = false;
     if (index < 0 || index >= (int)g.pages.size()) return nullptr;
     const Page& p = g.pages[index];
     gfx::Texture* t = nullptr;
@@ -429,7 +433,7 @@ static gfx::Texture* load_page(int index) {
         int w, h;
         uint8_t* px = gm_texture_decode(raw.data(), raw.size(), &w, &h);
         if (!px) return nullptr;
-        evict((size_t)w * h * 4);
+        evict((size_t)w * h * 4, (size_t)w * h * 4);
         t = gfx::texture_rgba(w, h, (const uint32_t*)px);
         std::free(px);
 #endif
@@ -448,7 +452,7 @@ static gfx::Texture* load_page(int index) {
             }
             for (int k = 0; k < 256; k++) pal[k] = bytes::le32((const uint8_t*)&pal[k]);
         }
-        evict(stage + (pal ? 1024 : 0));
+        evict((size_t)p.raw, stage + (pal ? 1024 : 0));
         void* buf = gfx::scratch((size_t)p.raw);
         if (!buf) {
             gfx::release(pal);
@@ -461,6 +465,7 @@ static gfx::Texture* load_page(int index) {
             return nullptr;
         }
         t = gfx::texture_create(p.w, p.h, p.stride, p.rows, (gfx::Format)p.format, buf, pal);
+        g_vram_refused = !t;
     }
     if (t) g_tex_bytes += gfx::texture_bytes(t);
     return t;
@@ -477,9 +482,12 @@ static TexSlot* slot(int page) {
     }
     if (page < 0 || page >= (int)g_slots.size()) return nullptr;
     TexSlot& s = g_slots[page];
-    if (!s.tex && !s.dynamic && s.failed != g_frame + 1) {
+    if (!s.tex && !s.dynamic && g_frame >= s.failed) {
         double t0 = plat::time_seconds();
         s.tex = load_page(page);
+#if defined(__NDS__)
+        for (int tries = 0; !s.tex && g_vram_refused && tries < 8 && evict_one("fragmentation"); tries++) s.tex = load_page(page);
+#endif
         if (s.tex) {
             size_t bytes = gfx::texture_bytes(s.tex);
             g_stat_loads++;
@@ -488,8 +496,8 @@ static TexSlot* slot(int page) {
                       (unsigned)(g_tex_bytes >> 10));
         } else {
             g_stat_failures++;
-            if (s.failed != g_frame) plat::log("texture page %d failed to load", page);
-            s.failed = g_frame + 1;
+            if (g_frame > s.failed + 1) plat::log("texture page %d failed to load", page);
+            s.failed = g_frame + LOAD_RETRY_FRAMES;
         }
     }
     if (!s.tex) return nullptr;
