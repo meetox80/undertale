@@ -5,6 +5,7 @@
 #include <cstring>
 #include <list>
 #include <memory>
+#include <new>
 
 #include "../core/bytes.h"
 #include "../core/fs.h"
@@ -534,7 +535,14 @@ static std::shared_ptr<Pcm> load_pcm(Asset& a) {
 #if defined(__NDS__)
     pcm->channels = planes;
     pcm->plane = plane;
-    pcm->data.assign(plane * (size_t)planes, 0);
+    std::new_handler handler = std::set_new_handler(nullptr);
+    try {
+        pcm->data.assign(plane * (size_t)planes, 0);
+    } catch (const std::bad_alloc&) {
+        std::set_new_handler(handler);
+        return nullptr;
+    }
+    std::set_new_handler(handler);
     size_t at = 0;
     while (at < frames && stream_fill(*s)) {
         size_t have = std::min((size_t)s->have, frames - at);

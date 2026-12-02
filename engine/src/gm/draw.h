@@ -1,6 +1,8 @@
 #pragma once
 #include <cstdint>
+#include <cstdlib>
 #include <string>
+#include <utility>
 
 #include "../platform/gfx.h"
 #include "runtime.h"
@@ -78,6 +80,27 @@ struct BakedEnt {
     int page;
 };
 
+struct BakedList {
+    BakedEnt* p = nullptr;
+    size_t n = 0;
+    BakedList() = default;
+    BakedList(const BakedList&) = delete;
+    BakedList& operator=(const BakedList&) = delete;
+    BakedList(BakedList&& o) noexcept : p(o.p), n(o.n) {
+        o.p = nullptr;
+        o.n = 0;
+    }
+    BakedList& operator=(BakedList&& o) noexcept {
+        std::swap(p, o.p);
+        std::swap(n, o.n);
+        return *this;
+    }
+    ~BakedList() { std::free(p); }
+    size_t size() const { return n; }
+    const BakedEnt* data() const { return p; }
+    const BakedEnt& operator[](size_t i) const { return p[i]; }
+};
+
 struct TileBake {
     bool built = false;
     bool usable = false;
@@ -85,7 +108,7 @@ struct TileBake {
     uint32_t gen = 0;
     uint32_t lgen = 0;
     uint32_t count = 0;
-    std::vector<BakedEnt> ents;
+    BakedList ents;
 };
 
 void tile_bake_enter();

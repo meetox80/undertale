@@ -1572,16 +1572,19 @@ static int bake_tile(const Element& e, BakedEnt& be) {
 }
 
 static void bake_build(TileBake& b, const Layer& l) {
-    g_bake_bytes -= b.ents.capacity() * sizeof(BakedEnt);
-    std::vector<BakedEnt>().swap(b.ents);
+    g_bake_bytes -= b.ents.size() * sizeof(BakedEnt);
+    b.ents = BakedList();
     b.built = true;
     b.usable = false;
     b.gen = g_tile_gen;
     b.lgen = l.tgen;
     b.count = (uint32_t)l.elements.size();
     if (l.elements.size() < BAKE_MIN_TILES) return;
-    std::vector<BakedEnt> ents;
-    ents.reserve(l.elements.size());
+    size_t cap = l.elements.size();
+    if (g_bake_bytes + cap * sizeof(BakedEnt) > BAKE_BUDGET) return;
+    BakedList ents;
+    ents.p = (BakedEnt*)std::malloc(cap * sizeof(BakedEnt));
+    if (!ents.p) return;
     unsigned tiles = 0;
     for (int eid : l.elements) {
         const Element* e = element_by_id(eid);
@@ -1597,13 +1600,14 @@ static void bake_build(TileBake& b, const Layer& l) {
             if (r == 1) tiles++;
             else be.page = -1;
         }
-        ents.push_back(be);
+        ents.p[ents.n++] = be;
     }
     if (tiles < BAKE_MIN_TILES) return;
-    size_t bytes = ents.capacity() * sizeof(BakedEnt);
-    if (g_bake_bytes + bytes > BAKE_BUDGET) return;
-    g_bake_bytes += bytes;
-    b.ents.swap(ents);
+    if (ents.n < cap) {
+        if (void* q = std::realloc(ents.p, ents.n * sizeof(BakedEnt))) ents.p = (BakedEnt*)q;
+    }
+    g_bake_bytes += ents.n * sizeof(BakedEnt);
+    b.ents = std::move(ents);
     b.usable = true;
 }
 
