@@ -39,6 +39,7 @@ struct TexSlot {
     bool dynamic = false;
     uint64_t used = 0;
     uint64_t failed = 0;
+    bool doomed = false;
 };
 
 struct Surface {
@@ -244,11 +245,63 @@ static bool over_heap(size_t need) {
     return plat::heap_used() + profile::HEAP_RESERVE + need > limit;
 }
 
+static bool on_screen(const TexSlot& s) {
+#if defined(__NDS__)
+    return s.used + 1 >= g_frame;
+#else
+    return s.used == g_frame;
+#endif
+}
+
+static bool g_doomed = false;
+static bool g_load_deferred = false;
+
+static void doom_shown(size_t need) {
+#if defined(__NDS__)
+    size_t got = 0;
+    for (const TexSlot& s : g_slots) {
+        if (s.doomed && s.tex) got += gfx::texture_bytes(s.tex);
+    }
+    while (got < need) {
+        int best = -1;
+        for (size_t i = 0; i < g_slots.size(); i++) {
+            const TexSlot& s = g_slots[i];
+            if (!s.tex || s.dynamic || s.doomed || s.used + 1 != g_frame) continue;
+            if (best < 0 || gfx::texture_bytes(s.tex) > gfx::texture_bytes(g_slots[best].tex)) best = (int)i;
+        }
+        if (best < 0) break;
+        g_slots[best].doomed = true;
+        got += gfx::texture_bytes(g_slots[best].tex);
+    }
+    g_doomed = true;
+    g_load_deferred = true;
+#else
+    (void)need;
+#endif
+}
+
+static void drop_doomed() {
+    if (!g_doomed) return;
+    g_doomed = false;
+    for (size_t i = 0; i < g_slots.size(); i++) {
+        TexSlot& s = g_slots[i];
+        if (!s.doomed) continue;
+        s.doomed = false;
+        if (!s.tex || on_screen(s)) continue;
+        size_t bytes = gfx::texture_bytes(s.tex);
+        plat::log("texture page %d evicted once off screen: %u KB", (int)i, (unsigned)(bytes >> 10));
+        g_stat_evictions++;
+        g_tex_bytes -= bytes;
+        drop(s.tex);
+        s.tex = nullptr;
+    }
+}
+
 static bool evict_one(const char* why) {
     int best = -1;
     for (size_t i = 0; i < g_slots.size(); i++) {
         TexSlot& s = g_slots[i];
-        if (!s.tex || s.dynamic || s.used == g_frame) continue;
+        if (!s.tex || s.dynamic || on_screen(s)) continue;
         if (best < 0 || s.used < g_slots[best].used) best = (int)i;
     }
     if (best < 0) return false;
@@ -263,7 +316,10 @@ static bool evict_one(const char* why) {
 
 static void evict(size_t vram, size_t heap) {
     while (over_vram(vram)) {
-        if (!evict_one("budget")) break;
+        if (!evict_one("budget")) {
+            doom_shown(g_tex_bytes + target_bytes() + vram - g_tex_budget);
+            break;
+        }
     }
     while (over_heap(heap)) {
         size_t want = plat::heap_used() + profile::HEAP_RESERVE + heap - plat::heap_limit();
@@ -485,9 +541,11 @@ static TexSlot* slot(int page) {
     TexSlot& s = g_slots[page];
     if (!s.tex && !s.dynamic && g_frame >= s.failed) {
         double t0 = plat::time_seconds();
+        g_load_deferred = false;
         s.tex = load_page(page);
 #if defined(__NDS__)
         for (int tries = 0; !s.tex && g_vram_refused && tries < 8 && evict_one("fragmentation"); tries++) s.tex = load_page(page);
+        if (!s.tex && g_vram_refused) doom_shown(g_game->pages[page].raw);
 #endif
         if (s.tex) {
             size_t bytes = gfx::texture_bytes(s.tex);
@@ -497,8 +555,13 @@ static TexSlot* slot(int page) {
                       (unsigned)(g_tex_bytes >> 10));
         } else {
             g_stat_failures++;
-            if (g_frame > s.failed + 1) plat::log("texture page %d failed to load", page);
-            s.failed = g_frame + LOAD_RETRY_FRAMES;
+            if (g_load_deferred) {
+                plat::log("texture page %d waits for pages on screen", page);
+                s.failed = g_frame + 1;
+            } else {
+                if (g_frame > s.failed + 1) plat::log("texture page %d failed to load", page);
+                s.failed = g_frame + LOAD_RETRY_FRAMES;
+            }
         }
     }
     if (!s.tex) return nullptr;
@@ -2962,6 +3025,7 @@ static void draw_port_credit() {
 
 static void draw_frame_layers() {
     g_frame++;
+    drop_doomed();
     g_win_ox = std::floor((gfx::SCREEN_W - g_game->window_w * profile::SCALE) / 2);
     g_win_oy = std::floor((gfx::SCREEN_H - g_game->window_h * profile::SCALE) / 2);
     gfx::begin_frame();
@@ -3054,6 +3118,7 @@ void draw_frame() {
         return;
     }
     g_frame++;
+    drop_doomed();
     g_win_ox = std::floor((gfx::SCREEN_W - g_game->window_w * profile::SCALE) / 2);
     g_win_oy = std::floor((gfx::SCREEN_H - g_game->window_h * profile::SCALE) / 2);
     gfx::begin_frame();
