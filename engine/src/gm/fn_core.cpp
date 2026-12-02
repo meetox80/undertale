@@ -334,15 +334,15 @@ static Value v_is_real(Frame&, Value* a, int) { return Value(a[0].k == Kind::Rea
 static Value v_is_array(Frame&, Value* a, int) { return Value(a[0].is_arr()); }
 
 static Value v_variable_global_exists(Frame&, Value* a, int) {
-    auto it = g_vars.ids.find(a[0].str());
-    if (it == g_vars.ids.end()) return Value(false);
-    return Value(R->global_self.vars.find(it->second) != nullptr);
+    int id = g_vars.names.find(a[0].str());
+    if (id < 0) return Value(false);
+    return Value(R->global_self.vars.find(id) != nullptr);
 }
 
 static Value v_variable_global_get(Frame&, Value* a, int) {
-    auto it = g_vars.ids.find(a[0].str());
-    if (it == g_vars.ids.end()) return Value();
-    Value* v = R->global_self.vars.find(it->second);
+    int id = g_vars.names.find(a[0].str());
+    if (id < 0) return Value();
+    Value* v = R->global_self.vars.find(id);
     return v ? *v : Value();
 }
 

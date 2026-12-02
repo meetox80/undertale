@@ -235,34 +235,49 @@ static size_t target_bytes() {
 #endif
 }
 
-static bool over_budget(size_t need) {
-    if (g_tex_bytes + target_bytes() + need > g_tex_budget) return true;
+static bool over_vram(size_t need) { return g_tex_bytes + target_bytes() + need > g_tex_budget; }
+
+static bool over_heap(size_t need) {
     size_t limit = plat::heap_limit();
     if (!limit) return false;
-    size_t reserve = profile::HEAP_RESERVE + need;
-    return plat::heap_used() + reserve > limit;
+    return plat::heap_used() + profile::HEAP_RESERVE + need > limit;
+}
+
+static bool evict_one(const char* why) {
+    int best = -1;
+    for (size_t i = 0; i < g_slots.size(); i++) {
+        TexSlot& s = g_slots[i];
+        if (!s.tex || s.dynamic || s.used == g_frame) continue;
+        if (best < 0 || s.used < g_slots[best].used) best = (int)i;
+    }
+    if (best < 0) return false;
+    size_t bytes = gfx::texture_bytes(g_slots[best].tex);
+    plat::log("texture page %d evicted for %s: %u KB, idle %u frames", best, why, (unsigned)(bytes >> 10), (unsigned)(g_frame - g_slots[best].used));
+    g_stat_evictions++;
+    g_tex_bytes -= bytes;
+    drop(g_slots[best].tex);
+    g_slots[best].tex = nullptr;
+    return true;
 }
 
 static void evict(size_t need) {
-    while (over_budget(need)) {
-        int best = -1;
-        for (size_t i = 0; i < g_slots.size(); i++) {
-            TexSlot& s = g_slots[i];
-            if (!s.tex || s.dynamic || s.used == g_frame) continue;
-            if (best < 0 || s.used < g_slots[best].used) best = (int)i;
-        }
-        if (best < 0) return;
-        size_t bytes = gfx::texture_bytes(g_slots[best].tex);
-        plat::log("texture page %d evicted for budget: %u KB, idle %u frames", best, (unsigned)(bytes >> 10), (unsigned)(g_frame - g_slots[best].used));
-        g_stat_evictions++;
-        g_tex_bytes -= bytes;
-        drop(g_slots[best].tex);
-        g_slots[best].tex = nullptr;
+    while (over_vram(need)) {
+        if (!evict_one("budget")) break;
+    }
+    while (over_heap(need)) {
+        size_t want = plat::heap_used() + profile::HEAP_RESERVE + need - plat::heap_limit();
+        if (script_cache_trim(want) > 0) continue;
+#if defined(__NDS__)
+        break;
+#else
+        if (!evict_one("memory")) break;
+#endif
     }
 }
 
 static size_t evict_lru(size_t need) {
-    size_t freed = 0;
+    size_t freed = script_cache_trim(need);
+#if !defined(__NDS__)
     while (freed < need) {
         int best = -1;
         for (size_t i = 0; i < g_slots.size(); i++) {
@@ -279,6 +294,7 @@ static size_t evict_lru(size_t need) {
         drop(g_slots[best].tex);
         g_slots[best].tex = nullptr;
     }
+#endif
     return freed;
 }
 
@@ -337,6 +353,70 @@ void draw_shutdown() {
     g_base_target = nullptr;
 }
 
+#if defined(__NDS__)
+namespace {
+
+constexpr size_t Z_ARENA = 48u << 10;
+constexpr size_t Z_CHUNK = 4096;
+
+uint8_t* g_z_arena = nullptr;
+uint8_t* g_z_chunk = nullptr;
+size_t g_z_at = 0;
+
+voidpf z_alloc(voidpf, uInt items, uInt size) {
+    size_t n = ((size_t)items * size + 7) & ~(size_t)7;
+    if (g_z_at + n > Z_ARENA) return Z_NULL;
+    void* p = g_z_arena + g_z_at;
+    g_z_at += n;
+    return p;
+}
+
+void z_free(voidpf, voidpf) {}
+
+}
+
+static bool inflate_page(const Page& p, void* dst) {
+    if (!g_z_arena) {
+        g_z_arena = (uint8_t*)std::malloc(Z_ARENA + Z_CHUNK);
+        if (!g_z_arena) return false;
+        g_z_chunk = g_z_arena + Z_ARENA;
+    }
+    g_z_at = 0;
+    z_stream zs;
+    std::memset(&zs, 0, sizeof(zs));
+    zs.zalloc = z_alloc;
+    zs.zfree = z_free;
+    if (inflateInit(&zs) != Z_OK) return false;
+    zs.next_out = (Bytef*)dst;
+    zs.avail_out = (uInt)p.raw;
+    int64_t at = p.at;
+    int64_t left = p.size;
+    int rc = Z_OK;
+    while (rc == Z_OK) {
+        if (zs.avail_in == 0) {
+            if (left <= 0) break;
+            size_t n = (size_t)std::min<int64_t>(left, (int64_t)Z_CHUNK);
+            if (!read_range(*g_game, at, g_z_chunk, n)) break;
+            zs.next_in = g_z_chunk;
+            zs.avail_in = (uInt)n;
+            at += (int64_t)n;
+            left -= (int64_t)n;
+        }
+        rc = inflate(&zs, Z_NO_FLUSH);
+    }
+    bool ok = rc == Z_STREAM_END && zs.total_out == (uLong)p.raw;
+    inflateEnd(&zs);
+    return ok;
+}
+#else
+static bool inflate_page(const Page& p, void* dst) {
+    std::vector<uint8_t> packed((size_t)p.size);
+    if (packed.empty() || !read_range(*g_game, p.at, packed.data(), packed.size())) return false;
+    uLongf len = (uLongf)p.raw;
+    return uncompress((Bytef*)dst, &len, packed.data(), (uLong)packed.size()) == Z_OK;
+}
+#endif
+
 static gfx::Texture* load_page(int index) {
     Game& g = *g_game;
     if (index < 0 || index >= (int)g.pages.size()) return nullptr;
@@ -354,13 +434,12 @@ static gfx::Texture* load_page(int index) {
         std::free(px);
 #endif
     } else {
-        std::vector<uint8_t> packed((size_t)p.size);
-        if (packed.empty() || !read_range(g, p.at, packed.data(), packed.size())) return nullptr;
+        const size_t stage = gfx::SCRATCH_PERSISTENT ? 0 : (size_t)p.raw;
         uint32_t* pal = nullptr;
         if (p.pal_at) {
             pal = (uint32_t*)gfx::alloc(1024);
             if (!pal) {
-                out_of_texture_memory(index, (size_t)p.raw + 1024);
+                out_of_texture_memory(index, stage + 1024);
                 return nullptr;
             }
             if (!read_range(g, p.pal_at, pal, 1024)) {
@@ -369,15 +448,14 @@ static gfx::Texture* load_page(int index) {
             }
             for (int k = 0; k < 256; k++) pal[k] = bytes::le32((const uint8_t*)&pal[k]);
         }
-        evict((size_t)p.raw + (pal ? 1024 : 0));
-        void* buf = gfx::alloc((size_t)p.raw);
+        evict(stage + (pal ? 1024 : 0));
+        void* buf = gfx::scratch((size_t)p.raw);
         if (!buf) {
             gfx::release(pal);
-            out_of_texture_memory(index, (size_t)p.raw + (pal ? 1024 : 0));
+            out_of_texture_memory(index, stage + (pal ? 1024 : 0));
             return nullptr;
         }
-        uLongf len = (uLongf)p.raw;
-        if (uncompress((Bytef*)buf, &len, packed.data(), (uLong)packed.size()) != Z_OK) {
+        if (!inflate_page(p, buf)) {
             gfx::release(buf);
             gfx::release(pal);
             return nullptr;

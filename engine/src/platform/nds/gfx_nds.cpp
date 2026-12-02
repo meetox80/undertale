@@ -36,6 +36,7 @@ struct Texture {
     u16* copy = nullptr;
 };
 
+constexpr size_t SCRATCH_BYTES = 256u * 256u;
 constexpr int MAX_POLYS = 2040;
 constexpr int Z_START = -4000;
 constexpr int CAPTURE_W = 256;
@@ -53,7 +54,21 @@ static int g_oversize = 0;
 static int g_bound = -1;
 
 void* alloc(size_t bytes) { return memalign(32, bytes ? bytes : 16); }
-void release(void* p) { free(p); }
+static void* g_scratch = nullptr;
+static size_t g_scratch_bytes = 0;
+
+void* scratch(size_t bytes) {
+    if (bytes > g_scratch_bytes) {
+        free(g_scratch);
+        g_scratch = memalign(32, bytes);
+        g_scratch_bytes = g_scratch ? bytes : 0;
+    }
+    return g_scratch;
+}
+
+void release(void* p) {
+    if (p != g_scratch) free(p);
+}
 
 static int size_enum(int n) {
     int e = 0;
@@ -242,6 +257,7 @@ void init() {
     vramSetBankD(VRAM_D_TEXTURE);
     vramSetBankE(VRAM_E_TEX_PALETTE);
     glInit();
+    scratch(SCRATCH_BYTES);
     glEnable(GL_TEXTURE_2D | GL_BLEND);
     glDisable(GL_ANTIALIAS);
     glClearPolyID(63);

@@ -52,6 +52,14 @@ inline uint32_t rgba(int r, int g, int b, int a = 255) {
 void* alloc(size_t bytes);
 void release(void* p);
 
+#if defined(__NDS__)
+void* scratch(size_t bytes);
+constexpr bool SCRATCH_PERSISTENT = true;
+#else
+inline void* scratch(size_t bytes) { return alloc(bytes); }
+constexpr bool SCRATCH_PERSISTENT = false;
+#endif
+
 Texture* texture_create(int w, int h, int stride, int rows, Format fmt, void* pixels, uint32_t* palette);
 Texture* target_create(int w, int h);
 Texture* texture_rgba(int w, int h, const uint32_t* px);

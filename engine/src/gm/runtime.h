@@ -227,10 +227,30 @@ struct Runner {
 
 extern Runner* R;
 
+class VarNames {
+public:
+    int find(std::string_view s) const;
+    int add(std::string_view s);
+    std::string_view operator[](int id) const { return {m_entries[(size_t)id].text, m_entries[(size_t)id].len}; }
+    int size() const { return (int)m_entries.size(); }
+
+private:
+    struct Entry {
+        const char* text;
+        uint32_t len;
+    };
+    const char* store(std::string_view s);
+    void grow();
+    std::vector<Entry> m_entries;
+    std::vector<int> m_table;
+    std::vector<char*> m_blocks;
+    char* m_at = nullptr;
+    size_t m_left = 0;
+};
+
 struct VarInfo {
-    std::deque<std::string> names;
+    VarNames names;
     std::vector<int> builtin;
-    std::unordered_map<std::string_view, int> ids;
 };
 
 extern VarInfo g_vars;
@@ -244,6 +264,7 @@ bool builtin_is_array(int bid);
 
 bool link_game(Game& g);
 void unlink_game();
+size_t script_cache_trim(size_t want);
 Value run_code(int code, Instance* self, Instance* other, Value* args = nullptr, int argc = 0);
 bool run_text_hook(int table, Value* args, int argc, Value& out);
 Value call_script(int script, Frame& f, Value* args, int argc);

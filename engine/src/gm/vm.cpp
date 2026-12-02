@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -132,13 +133,67 @@ static int g_floor PORT_FAST_DATA = 0;
 static int g_depth = 0;
 static std::vector<std::pair<int, uint32_t>> g_where;
 
+static uint32_t name_hash(std::string_view s) {
+    uint32_t h = 2166136261u;
+    for (char c : s) h = (h ^ (uint8_t)c) * 16777619u;
+    return h;
+}
+
+int VarNames::find(std::string_view s) const {
+    if (m_table.empty()) return -1;
+    size_t mask = m_table.size() - 1;
+    for (size_t i = name_hash(s) & mask;; i = (i + 1) & mask) {
+        int e = m_table[i];
+        if (!e) return -1;
+        if ((*this)[e - 1] == s) return e - 1;
+    }
+}
+
+const char* VarNames::store(std::string_view s) {
+    constexpr size_t BLOCK = 4096;
+    size_t need = s.size() + 1;
+    if (need > m_left) {
+        size_t size = need > BLOCK ? need : BLOCK;
+        m_blocks.push_back(new char[size]);
+        m_at = m_blocks.back();
+        m_left = size;
+    }
+    char* out = m_at;
+    std::memcpy(out, s.data(), s.size());
+    out[s.size()] = 0;
+    m_at += need;
+    m_left -= need;
+    return out;
+}
+
+void VarNames::grow() {
+    size_t cap = m_table.empty() ? 1024 : m_table.size() * 2;
+    std::vector<int> table(cap, 0);
+    size_t mask = cap - 1;
+    for (size_t k = 0; k < m_entries.size(); k++) {
+        size_t i = name_hash((*this)[(int)k]) & mask;
+        while (table[i]) i = (i + 1) & mask;
+        table[i] = (int)k + 1;
+    }
+    m_table.swap(table);
+}
+
+int VarNames::add(std::string_view s) {
+    if ((m_entries.size() + 1) * 2 > m_table.size()) grow();
+    int id = (int)m_entries.size();
+    m_entries.push_back({store(s), (uint32_t)s.size()});
+    size_t mask = m_table.size() - 1;
+    size_t i = name_hash(s) & mask;
+    while (m_table[i]) i = (i + 1) & mask;
+    m_table[i] = id + 1;
+    return id;
+}
+
 int var_id(const std::string& name) {
-    auto it = g_vars.ids.find(name);
-    if (it != g_vars.ids.end()) return it->second;
-    int id = (int)g_vars.names.size();
-    g_vars.names.push_back(name);
+    int id = g_vars.names.find(name);
+    if (id >= 0) return id;
+    id = g_vars.names.add(name);
     g_vars.builtin.push_back(builtin_id(name));
-    g_vars.ids[std::string_view(g_vars.names.back())] = id;
     return id;
 }
 
@@ -245,7 +300,7 @@ std::string struct_string(Instance* o) {
     o->vars.each([&](int key, const Value& v) {
         if (!first) out += ", ";
         first = false;
-        out += g_vars.names[key] + " : " + (v.is_str() ? "\"" + v.s->s + "\"" : to_string(v));
+        out += std::string(g_vars.names[key]) + " : " + (v.is_str() ? "\"" + v.s->s + "\"" : to_string(v));
     });
     return out + " }";
 }
@@ -499,6 +554,26 @@ void pager_evict(size_t need) {
     }
 }
 
+size_t pager_trim(size_t want) {
+    size_t freed = 0;
+    while (freed < want) {
+        int best = -1;
+        for (size_t i = 0; i < g_pager.cache.size(); i++) {
+            PagedRoot* r = g_pager.cache[i];
+            if (r->pins > 0) continue;
+            if (best < 0 || r->used < g_pager.cache[best]->used) best = (int)i;
+        }
+        if (best < 0) break;
+        PagedRoot* r = g_pager.cache[best];
+        g_pager.bytes -= r->len;
+        freed += r->len;
+        std::free(r->bytes);
+        delete r;
+        g_pager.cache.erase(g_pager.cache.begin() + best);
+    }
+    return freed;
+}
+
 PagedRoot* pager_fetch(int code) {
     for (size_t i = 0; i < g_pager.cache.size(); i++) {
         PagedRoot* r = g_pager.cache[i];
@@ -572,6 +647,12 @@ struct PagePin {
     }
 };
 
+}
+
+size_t script_cache_trim(size_t want) { return pager_trim(want); }
+
+static void trim_on_exhaustion() {
+    if (pager_trim(64u << 10) == 0) throw std::bad_alloc();
 }
 
 static bool link_paged(Game& g) {
@@ -682,8 +763,13 @@ static bool link_paged(Game& g) {
     }
     g_pager.roots_at = roots_at;
     g_pager.nroots = nroots;
+    std::set_new_handler(trim_on_exhaustion);
     return true;
 }
+#else
+
+size_t script_cache_trim(size_t) { return 0; }
+
 #endif
 
 bool link_game(Game& g) {
@@ -892,7 +978,7 @@ static constexpr int ARG_INDEXED = -2;
 static std::vector<int> g_arg_kind;
 
 static int arg_kind(int id) {
-    const std::string& n = g_vars.names[id];
+    std::string_view n = g_vars.names[id];
     if (n.size() < 8 || n.compare(0, 8, "argument") != 0) return -1;
     if (n.size() == 8) return ARG_INDEXED;
     int k = 0;
@@ -904,7 +990,7 @@ static int arg_kind(int id) {
 }
 
 static int arg_slot(int id, int index) {
-    if (id >= (int)g_arg_kind.size()) g_arg_kind.resize(g_vars.names.size(), ARG_UNKNOWN);
+    if (id >= (int)g_arg_kind.size()) g_arg_kind.resize((size_t)g_vars.names.size(), ARG_UNKNOWN);
     int& k = g_arg_kind[id];
     if (k == ARG_UNKNOWN) k = arg_kind(id);
     return k == ARG_INDEXED ? index : k;
@@ -991,7 +1077,7 @@ static Value get_var(Frame& f, const Value& who, uint32_t ref, int index) {
     Value* v = t->is_struct && t != &R->global_self ? struct_find(t, (int)id) : t->vars.find((int)id);
     if (!v && who.is_num() && inst == BUILTIN && t != &R->global_self) v = R->global_self.vars.find((int)id);
     if (!v) {
-        if (plat::options().trace) log_once("read unset " + g_vars.names[id] + " at " + current_location());
+        if (plat::options().trace) log_once("read unset " + std::string(g_vars.names[id]) + " at " + current_location());
         return Value();
     }
     return index_of(*v, index);

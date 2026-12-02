@@ -1788,9 +1788,9 @@ static int builtin_of(Instance* t, const std::string& name) {
 }
 
 static Value* user_var(Instance* t, const std::string& name) {
-    auto it = g_vars.ids.find(name);
-    if (it == g_vars.ids.end()) return nullptr;
-    return plain(t) ? struct_find(t, it->second) : t->vars.find(it->second);
+    int id = g_vars.names.find(name);
+    if (id < 0) return nullptr;
+    return plain(t) ? struct_find(t, id) : t->vars.find(id);
 }
 
 static Value v_variable_get(Frame& f, Value* a, int) {
@@ -1828,45 +1828,106 @@ static Value v_variable_exists(Frame& f, Value* a, int) {
 static Value v_variable_get_names(Frame& f, Value* a, int) {
     Value out = new_array_value(array_owner(f));
     auto& items = array_items(out.a);
-    if (Instance* t = value_target(f, a[0])) t->vars.each([&](int key, const Value&) { items.push_back(Value(g_vars.names[key])); });
+    if (Instance* t = value_target(f, a[0])) t->vars.each([&](int key, const Value&) { items.push_back(Value(std::string(g_vars.names[key]))); });
     return out;
 }
 
 static Value v_is_numeric(Frame&, Value* a, int) { return Value(a[0].k == Kind::Real || a[0].k == Kind::Int64); }
 
 static Game* g_asset_game = nullptr;
-static std::unordered_map<std::string, int> g_assets;
+
+namespace {
+
+enum AssetKind : uint32_t { AK_OBJECT, AK_SPRITE, AK_ROOM, AK_SOUND, AK_BACKGROUND, AK_PATH, AK_FONT, AK_SCRIPT_SHORT, AK_SCRIPT, AK_SHADER, AK_CURVE };
+
+struct AssetIndex {
+    std::vector<uint32_t> table;
+    void clear() { std::vector<uint32_t>().swap(table); }
+};
+
+AssetIndex g_assets;
+
+uint32_t asset_hash(std::string_view s) {
+    uint32_t h = 2166136261u;
+    for (char c : s) h = (h ^ (uint8_t)c) * 16777619u;
+    return h;
+}
+
+std::string_view asset_name(const Game& g, uint32_t entry) {
+    size_t i = entry & 0xFFFFFF;
+    switch (entry >> 24) {
+        case AK_OBJECT: return g.objects[i].name;
+        case AK_SPRITE: return g.sprites[i].name;
+        case AK_ROOM: return g.rooms[i].name;
+        case AK_SOUND: return g.sounds[i].name;
+        case AK_BACKGROUND: return g.backgrounds[i].name;
+        case AK_PATH: return g.paths[i].name;
+        case AK_FONT: return g.fonts[i].name;
+        case AK_SCRIPT_SHORT: return std::string_view(g.scripts[i].name).substr(11);
+        case AK_SCRIPT: return g.scripts[i].name;
+        case AK_SHADER: return g.shaders[i].name;
+        default: return g.curves[i].name;
+    }
+}
+
+void asset_add(const Game& g, AssetKind kind, size_t index) {
+    uint32_t entry = ((uint32_t)kind << 24) | (uint32_t)index;
+    std::string_view name = asset_name(g, entry);
+    size_t mask = g_assets.table.size() - 1;
+    for (size_t i = asset_hash(name) & mask;; i = (i + 1) & mask) {
+        uint32_t at = g_assets.table[i];
+        if (!at) {
+            g_assets.table[i] = entry + 1;
+            return;
+        }
+        if (asset_name(g, at - 1) == name) return;
+    }
+}
 
 template <class T>
-static void index_named(const std::vector<T>& list) {
-    for (size_t i = 0; i < list.size(); i++) g_assets.emplace(list[i].name, (int)i);
+void asset_add_all(const Game& g, AssetKind kind, const std::vector<T>& list) {
+    for (size_t i = 0; i < list.size(); i++) asset_add(g, kind, i);
+}
+
+int asset_find(const Game& g, std::string_view name) {
+    if (g_assets.table.empty()) return -1;
+    size_t mask = g_assets.table.size() - 1;
+    for (size_t i = asset_hash(name) & mask;; i = (i + 1) & mask) {
+        uint32_t at = g_assets.table[i];
+        if (!at) return -1;
+        if (asset_name(g, at - 1) == name) return (int)((at - 1) & 0xFFFFFF);
+    }
+}
+
 }
 
 static void index_assets() {
     Game& g = *g_game;
     g_asset_game = g_game;
-    g_assets.clear();
-    index_named(g.objects);
-    index_named(g.sprites);
-    index_named(g.rooms);
-    index_named(g.sounds);
-    index_named(g.backgrounds);
-    index_named(g.paths);
-    index_named(g.fonts);
+    size_t total = g.objects.size() + g.sprites.size() + g.rooms.size() + g.sounds.size() + g.backgrounds.size() + g.paths.size() + g.fonts.size() +
+                   g.scripts.size() * 2 + g.shaders.size() + g.curves.size();
+    size_t cap = 1024;
+    while (cap < total * 2) cap *= 2;
+    g_assets.table.assign(cap, 0);
+    asset_add_all(g, AK_OBJECT, g.objects);
+    asset_add_all(g, AK_SPRITE, g.sprites);
+    asset_add_all(g, AK_ROOM, g.rooms);
+    asset_add_all(g, AK_SOUND, g.sounds);
+    asset_add_all(g, AK_BACKGROUND, g.backgrounds);
+    asset_add_all(g, AK_PATH, g.paths);
+    asset_add_all(g, AK_FONT, g.fonts);
     for (size_t i = 0; i < g.scripts.size() && g.gml23(); i++) {
-        const std::string& n = g.scripts[i].name;
-        if (n.compare(0, 11, "gml_Script_") == 0) g_assets.emplace(n.substr(11), (int)i);
+        if (g.scripts[i].name.compare(0, 11, "gml_Script_") == 0) asset_add(g, AK_SCRIPT_SHORT, i);
     }
-    index_named(g.scripts);
-    index_named(g.shaders);
-    index_named(g.curves);
+    asset_add_all(g, AK_SCRIPT, g.scripts);
+    asset_add_all(g, AK_SHADER, g.shaders);
+    asset_add_all(g, AK_CURVE, g.curves);
 }
 
 static Value v_asset_get_index(Frame&, Value* a, int) {
     if (!g_game) return Value(-1.0);
     if (g_asset_game != g_game) index_assets();
-    auto it = g_assets.find(text(a[0]));
-    return Value(it == g_assets.end() ? -1.0 : (double)it->second);
+    return Value((double)asset_find(*g_game, text(a[0])));
 }
 
 static Value v_tan(Frame&, Value* a, int) { return Value(std::tan(num(a[0]))); }

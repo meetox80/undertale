@@ -65,8 +65,7 @@ std::unordered_map<std::string, std::string> g_lang_cache;
 std::string g_lang_cached_for;
 
 int var(const char* name) {
-    auto it = g_vars.ids.find(name);
-    return it == g_vars.ids.end() ? -1 : it->second;
+    return g_vars.names.find(name);
 }
 
 int find_font(const Game& g, const char* name) {
