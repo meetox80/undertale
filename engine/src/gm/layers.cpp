@@ -66,6 +66,8 @@ Layer* layer_at_depth(double depth, bool create) {
     return &add_layer("_managed_" + real_string(depth), depth, true);
 }
 
+uint32_t g_tile_gen = 1;
+
 Element* element_by_id(int id) {
     auto it = R->elements.find(id);
     return it == R->elements.end() ? nullptr : &it->second;
@@ -78,13 +80,17 @@ static Element& new_element(Layer& l, int type) {
     e.type = type;
     e.layer = l.id;
     l.elements.push_back(id);
+    l.tgen++;
     return e;
 }
 
 static void unlink_element(int id) {
     Element* e = element_by_id(id);
     if (!e) return;
-    if (Layer* l = layer_by_id(e->layer)) l->elements.erase(std::remove(l->elements.begin(), l->elements.end(), id), l->elements.end());
+    if (Layer* l = layer_by_id(e->layer)) {
+        l->elements.erase(std::remove(l->elements.begin(), l->elements.end(), id), l->elements.end());
+        l->tgen++;
+    }
 }
 
 static void drop_element(int id) {
@@ -125,11 +131,13 @@ bool layer_drawable(Instance* i) {
 }
 
 void layers_clear() {
+    g_tile_gen++;
     R->layers.clear();
     R->elements.clear();
 }
 
 void layers_enter_room(Room& rm, std::unordered_map<int, int>& inst_layer) {
+    g_tile_gen++;
     layers_clear();
     for (const RoomLayer& rl : rm.layers) {
         Layer l;
@@ -317,6 +325,30 @@ static void draw_tilemap_at(const Element& e, double x, double y) {
     }
 }
 
+struct TileView {
+    float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    bool cull = false;
+    TilePass pass;
+};
+
+static TileView g_tiles;
+
+static void draw_tile_element(const Layer& l, const Element& e) {
+    if (g_tiles.pass.on) {
+        tile_pass_draw(g_tiles.pass, e);
+        return;
+    }
+    float x = (float)(l.x + e.x), y = (float)(l.y + e.y);
+    float xs = (float)e.xscale, ys = (float)e.yscale;
+    if (g_tiles.cull) {
+        float ex = x + (float)e.w * xs, ey = y + (float)e.h * ys;
+        float minx = x < ex ? x : ex, maxx = x < ex ? ex : x;
+        float miny = y < ey ? y : ey, maxy = y < ey ? ey : y;
+        if (maxx <= g_tiles.x0 || minx >= g_tiles.x1 || maxy <= g_tiles.y0 || miny >= g_tiles.y1) return;
+    }
+    draw_tile(e.asset, e.sx, e.sy, e.w, e.h, x, y, xs, ys, e.blend, e.alpha);
+}
+
 static void draw_element(const Layer& l, const Element& e) {
     switch (e.type) {
         case EL_BACKGROUND: draw_background_element(l, e); break;
@@ -324,7 +356,7 @@ static void draw_element(const Layer& l, const Element& e) {
             if (e.visible && (size_t)e.w * e.h == e.cells.size()) draw_tilemap_at(e, l.x + e.x, l.y + e.y);
             break;
         case EL_TILE:
-            if (e.visible) draw_sprite_general(e.asset, 0, e.sx, e.sy, e.w, e.h, l.x + e.x, l.y + e.y, e.xscale, e.yscale, 0, e.blend, e.alpha);
+            if (e.visible) draw_tile_element(l, e);
             break;
         case EL_SPRITE:
             if (e.visible) draw_sprite(e.asset, (int)std::floor(e.index), l.x + e.x, l.y + e.y, e.xscale, e.yscale, e.angle, e.blend, e.alpha);
@@ -339,8 +371,36 @@ static void draw_element(const Layer& l, const Element& e) {
     }
 }
 
+static void draw_baked(int id, TileBake& b) {
+    size_t n = b.ents.size();
+    size_t i = 0;
+    while (i < n) {
+        if (b.ents[i].page >= 0) {
+            i = tile_bake_run(g_tiles.pass, b, i);
+            continue;
+        }
+        int eid = b.ents[i++].id;
+        Layer* cur = layer_by_id(id);
+        if (!cur) return;
+        Element* e = element_by_id(eid);
+        if (e && e->layer == id) draw_element(*cur, *e);
+        cur = layer_by_id(id);
+        if (!cur) return;
+        if (tile_bake_stale(b, *cur)) {
+            for (; i < n; i++) {
+                cur = layer_by_id(id);
+                if (!cur) return;
+                e = element_by_id(b.ents[i].id);
+                if (e && e->layer == id) draw_element(*cur, *e);
+            }
+            return;
+        }
+    }
+}
+
 void draw_layers() {
     Frame f{&R->global_self, &R->global_self, nullptr, nullptr, 0, -1, 0};
+    tile_bake_enter();
     std::vector<int> order;
     order.reserve(R->layers.size());
     for (const Layer& l : R->layers) order.push_back(l.id);
@@ -348,16 +408,29 @@ void draw_layers() {
         Layer* l = layer_by_id(id);
         if (!l || !l->visible) continue;
         if (callable(l->script_begin)) call_value(f, l->script_begin, nullptr, 0);
-        std::vector<int> els = l->elements;
-        for (int eid : els) {
-            Layer* cur = layer_by_id(id);
-            if (!cur) break;
-            Element* e = element_by_id(eid);
-            if (e && e->layer == id) draw_element(*cur, *e);
+        l = layer_by_id(id);
+        if (!l) continue;
+        view_bounds_f(g_tiles.x0, g_tiles.y0, g_tiles.x1, g_tiles.y1);
+        g_tiles.cull = draw_cullable();
+        tile_pass_begin(g_tiles.pass, *l);
+        TileBake* bake = tile_bake_get(g_tiles.pass, *l);
+        if (bake) {
+            bake->busy = true;
+            draw_baked(id, *bake);
+            bake->busy = false;
+        } else {
+            std::vector<int> els = l->elements;
+            for (int eid : els) {
+                Layer* cur = layer_by_id(id);
+                if (!cur) break;
+                Element* e = element_by_id(eid);
+                if (e && e->layer == id) draw_element(*cur, *e);
+            }
         }
         l = layer_by_id(id);
         if (l && callable(l->script_end)) call_value(f, l->script_end, nullptr, 0);
     }
+    tile_bake_leave();
 }
 
 int camera_create(double x, double y, double w, double h) {
@@ -416,6 +489,7 @@ static Value v_layer_destroy(Frame&, Value* a, int) {
     Layer* l = layer_of(a[0]);
     if (!l) return Value(0.0);
     int id = l->id;
+    g_tile_gen++;
     for (int eid : std::vector<int>(l->elements)) {
         Element* e = element_by_id(eid);
         if (e && e->type == EL_INSTANCE) {
@@ -556,6 +630,7 @@ static Value v_layer_element_move(Frame&, Value* a, int) {
     unlink_element(e->id);
     e->layer = l->id;
     l->elements.push_back(e->id);
+    l->tgen++;
     if (e->type == EL_INSTANCE) {
         if (Instance* i = find_instance(e->inst)) {
             i->layer = l->id;
@@ -729,21 +804,25 @@ SP_GET(v_layer_sprite_get_xscale, e->xscale, 1.0)
 SP_GET(v_layer_sprite_get_yscale, e->yscale, 1.0)
 
 static Value v_layer_tile_alpha(Frame&, Value* a, int) {
+    g_tile_gen++;
     if (Element* e = typed(a[0], EL_TILE)) e->alpha = num(a[1]);
     return Value(0.0);
 }
 
 static Value v_layer_tile_visible(Frame&, Value* a, int) {
+    g_tile_gen++;
     if (Element* e = typed(a[0], EL_TILE)) e->visible = a[1].truthy();
     return Value(0.0);
 }
 
 static Value v_layer_tile_x(Frame&, Value* a, int) {
+    g_tile_gen++;
     if (Element* e = typed(a[0], EL_TILE)) e->x = num(a[1]);
     return Value(0.0);
 }
 
 static Value v_layer_tile_y(Frame&, Value* a, int) {
+    g_tile_gen++;
     if (Element* e = typed(a[0], EL_TILE)) e->y = num(a[1]);
     return Value(0.0);
 }

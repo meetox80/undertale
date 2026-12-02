@@ -164,6 +164,7 @@ struct Layer {
     int shader = -1;
     Value script_begin, script_end;
     std::vector<int> elements;
+    uint32_t tgen = 0;
 };
 
 struct Camera {
@@ -313,6 +314,7 @@ void layers_clear();
 Layer* layer_by_id(int id);
 Layer* layer_at_depth(double depth, bool create);
 Element* element_by_id(int id);
+extern uint32_t g_tile_gen;
 int camera_create(double x, double y, double w, double h);
 void update_port_extents();
 Camera* camera_get(int id);

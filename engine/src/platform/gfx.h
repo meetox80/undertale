@@ -86,4 +86,13 @@ void set_mask(bool r, bool g, bool b, bool a);
 void quad(Texture* tex, float u0, float v0, float u1, float v1, float x0, float y0, float x1, float y1, uint32_t color, Blend blend, bool smooth);
 void draw(Texture* tex, const Vertex* v, int count, Blend blend, bool smooth);
 
+#if defined(__NDS__)
+void quad_fx(Texture* tex, int u0, int v0, int u1, int v1, int x0, int y0, int x1, int y1, uint32_t color, Blend blend);
+#else
+inline void quad_fx(Texture* tex, int u0, int v0, int u1, int v1, int x0, int y0, int x1, int y1, uint32_t color, Blend blend) {
+    constexpr float k = 1.0f / 256.0f;
+    quad(tex, (float)u0 * k, (float)v0 * k, (float)u1 * k, (float)v1 * k, (float)x0 * k, (float)y0 * k, (float)x1 * k, (float)y1 * k, color, blend, false);
+}
+#endif
+
 }

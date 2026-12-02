@@ -53,6 +53,47 @@ void draw_background_general(int bg, double l, double t, double w, double h, dou
 void draw_sprite_general(int sprite, int frame, double l, double t, double w, double h, double x, double y, double xs, double ys, double angle, uint32_t color, double alpha);
 void draw_sprite_tiled(int sprite, int frame, double x, double y, double xs, double ys, bool ht, bool vt, uint32_t color, double alpha);
 void view_bounds(double& x0, double& y0, double& x1, double& y1);
+void view_bounds_f(float& x0, float& y0, float& x1, float& y1);
+bool draw_cullable();
+
+struct Layer;
+struct Element;
+
+struct TilePass {
+    bool on = false;
+    int vx0 = 0, vy0 = 0, vx1 = 0, vy1 = 0;
+    int lx = 0, ly = 0;
+    int ax = 0, ay = 0, ox = 0, oy = 0;
+    double lxd = 0, lyd = 0;
+};
+
+bool tile_pass_begin(TilePass& p, const Layer& l);
+void tile_pass_draw(const TilePass& p, const Element& e);
+
+struct BakedEnt {
+    int id;
+    int x0, y0, x1, y1;
+    int u0, v0, u1, v1;
+    uint32_t color;
+    int page;
+};
+
+struct TileBake {
+    bool built = false;
+    bool usable = false;
+    bool busy = false;
+    uint32_t gen = 0;
+    uint32_t lgen = 0;
+    uint32_t count = 0;
+    std::vector<BakedEnt> ents;
+};
+
+void tile_bake_enter();
+void tile_bake_leave();
+TileBake* tile_bake_get(const TilePass& p, const Layer& l);
+bool tile_bake_stale(const TileBake& b, const Layer& l);
+size_t tile_bake_run(const TilePass& p, const TileBake& b, size_t i);
+void draw_tile(int sprite, int l, int t, int w, int h, float x, float y, float xs, float ys, uint32_t color, double alpha);
 void draw_rect_alpha(double x1, double y1, double x2, double y2, uint32_t color, double alpha);
 bool surface_resize(int s, int w, int h);
 int surface_target();

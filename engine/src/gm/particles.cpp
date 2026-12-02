@@ -261,7 +261,10 @@ static void detach(int k) {
     g_systems[k].element = 0;
     if (!e) return;
     int id = e->id;
-    if (Layer* l = layer_by_id(e->layer)) l->elements.erase(std::remove(l->elements.begin(), l->elements.end(), id), l->elements.end());
+    if (Layer* l = layer_by_id(e->layer)) {
+        l->elements.erase(std::remove(l->elements.begin(), l->elements.end(), id), l->elements.end());
+        l->tgen++;
+    }
     R->elements.erase(id);
 }
 
@@ -280,6 +283,7 @@ static void attach(int k) {
         return !x || x->type != EL_INSTANCE;
     });
     l->elements.insert(at, id);
+    l->tgen++;
     g_systems[k].element = id;
 }
 

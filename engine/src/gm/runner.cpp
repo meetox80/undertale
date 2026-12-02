@@ -682,6 +682,7 @@ static void save_room_state() {
     s.color = R->room_color;
     s.draw_color = R->room_draw_color;
     s.layers = R->layers;
+    g_tile_gen++;
     s.elements.clear();
     for (auto& kv : R->elements) s.elements.push_back(kv.second);
     for (Instance* i : s.insts) {
@@ -742,6 +743,7 @@ static void enter_room(int index) {
                 if (kv.second.type == EL_INSTANCE) keep.push_back(kv.second);
             }
             R->layers = saved.layers;
+            g_tile_gen++;
             R->elements.clear();
             for (const Element& e : saved.elements) R->elements[e.id] = e;
             for (const Element& e : keep) {
@@ -759,6 +761,7 @@ static void enter_room(int index) {
                 moved.layer = l->id;
                 R->elements[moved.id] = moved;
                 l->elements.push_back(moved.id);
+                l->tgen++;
             }
             saved.layers.clear();
             saved.elements.clear();

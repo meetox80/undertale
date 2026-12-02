@@ -211,7 +211,8 @@ static void free_effects() {
 }
 
 static uint32_t argb(uint32_t c, double a) {
-    int al = a >= 1.0 ? 255 : (int)std::lround(std::clamp(a, 0.0, 1.0) * 255.0);
+    if (a >= 1.0) return (c & 0xFFFFFFu) | 0xFF000000u;
+    int al = (int)std::lround(std::clamp(a, 0.0, 1.0) * 255.0);
     return (c & 0xFFFFFFu) | ((uint32_t)al << 24);
 }
 
@@ -1216,6 +1217,332 @@ static const TexItem* sprite_item(int sprite, double frame) {
     return item(sp.frames[f]);
 }
 
+static const TexItem* sprite_item_i(int sprite, int frame) {
+    if (sprite < 0 || sprite >= (int)g_game->sprites.size()) return nullptr;
+    const Sprite& sp = g_game->sprites[sprite];
+    int n = (int)sp.frames.size();
+    if (n <= 0) return nullptr;
+    int f = frame % n;
+    if (f < 0) f += n;
+    return item(sp.frames[f]);
+}
+
+struct RatioMemo {
+    uint32_t key;
+    float value;
+};
+
+static RatioMemo g_ratio_memo[256];
+
+static float item_ratio(unsigned stored, unsigned logical) {
+    if (!logical || stored == logical) return 1.0f;
+    uint32_t key = (stored << 16) | logical;
+    RatioMemo& m = g_ratio_memo[(stored * 37u + logical) & 255u];
+    if (m.key != key) {
+        m.key = key;
+        m.value = (float)stored / (float)logical;
+    }
+    return m.value;
+}
+
+static void draw_clipped(const TexItem* it, float l, float t, float w, float h, float x, float y, float xs, float ys, float angle, uint32_t color) {
+    float x0 = std::max(l, (float)it->tx), y0 = std::max(t, (float)it->ty);
+    float x1 = std::min(l + w, (float)(it->tx + it->tw)), y1 = std::min(t + h, (float)(it->ty + it->th));
+    if (x1 <= x0 || y1 <= y0) return;
+    float kx = item_ratio(it->sw, it->tw), ky = item_ratio(it->sh, it->th);
+    draw_region(it, (x0 - it->tx) * kx, (y0 - it->ty) * ky, (x1 - it->tx) * kx, (y1 - it->ty) * ky, x0 - l, y0 - t, x1 - l, y1 - t, x, y, xs, ys, angle, color);
+}
+
+void draw_tile(int sprite, int l, int t, int w, int h, float x, float y, float xs, float ys, uint32_t color, double alpha) {
+    const TexItem* it = sprite_item_i(sprite, 0);
+    if (!it) return;
+    int x0 = std::max(l, (int)it->tx), y0 = std::max(t, (int)it->ty);
+    int x1 = std::min(l + w, (int)it->tx + (int)it->tw), y1 = std::min(t + h, (int)it->ty + (int)it->th);
+    if (x1 <= x0 || y1 <= y0) return;
+    float kx = item_ratio(it->sw, it->tw), ky = item_ratio(it->sh, it->th);
+    draw_region(it, (float)(x0 - it->tx) * kx, (float)(y0 - it->ty) * ky, (float)(x1 - it->tx) * kx, (float)(y1 - it->ty) * ky, (float)(x0 - l), (float)(y0 - t),
+                (float)(x1 - l), (float)(y1 - t), x, y, xs, ys, 0, argb(color, alpha));
+}
+
+static double g_view_rect[4] = {0, 0, 0, 0};
+
+bool draw_cullable() { return flat(); }
+
+#if defined(__NDS__) || defined(UT_TILE_FIXED)
+static inline bool fx8(double d, int& out) {
+    uint64_t b;
+    std::memcpy(&b, &d, 8);
+    uint32_t hi = (uint32_t)(b >> 32);
+    int e = (int)((hi >> 20) & 0x7FFu) - 1023;
+    if (e < -9) {
+        out = 0;
+        return true;
+    }
+    if (e > 22) return false;
+    uint64_t m = ((uint64_t)((hi & 0xFFFFFu) | 0x100000u) << 32) | (uint32_t)b;
+    int v = (int)(m >> (44 - e));
+    out = (hi >> 31) ? -v : v;
+    return true;
+}
+
+struct Ratio16 {
+    uint32_t key;
+    int value;
+};
+
+static Ratio16 g_ratio16[256];
+
+static int ratio16(unsigned stored, unsigned logical) {
+    if (!logical || stored == logical) return 65536;
+    uint32_t key = (stored << 16) | logical;
+    Ratio16& m = g_ratio16[(stored * 37u + logical) & 255u];
+    if (m.key != key) {
+        m.key = key;
+        m.value = (int)(((stored << 16) + logical / 2) / logical);
+    }
+    return m.value;
+}
+
+struct PageFx {
+    const TexSlot* slot = nullptr;
+    const gfx::Texture* tex = nullptr;
+    int tw = 0, th = 0;
+    uint32_t lw = 0, lh = 0;
+    int pu = 65536, pv = 65536;
+};
+
+static PageFx g_page_fx;
+
+static const PageFx& page_fx(const TexSlot* s) {
+    int tw = gfx::texture_width(s->tex), th = gfx::texture_height(s->tex);
+    uint32_t lw, lh;
+    std::memcpy(&lw, &s->lw, 4);
+    std::memcpy(&lh, &s->lh, 4);
+    PageFx& m = g_page_fx;
+    if (m.slot != s || m.tex != s->tex || m.tw != tw || m.th != th || m.lw != lw || m.lh != lh) {
+        m.slot = s;
+        m.tex = s->tex;
+        m.tw = tw;
+        m.th = th;
+        m.lw = lw;
+        m.lh = lh;
+        m.pu = (int)std::lround((double)tw / (double)s->lw * 65536.0);
+        m.pv = (int)std::lround((double)th / (double)s->lh * 65536.0);
+    }
+    return m;
+}
+
+bool tile_pass_begin(TilePass& p, const Layer& l) {
+    p.on = false;
+    if (!flat() || g_draw.fog || g_draw.alpha_test || g_draw.sep_alpha || shader_on()) return false;
+    float sx = g_xf.sx, sy = g_xf.sy;
+    if (!(std::fabs(sx) < 30000.0f && std::fabs(sy) < 30000.0f && std::fabs(g_xf.ox) < 4.0e6f && std::fabs(g_xf.oy) < 4.0e6f)) return false;
+    p.ax = (int)std::lround((double)sx * 65536.0);
+    p.ay = (int)std::lround((double)sy * 65536.0);
+    p.ox = (int)std::lround((double)g_xf.ox * 256.0);
+    p.oy = (int)std::lround((double)g_xf.oy * 256.0);
+    int vw, vh;
+    if (!fx8(g_view_rect[0], p.vx0) || !fx8(g_view_rect[1], p.vy0) || !fx8(g_view_rect[2], vw) || !fx8(g_view_rect[3], vh)) return false;
+    p.vx1 = p.vx0 + vw;
+    p.vy1 = p.vy0 + vh;
+    if (!fx8(l.x, p.lx) || !fx8(l.y, p.ly)) return false;
+    p.lxd = l.x;
+    p.lyd = l.y;
+    p.on = true;
+    return true;
+}
+
+void tile_pass_draw(const TilePass& p, const Element& e) {
+    int ex, ey, xs, ys;
+    if (!fx8(e.x, ex) || !fx8(e.y, ey) || !fx8(e.xscale, xs) || !fx8(e.yscale, ys)) {
+        draw_tile(e.asset, e.sx, e.sy, e.w, e.h, (float)(p.lxd + e.x), (float)(p.lyd + e.y), (float)e.xscale, (float)e.yscale, e.blend, e.alpha);
+        return;
+    }
+    int x8 = p.lx + ex, y8 = p.ly + ey;
+    int ex8 = x8 + e.w * xs, ey8 = y8 + e.h * ys;
+    int minx = x8 < ex8 ? x8 : ex8, maxx = x8 < ex8 ? ex8 : x8;
+    int miny = y8 < ey8 ? y8 : ey8, maxy = y8 < ey8 ? ey8 : y8;
+    if (maxx <= p.vx0 || minx >= p.vx1 || maxy <= p.vy0 || miny >= p.vy1) return;
+    const TexItem* it = sprite_item_i(e.asset, 0);
+    if (!it) return;
+    if (it->page < 0) {
+        draw_tile(e.asset, e.sx, e.sy, e.w, e.h, (float)(p.lxd + e.x), (float)(p.lyd + e.y), (float)e.xscale, (float)e.yscale, e.blend, e.alpha);
+        return;
+    }
+    int l = e.sx, t = e.sy;
+    int x0 = std::max(l, (int)it->tx), y0 = std::max(t, (int)it->ty);
+    int x1 = std::min(l + e.w, (int)it->tx + (int)it->tw), y1 = std::min(t + e.h, (int)it->ty + (int)it->th);
+    if (x1 <= x0 || y1 <= y0) return;
+    TexSlot* s = slot(it->page);
+    if (!s) return;
+    uint64_t ab;
+    std::memcpy(&ab, &e.alpha, 8);
+    uint32_t color = ab == 0x3FF0000000000000ull ? ((e.blend & 0xFFFFFFu) | 0xFF000000u) : argb(e.blend, e.alpha);
+    const PageFx& pg = page_fx(s);
+    int kx = ratio16(it->sw, it->tw), ky = ratio16(it->sh, it->th);
+    int U0 = (((x0 - it->tx) * kx) >> 8) + ((int)it->sx << 8), V0 = (((y0 - it->ty) * ky) >> 8) + ((int)it->sy << 8);
+    int U1 = (((x1 - it->tx) * kx) >> 8) + ((int)it->sx << 8), V1 = (((y1 - it->ty) * ky) >> 8) + ((int)it->sy << 8);
+    if (pg.pu != 65536) {
+        U0 = (int)(((int64_t)U0 * pg.pu) >> 16);
+        U1 = (int)(((int64_t)U1 * pg.pu) >> 16);
+    }
+    if (pg.pv != 65536) {
+        V0 = (int)(((int64_t)V0 * pg.pv) >> 16);
+        V1 = (int)(((int64_t)V1 * pg.pv) >> 16);
+    }
+    int X0 = (int)(((int64_t)(x8 + (x0 - l) * xs) * p.ax) >> 16) + p.ox;
+    int X1 = (int)(((int64_t)(x8 + (x1 - l) * xs) * p.ax) >> 16) + p.ox;
+    int Y0 = (int)(((int64_t)(y8 + (y0 - t) * ys) * p.ay) >> 16) + p.oy;
+    int Y1 = (int)(((int64_t)(y8 + (y1 - t) * ys) * p.ay) >> 16) + p.oy;
+    g_alpha_serial++;
+    gfx::quad_fx(s->tex, U0, V0, U1, V1, X0, Y0, X1, Y1, color, blend_now());
+}
+
+static std::unordered_map<int, TileBake> g_bakes;
+static uint32_t g_bakes_gen = 0;
+static size_t g_bake_bytes = 0;
+static int g_bake_depth = 0;
+static const size_t BAKE_BUDGET = 160 * 1024;
+static const unsigned BAKE_MIN_TILES = 24;
+
+void tile_bake_enter() {
+    if (g_bake_depth++ == 0 && g_bakes_gen != g_tile_gen) {
+        g_bakes.clear();
+        g_bake_bytes = 0;
+        g_bakes_gen = g_tile_gen;
+    }
+}
+
+void tile_bake_leave() { g_bake_depth--; }
+
+bool tile_bake_stale(const TileBake& b, const Layer& l) { return b.gen != g_tile_gen || b.lgen != l.tgen || b.count != l.elements.size(); }
+
+static int bake_tile(const Element& e, BakedEnt& be) {
+    int ex, ey, xs, ys;
+    if (!fx8(e.x, ex) || !fx8(e.y, ey) || !fx8(e.xscale, xs) || !fx8(e.yscale, ys)) return 2;
+    const TexItem* it = sprite_item_i(e.asset, 0);
+    if (!it) return 0;
+    if (it->page < 0) return 2;
+    int l = e.sx, t = e.sy;
+    int x0 = std::max(l, (int)it->tx), y0 = std::max(t, (int)it->ty);
+    int x1 = std::min(l + e.w, (int)it->tx + (int)it->tw), y1 = std::min(t + e.h, (int)it->ty + (int)it->th);
+    if (x1 <= x0 || y1 <= y0) return 0;
+    uint64_t ab;
+    std::memcpy(&ab, &e.alpha, 8);
+    be.color = ab == 0x3FF0000000000000ull ? ((e.blend & 0xFFFFFFu) | 0xFF000000u) : argb(e.blend, e.alpha);
+    int kx = ratio16(it->sw, it->tw), ky = ratio16(it->sh, it->th);
+    be.u0 = (((x0 - it->tx) * kx) >> 8) + ((int)it->sx << 8);
+    be.v0 = (((y0 - it->ty) * ky) >> 8) + ((int)it->sy << 8);
+    be.u1 = (((x1 - it->tx) * kx) >> 8) + ((int)it->sx << 8);
+    be.v1 = (((y1 - it->ty) * ky) >> 8) + ((int)it->sy << 8);
+    be.x0 = ex + (x0 - l) * xs;
+    be.x1 = ex + (x1 - l) * xs;
+    be.y0 = ey + (y0 - t) * ys;
+    be.y1 = ey + (y1 - t) * ys;
+    be.page = it->page;
+    return 1;
+}
+
+static void bake_build(TileBake& b, const Layer& l) {
+    g_bake_bytes -= b.ents.capacity() * sizeof(BakedEnt);
+    std::vector<BakedEnt>().swap(b.ents);
+    b.built = true;
+    b.usable = false;
+    b.gen = g_tile_gen;
+    b.lgen = l.tgen;
+    b.count = (uint32_t)l.elements.size();
+    if (l.elements.size() < BAKE_MIN_TILES) return;
+    std::vector<BakedEnt> ents;
+    ents.reserve(l.elements.size());
+    unsigned tiles = 0;
+    for (int eid : l.elements) {
+        const Element* e = element_by_id(eid);
+        if (!e || e->layer != l.id) continue;
+        BakedEnt be;
+        std::memset(&be, 0, sizeof(be));
+        be.id = eid;
+        be.page = -1;
+        if (e->type == EL_TILE) {
+            if (!e->visible) continue;
+            int r = bake_tile(*e, be);
+            if (r == 0) continue;
+            if (r == 1) tiles++;
+            else be.page = -1;
+        }
+        ents.push_back(be);
+    }
+    if (tiles < BAKE_MIN_TILES) return;
+    size_t bytes = ents.capacity() * sizeof(BakedEnt);
+    if (g_bake_bytes + bytes > BAKE_BUDGET) return;
+    g_bake_bytes += bytes;
+    b.ents.swap(ents);
+    b.usable = true;
+}
+
+TileBake* tile_bake_get(const TilePass& p, const Layer& l) {
+    if (!p.on) return nullptr;
+    TileBake& b = g_bakes[l.id];
+    if (b.busy) return nullptr;
+    if (!b.built || tile_bake_stale(b, l)) bake_build(b, l);
+    return b.usable ? &b : nullptr;
+}
+
+size_t tile_bake_run(const TilePass& p, const TileBake& b, size_t i) {
+    const BakedEnt* a = b.ents.data();
+    size_t n = b.ents.size();
+    int page = -2;
+    TexSlot* s = nullptr;
+    int pu = 65536, pv = 65536;
+    gfx::Blend bl = blend_now();
+    for (; i < n && a[i].page >= 0; i++) {
+        const BakedEnt& t = a[i];
+        int ax0 = p.lx + t.x0, ax1 = p.lx + t.x1, ay0 = p.ly + t.y0, ay1 = p.ly + t.y1;
+        int minx = ax0 < ax1 ? ax0 : ax1, maxx = ax0 < ax1 ? ax1 : ax0;
+        int miny = ay0 < ay1 ? ay0 : ay1, maxy = ay0 < ay1 ? ay1 : ay0;
+        if (maxx <= p.vx0 || minx >= p.vx1 || maxy <= p.vy0 || miny >= p.vy1) continue;
+        if (t.page != page) {
+            page = t.page;
+            s = slot(page);
+            if (s) {
+                const PageFx& pg = page_fx(s);
+                pu = pg.pu;
+                pv = pg.pv;
+            }
+        }
+        if (!s) continue;
+        int U0 = t.u0, V0 = t.v0, U1 = t.u1, V1 = t.v1;
+        if (pu != 65536) {
+            U0 = (int)(((int64_t)U0 * pu) >> 16);
+            U1 = (int)(((int64_t)U1 * pu) >> 16);
+        }
+        if (pv != 65536) {
+            V0 = (int)(((int64_t)V0 * pv) >> 16);
+            V1 = (int)(((int64_t)V1 * pv) >> 16);
+        }
+        int X0 = (int)(((int64_t)ax0 * p.ax) >> 16) + p.ox;
+        int X1 = (int)(((int64_t)ax1 * p.ax) >> 16) + p.ox;
+        int Y0 = (int)(((int64_t)ay0 * p.ay) >> 16) + p.oy;
+        int Y1 = (int)(((int64_t)ay1 * p.ay) >> 16) + p.oy;
+        g_alpha_serial++;
+        gfx::quad_fx(s->tex, U0, V0, U1, V1, X0, Y0, X1, Y1, t.color, bl);
+    }
+    return i;
+}
+#else
+bool tile_pass_begin(TilePass& p, const Layer&) {
+    p.on = false;
+    return false;
+}
+
+void tile_pass_draw(const TilePass&, const Element&) {}
+
+void tile_bake_enter() {}
+void tile_bake_leave() {}
+TileBake* tile_bake_get(const TilePass&, const Layer&) { return nullptr; }
+bool tile_bake_stale(const TileBake&, const Layer&) { return true; }
+size_t tile_bake_run(const TilePass&, const TileBake&, size_t i) { return i; }
+#endif
+
 void draw_sprite(int sprite, int frame, double x, double y, double xs, double ys, double angle, uint32_t color, double alpha) {
     const TexItem* t = sprite_item(sprite, frame);
     if (!t) return;
@@ -1262,8 +1589,6 @@ void draw_background_stretched(int bg, double x, double y, double w, double h, u
     draw_whole(t, t->tx, t->ty, x, y, w / t->bw, h / t->bh, 0, argb(color, alpha));
 }
 
-static double g_view_rect[4] = {0, 0, 0, 0};
-
 void view_bounds(double& x0, double& y0, double& x1, double& y1) {
     x0 = g_view_rect[0];
     y0 = g_view_rect[1];
@@ -1273,24 +1598,19 @@ void view_bounds(double& x0, double& y0, double& x1, double& y1) {
 
 void draw_background_general(int bg, double l, double t, double w, double h, double x, double y, double xs, double ys, double angle, uint32_t color, double alpha) {
     const TexItem* it = bg_item(bg);
-    if (!it) return;
-    double x0 = std::max(l, (double)it->tx), y0 = std::max(t, (double)it->ty);
-    double x1 = std::min(l + w, (double)(it->tx + it->tw)), y1 = std::min(t + h, (double)(it->ty + it->th));
-    if (x1 <= x0 || y1 <= y0) return;
-    float kx = it->tw ? (float)it->sw / it->tw : 1, ky = it->th ? (float)it->sh / it->th : 1;
-    draw_region(it, (float)(x0 - it->tx) * kx, (float)(y0 - it->ty) * ky, (float)(x1 - it->tx) * kx, (float)(y1 - it->ty) * ky, (float)(x0 - l), (float)(y0 - t),
-                (float)(x1 - l), (float)(y1 - t), x, y, xs, ys, angle, argb(color, alpha));
+    if (it) draw_clipped(it, (float)l, (float)t, (float)w, (float)h, (float)x, (float)y, (float)xs, (float)ys, (float)angle, argb(color, alpha));
 }
 
 void draw_sprite_general(int sprite, int frame, double l, double t, double w, double h, double x, double y, double xs, double ys, double angle, uint32_t color, double alpha) {
-    const TexItem* it = sprite_item(sprite, frame);
-    if (!it) return;
-    double x0 = std::max(l, (double)it->tx), y0 = std::max(t, (double)it->ty);
-    double x1 = std::min(l + w, (double)(it->tx + it->tw)), y1 = std::min(t + h, (double)(it->ty + it->th));
-    if (x1 <= x0 || y1 <= y0) return;
-    float kx = it->tw ? (float)it->sw / it->tw : 1, ky = it->th ? (float)it->sh / it->th : 1;
-    draw_region(it, (float)(x0 - it->tx) * kx, (float)(y0 - it->ty) * ky, (float)(x1 - it->tx) * kx, (float)(y1 - it->ty) * ky, (float)(x0 - l), (float)(y0 - t),
-                (float)(x1 - l), (float)(y1 - t), x, y, xs, ys, angle, argb(color, alpha));
+    const TexItem* it = sprite_item_i(sprite, frame);
+    if (it) draw_clipped(it, (float)l, (float)t, (float)w, (float)h, (float)x, (float)y, (float)xs, (float)ys, (float)angle, argb(color, alpha));
+}
+
+void view_bounds_f(float& x0, float& y0, float& x1, float& y1) {
+    x0 = (float)g_view_rect[0];
+    y0 = (float)g_view_rect[1];
+    x1 = (float)(g_view_rect[0] + g_view_rect[2]);
+    y1 = (float)(g_view_rect[1] + g_view_rect[3]);
 }
 
 void draw_sprite_tiled(int sprite, int frame, double x, double y, double xs, double ys, bool ht, bool vt, uint32_t color, double alpha) {

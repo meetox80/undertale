@@ -537,8 +537,11 @@ static inline int whole(int v) { return (v + 128) & ~255; }
 
 PORT_HOT void quad(Texture* tex, float u0, float v0, float u1, float v1, float x0, float y0, float x1, float y1, uint32_t color, Blend blend, bool) {
     if (tex && tex == g_cur) return;
-    int X0 = q8(x0), Y0 = q8(y0), X1 = q8(x1), Y1 = q8(y1);
-    int U0 = q8(u0), V0 = q8(v0), U1 = q8(u1), V1 = q8(v1);
+    quad_fx(tex, q8(u0), q8(v0), q8(u1), q8(v1), q8(x0), q8(y0), q8(x1), q8(y1), color, blend);
+}
+
+PORT_HOT void quad_fx(Texture* tex, int U0, int V0, int U1, int V1, int X0, int Y0, int X1, int Y1, uint32_t color, Blend blend) {
+    if (tex && tex == g_cur) return;
     if (X1 < X0) {
         std::swap(X0, X1);
         std::swap(U0, U1);
