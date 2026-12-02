@@ -521,6 +521,7 @@ struct Pager {
     size_t bytes = 0;
     uint32_t clock = 0;
     uint32_t misses = 0;
+    bool growing = false;
 };
 
 Pager g_pager;
@@ -555,6 +556,7 @@ void pager_evict(size_t need) {
 }
 
 size_t pager_trim(size_t want) {
+    if (g_pager.growing) return 0;
     size_t freed = 0;
     while (freed < want) {
         int best = -1;
@@ -631,7 +633,16 @@ PagedRoot* pager_fetch(int code) {
         if (w.first >= at && (size_t)w.first + 4 <= (size_t)at + len) bytes::put_le32(r->bytes + (w.first - at), w.second);
     }
     r->used = ++g_pager.clock;
-    g_pager.cache.push_back(r);
+    g_pager.growing = true;
+    try {
+        g_pager.cache.push_back(r);
+    } catch (...) {
+        g_pager.growing = false;
+        std::free(r->bytes);
+        delete r;
+        throw;
+    }
+    g_pager.growing = false;
     g_pager.bytes += len;
     g_pager.misses++;
     return r;
@@ -768,6 +779,7 @@ static bool link_paged(Game& g) {
     }
     g_pager.roots_at = roots_at;
     g_pager.nroots = nroots;
+    g_pager.cache.reserve(256);
     std::set_new_handler(trim_on_exhaustion);
     return true;
 }
