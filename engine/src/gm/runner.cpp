@@ -1150,9 +1150,11 @@ static void tour_step() {
     if (R->steps - last < (uint64_t)every) return;
     last = R->steps;
     if (at >= (int)R->game->rooms.size()) {
+        if (at > 0) usage_flush(R->game->rooms[at - 1].name.c_str());
         plat::request_exit();
         return;
     }
+    if (at > 0) usage_flush(R->game->rooms[at - 1].name.c_str());
     plat::log("tour %d %s", at, R->game->rooms[at].name.c_str());
     goto_room(at++);
 }

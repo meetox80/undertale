@@ -87,6 +87,7 @@ struct TextureStats {
     uint64_t failures = 0;
 };
 TextureStats texture_stats();
+void usage_flush(const char* room);
 void texture_page_drop_all();
 void draw_shutdown();
 void texture_slots_reset();

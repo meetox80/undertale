@@ -91,6 +91,7 @@ void parse_args(plat::Options& opt, const std::vector<std::string>& args) {
         else if (a == "--trace") opt.trace = true;
         else if (a == "--tour") opt.tour = std::atoi(next().c_str());
         else if (a == "--tour-start") opt.tour_start = std::atoi(next().c_str());
+        else if (a == "--usage") opt.usage = next();
         else if (a == "--shader-ns") opt.shader_ns = std::atof(next().c_str());
     }
 }

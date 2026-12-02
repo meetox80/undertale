@@ -35,6 +35,7 @@ struct Options {
     bool trace = false;
     int tour = 0;
     int tour_start = 0;
+    std::string usage;
     double shader_ns = 80.0;
 };
 

@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <memory>
+#include <string>
 
 #include <zlib.h>
 
@@ -19,6 +21,12 @@
 #define STBI_ONLY_PNG
 #include "stb_image.h"
 #include "qoi.h"
+#endif
+
+#if !defined(__NDS__) && !defined(__3DS__)
+#define USAGE_TRACE 1
+#else
+#define USAGE_TRACE 0
 #endif
 
 namespace gm {
@@ -53,6 +61,9 @@ static std::vector<Surface> g_surfaces;
 static std::vector<int> g_target_stack;
 static Xform g_xf;
 static uint64_t g_frame = 1;
+#if USAGE_TRACE
+static std::vector<char> g_used_items;
+#endif
 static size_t g_tex_bytes = 0;
 static uint64_t g_stat_loads = 0;
 static uint64_t g_stat_load_bytes = 0;
@@ -1026,6 +1037,39 @@ PORT_HOT static void textured(TexSlot* s, float u0, float v0, float u1, float v1
     put(s->tex, tri, 6, smooth);
 }
 
+#if USAGE_TRACE
+static void usage_mark(const TexItem* t) {
+    size_t i = (size_t)(t - g_game->items.data());
+    if (g_used_items.size() != g_game->items.size()) g_used_items.assign(g_game->items.size(), 0);
+    g_used_items[i] = 1;
+}
+
+void usage_flush(const char* room) {
+    const std::string& path = plat::options().usage;
+    if (path.empty() || g_used_items.size() != g_game->items.size()) return;
+    for (const Sprite& sp : g_game->sprites) {
+        bool any = false;
+        for (int f : sp.frames) any = any || (f >= 0 && f < (int)g_used_items.size() && g_used_items[(size_t)f]);
+        if (!any) continue;
+        for (int f : sp.frames) {
+            if (f >= 0 && f < (int)g_used_items.size()) g_used_items[(size_t)f] = 1;
+        }
+    }
+    std::string line = room;
+    for (size_t i = 0; i < g_used_items.size(); i++) {
+        if (g_used_items[i]) line += " " + std::to_string(i);
+    }
+    line += "\n";
+    if (std::FILE* f = std::fopen(path.c_str(), "ab")) {
+        std::fwrite(line.data(), 1, line.size(), f);
+        std::fclose(f);
+    }
+    g_used_items.assign(g_used_items.size(), 0);
+}
+#else
+void usage_flush(const char*) {}
+#endif
+
 static const TexItem* item(int index) {
     if (index < 0 || index >= (int)g_game->items.size()) return nullptr;
     return &g_game->items[index];
@@ -1034,6 +1078,9 @@ static const TexItem* item(int index) {
 PORT_HOT static void draw_region(const TexItem* t, float ix0, float iy0, float ix1, float iy1, float lx0, float ly0, float lx1, float ly1, float x, float y,
                                  float xs, float ys, float angle, uint32_t color) {
     if (ix1 <= ix0 || iy1 <= iy0) return;
+#if USAGE_TRACE
+    usage_mark(t);
+#endif
     if (t->page >= 0) {
         TexSlot* s = slot(t->page);
         if (s) textured(s, t->sx + ix0, t->sy + iy0, t->sx + ix1, t->sy + iy1, lx0, ly0, lx1, ly1, x, y, xs, ys, angle, color);
