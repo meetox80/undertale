@@ -59,7 +59,7 @@ static ThreadFn g_thread_fn[6] = {};
 static jmp_buf g_thread_exit[6];
 static volatile bool g_quit = false;
 
-static uint64_t ticks() {
+static uint64_t read_timebase() {
     uint32_t hi, lo, hi2;
     do {
         asm volatile("mftbu %0" : "=r"(hi));
@@ -90,8 +90,8 @@ static bool exists(const std::string& path) {
 }
 
 static void poll_usb_for(int ms) {
-    uint64_t end = ticks() + (uint64_t)ms * (TIMEBASE / 1000);
-    while (ticks() < end) {
+    uint64_t end = read_timebase() + (uint64_t)ms * (TIMEBASE / 1000);
+    while (read_timebase() < end) {
         usb_do_poll();
         sleep_ms(5);
     }
@@ -99,7 +99,7 @@ static void poll_usb_for(int ms) {
 
 static std::string find_base(std::string& writable) {
     std::string found;
-    uint64_t deadline = ticks() + (uint64_t)MOUNT_RETRY_MS * (TIMEBASE / 1000);
+    uint64_t deadline = read_timebase() + (uint64_t)MOUNT_RETRY_MS * (TIMEBASE / 1000);
     for (;;) {
         fatInitDefault();
         writable.clear();
@@ -112,7 +112,7 @@ static std::string find_base(std::string& writable) {
                 writable = base;
             }
         }
-        if (!found.empty() || ticks() >= deadline) break;
+        if (!found.empty() || read_timebase() >= deadline) break;
         poll_usb_for(250);
     }
     if (found.empty() && ISO9660_Mount("dvd", &xenon_atapi_ops) && exists("dvd:/undertale/undertale.pak")) found = "dvd:/undertale";
@@ -137,7 +137,7 @@ bool init(int argc, char** argv) {
     (void)argc;
     (void)argv;
     __syscalls.sbrk_r = limited_sbrk;
-    g_start = ticks();
+    g_start = read_timebase();
     xenon_make_it_faster(XENON_SPEED_FULL);
     std::memset(g_pad, 0, sizeof(g_pad));
     usb_init();
@@ -167,9 +167,9 @@ bool init(int argc, char** argv) {
 
 static void retire_threads() {
     g_quit = true;
-    uint64_t end = ticks() + 3 * TIMEBASE;
+    uint64_t end = read_timebase() + 3 * TIMEBASE;
     for (int t = 1; t < 6; t++) {
-        while (g_thread_used[t] && xenon_is_thread_task_running(t) && ticks() < end) {
+        while (g_thread_used[t] && xenon_is_thread_task_running(t) && read_timebase() < end) {
             asm volatile("or 1,1,1");
             asm volatile("or 2,2,2");
         }
@@ -237,7 +237,7 @@ void poll() {
 uint32_t buttons() { return g_buttons; }
 uint64_t frame_count() { return g_frame; }
 
-uint64_t time_us() { return ticks_to_us(ticks() - g_start); }
+uint64_t time_us() { return ticks_to_us(read_timebase() - g_start); }
 
 double time_seconds() { return (double)time_us() / 1000000.0; }
 
@@ -352,9 +352,9 @@ void mutex_unlock(Mutex* m) { __atomic_store_n(&m->word, 0u, __ATOMIC_RELEASE); 
 
 void sleep_ms(int ms) {
     check_quit();
-    uint64_t end = ticks() + (uint64_t)(ms > 0 ? ms : 0) * (TIMEBASE / 1000);
+    uint64_t end = read_timebase() + (uint64_t)(ms > 0 ? ms : 0) * (TIMEBASE / 1000);
     asm volatile("or 1,1,1");
-    while (ticks() < end) check_quit();
+    while (read_timebase() < end) check_quit();
     asm volatile("or 2,2,2");
 }
 
