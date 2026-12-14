@@ -1019,6 +1019,20 @@ void sound_drop_cache() {
     for (Asset& a : g_assets) drop(a);
 }
 
+size_t sound_cache_trim(size_t want) {
+    size_t freed = 0;
+    while (freed < want) {
+        Asset* old = nullptr;
+        for (Asset& a : g_assets) {
+            if (a.pcm && a.pcm.use_count() == 1 && (!old || a.used < old->used)) old = &a;
+        }
+        if (!old) break;
+        freed += old->pcm->bytes();
+        drop(*old);
+    }
+    return freed;
+}
+
 int sound_create_stream(const std::string& path) {
     if (!g_game) return -1;
     Asset a;

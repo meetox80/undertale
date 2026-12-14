@@ -265,7 +265,7 @@ bool builtin_is_array(int bid);
 
 bool link_game(Game& g);
 void unlink_game();
-size_t script_cache_trim(size_t want);
+size_t memory_trim(size_t want);
 Value run_code(int code, Instance* self, Instance* other, Value* args = nullptr, int argc = 0);
 bool run_text_hook(int table, Value* args, int argc, Value& out);
 Value call_script(int script, Frame& f, Value* args, int argc);

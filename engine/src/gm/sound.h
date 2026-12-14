@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <string>
 
 namespace gm {
@@ -41,6 +42,7 @@ double sound_length(int id);
 void sound_master_gain(double gain);
 void sound_channels(int n);
 void sound_drop_cache();
+size_t sound_cache_trim(size_t want);
 
 int sound_create_stream(const std::string& path);
 bool sound_destroy_stream(int id);

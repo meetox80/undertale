@@ -323,7 +323,7 @@ static void evict(size_t vram, size_t heap) {
     }
     while (over_heap(heap)) {
         size_t want = plat::heap_used() + profile::HEAP_RESERVE + heap - plat::heap_limit();
-        if (script_cache_trim(want) > 0) continue;
+        if (memory_trim(want) > 0) continue;
 #if defined(__NDS__)
         break;
 #else
@@ -333,7 +333,7 @@ static void evict(size_t vram, size_t heap) {
 }
 
 static size_t evict_lru(size_t need) {
-    size_t freed = script_cache_trim(need);
+    size_t freed = memory_trim(need);
 #if !defined(__NDS__)
     while (freed < need) {
         int best = -1;
@@ -1543,6 +1543,13 @@ void tile_bake_purge() {
     g_bakes_gen = g_tile_gen;
 }
 
+size_t tile_bake_trim() {
+    if (g_bake_depth) return 0;
+    size_t freed = g_bake_bytes;
+    tile_bake_purge();
+    return freed;
+}
+
 bool tile_bake_stale(const TileBake& b, const Layer& l) { return b.gen != g_tile_gen || b.lgen != l.tgen || b.count != l.elements.size(); }
 
 static int bake_tile(const Element& e, BakedEnt& be) {
@@ -1671,6 +1678,7 @@ void tile_pass_draw(const TilePass&, const Element&) {}
 void tile_bake_enter() {}
 void tile_bake_leave() {}
 void tile_bake_purge() {}
+size_t tile_bake_trim() { return 0; }
 TileBake* tile_bake_get(const TilePass&, const Layer&) { return nullptr; }
 bool tile_bake_stale(const TileBake&, const Layer&) { return true; }
 size_t tile_bake_run(const TilePass&, const TileBake&, size_t i) { return i; }

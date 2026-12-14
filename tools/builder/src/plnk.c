@@ -46,6 +46,13 @@ typedef struct {
     uint32_t slot;
 } Local;
 
+static int cmp_fix(const void* pa, const void* pb) {
+    const Fix* a = pa;
+    const Fix* b = pb;
+    if (a->off != b->off) return a->off < b->off ? -1 : 1;
+    return a->key < b->key ? -1 : a->key > b->key;
+}
+
 typedef struct {
     int code;
     Fix* fixes;
@@ -345,6 +352,7 @@ int plnk_build(const Win* w, Buf* out) {
         wr32(e + 8, codes[roots[r].code].len);
         wr32(e + 20, (uint32_t)roots[r].nfix);
         wr32(e + 16, (uint32_t)out->len);
+        if (roots[r].nfix > 1) qsort(roots[r].fixes, (size_t)roots[r].nfix, sizeof(Fix), cmp_fix);
         for (int f = 0; f < roots[r].nfix; f++) {
             buf_u32(out, roots[r].fixes[f].off);
             buf_u32(out, roots[r].fixes[f].key);

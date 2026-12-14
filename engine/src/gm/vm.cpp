@@ -11,7 +11,9 @@
 #include "../platform/crumb.h"
 #include "../platform/hot.h"
 #include "../platform/platform.h"
+#include "draw.h"
 #include "runtime.h"
+#include "sound.h"
 
 namespace gm {
 
@@ -115,7 +117,8 @@ static int g_boff_count = 0;
 static std::vector<Native> g_natives;
 static std::vector<int> g_native_index;
 static std::vector<int> g_builtin_var;
-static std::vector<Instance*> g_statics;
+static std::unordered_map<int, Instance*> g_statics;
+static int g_static_count = 0;
 static std::vector<uint8_t> g_static_ok;
 static int64_t g_owner = 0;
 
@@ -168,6 +171,7 @@ const char* VarNames::store(std::string_view s) {
 
 void VarNames::grow() {
     size_t cap = m_table.empty() ? 1024 : m_table.size() * 2;
+    while ((m_entries.size() + 1) * 4 > cap * 3) cap *= 2;
     std::vector<int> table(cap, 0);
     size_t mask = cap - 1;
     for (size_t k = 0; k < m_entries.size(); k++) {
@@ -179,7 +183,8 @@ void VarNames::grow() {
 }
 
 int VarNames::add(std::string_view s) {
-    if ((m_entries.size() + 1) * 2 > m_table.size()) grow();
+    if ((m_entries.size() + 1) * 4 > m_table.size() * 3) grow();
+    if (m_entries.size() == m_entries.capacity()) m_entries.reserve(m_entries.size() + m_entries.size() / 8 + 64);
     int id = (int)m_entries.size();
     m_entries.push_back({store(s), (uint32_t)s.size()});
     size_t mask = m_table.size() - 1;
@@ -193,6 +198,7 @@ int var_id(const std::string& name) {
     int id = g_vars.names.find(name);
     if (id >= 0) return id;
     id = g_vars.names.add(name);
+    if (g_vars.builtin.size() == g_vars.builtin.capacity()) g_vars.builtin.reserve(g_vars.builtin.size() + g_vars.builtin.size() / 8 + 64);
     g_vars.builtin.push_back(builtin_id(name));
     return id;
 }
@@ -308,7 +314,7 @@ std::string struct_string(Instance* o) {
 std::string method_string(Method* m) { return "function " + function_name(m->fn); }
 
 static Instance* static_of(int code) {
-    if (code < 0 || code >= (int)g_statics.size()) return nullptr;
+    if (code < 0 || code >= g_static_count) return nullptr;
     Instance*& s = g_statics[code];
     if (!s) {
         s = new_struct();
@@ -328,11 +334,11 @@ void unlink_game() {
 #if defined(__NDS__)
     pager_reset();
 #endif
-    for (Instance*& s : g_statics) {
-        if (s) release_struct(s);
-        s = nullptr;
+    for (auto& kv : g_statics) {
+        if (kv.second) release_struct(kv.second);
     }
-    g_statics.clear();
+    std::unordered_map<int, Instance*>().swap(g_statics);
+    g_static_count = 0;
     g_static_ok.clear();
     g_funcs.clear();
     g_func_index.clear();
@@ -452,7 +458,7 @@ static void link_setup(Game& g) {
 #else
     g_consts.assign(g.strings.count(), nullptr);
 #endif
-    g_statics.assign(g.codes.size(), nullptr);
+    g_static_count = (int)g.codes.size();
     g_static_ok.assign(g.codes.size(), 0);
     find_native("");
 }
@@ -502,13 +508,33 @@ struct PagedRoot {
     int code = -1;
     uint32_t at = 0;
     uint32_t len = 0;
+    uint32_t held = 0;
     uint32_t used = 0;
     int pins = 0;
     uint8_t* bytes = nullptr;
+    bool windowed = false;
+    uint32_t data_at = 0;
+    uint32_t fix_at = 0;
+    uint32_t fix_n = 0;
+    std::vector<uint32_t> fix_marks;
     std::vector<std::pair<int, int>> locals;
 };
 
+struct CodeWindow {
+    int code = -1;
+    uint32_t start = 0;
+    uint32_t n = 0;
+    uint32_t used = 0;
+    int pins = 0;
+    uint8_t* buf = nullptr;
+};
+
 constexpr size_t PAGE_CACHE = 160u << 10;
+constexpr uint32_t WIN_BYTES = 8192;
+constexpr uint32_t WIN_SLACK = 64;
+constexpr uint32_t WINDOW_ALWAYS = 64u << 10;
+constexpr size_t WINDOW_CACHE = 4;
+constexpr uint32_t FIX_MARK = 64;
 
 struct Pager {
     Game* g = nullptr;
@@ -518,6 +544,7 @@ struct Pager {
     std::vector<uint32_t> fix_value;
     std::vector<int> name_id;
     std::vector<PagedRoot*> cache;
+    std::vector<CodeWindow*> windows;
     size_t bytes = 0;
     uint32_t clock = 0;
     uint32_t misses = 0;
@@ -530,6 +557,10 @@ void pager_reset() {
     for (PagedRoot* r : g_pager.cache) {
         std::free(r->bytes);
         delete r;
+    }
+    for (CodeWindow* w : g_pager.windows) {
+        std::free(w->buf);
+        delete w;
     }
     g_pager = Pager();
 }
@@ -548,16 +579,33 @@ void pager_evict(size_t need) {
         }
         if (best < 0) return;
         PagedRoot* r = g_pager.cache[best];
-        g_pager.bytes -= r->len;
+        g_pager.bytes -= r->held;
         std::free(r->bytes);
         delete r;
         g_pager.cache.erase(g_pager.cache.begin() + best);
     }
 }
 
+bool drop_window() {
+    int best = -1;
+    for (size_t i = 0; i < g_pager.windows.size(); i++) {
+        CodeWindow* w = g_pager.windows[i];
+        if (w->pins > 0) continue;
+        if (best < 0 || w->used < g_pager.windows[best]->used) best = (int)i;
+    }
+    if (best < 0) return false;
+    CodeWindow* w = g_pager.windows[best];
+    g_pager.bytes -= WIN_BYTES + WIN_SLACK;
+    std::free(w->buf);
+    delete w;
+    g_pager.windows.erase(g_pager.windows.begin() + best);
+    return true;
+}
+
 size_t pager_trim(size_t want) {
     if (g_pager.growing) return 0;
     size_t freed = 0;
+    while (freed < want && drop_window()) freed += WIN_BYTES + WIN_SLACK;
     while (freed < want) {
         int best = -1;
         for (size_t i = 0; i < g_pager.cache.size(); i++) {
@@ -567,13 +615,67 @@ size_t pager_trim(size_t want) {
         }
         if (best < 0) break;
         PagedRoot* r = g_pager.cache[best];
-        g_pager.bytes -= r->len;
-        freed += r->len;
+        g_pager.bytes -= r->held;
+        freed += r->held;
         std::free(r->bytes);
         delete r;
         g_pager.cache.erase(g_pager.cache.begin() + best);
     }
     return freed;
+}
+
+bool apply_fixes(uint8_t* dst, uint32_t start, uint32_t n, uint32_t fix_at, uint32_t first, uint32_t fix_n, bool sorted) {
+    uint8_t buf[256];
+    for (uint32_t i = first; i < fix_n; i += 32) {
+        uint32_t m = std::min<uint32_t>(32, fix_n - i);
+        if (!pager_read(fix_at + i * 8, buf, m * 8)) return false;
+        for (uint32_t j = 0; j < m; j++) {
+            uint32_t off = pager_u32(buf + j * 8), k = pager_u32(buf + j * 8 + 4);
+            if (sorted && (size_t)off >= (size_t)start + n) return true;
+            bool flag = k >> 31;
+            k &= 0x7FFFFFFFu;
+            if (k >= g_pager.name_id.size() || (size_t)off + 4 < start || (size_t)off + 8 > (size_t)start + n) continue;
+            uint32_t v = flag ? g_pager.fix_value[k] : (uint32_t)g_pager.name_id[k];
+            uint8_t* w = dst + ((int64_t)off + 4 - (int64_t)start);
+            bytes::put_le32(w, (bytes::le32(w) & 0xF8000000u) | (v & 0x07FFFFFFu));
+        }
+    }
+    return true;
+}
+
+void apply_patches(uint8_t* dst, uint32_t at, uint32_t n) {
+    for (auto& w : g_pager.g->code_patches) {
+        if (w.first >= at && (size_t)w.first + 4 <= (size_t)at + n) bytes::put_le32(dst + (w.first - at), w.second);
+    }
+}
+
+bool mark_fixes(PagedRoot* r) {
+    std::vector<uint8_t> buf(2048);
+    uint32_t last = 0;
+    r->fix_marks.reserve(r->fix_n / FIX_MARK + 1);
+    for (uint32_t i = 0; i < r->fix_n; i += 256) {
+        uint32_t m = std::min<uint32_t>(256, r->fix_n - i);
+        if (!pager_read(r->fix_at + i * 8, buf.data(), m * 8)) return false;
+        for (uint32_t j = 0; j < m; j++) {
+            uint32_t off = pager_u32(buf.data() + j * 8);
+            if (off < last) return false;
+            last = off;
+            if ((i + j) % FIX_MARK == 0) r->fix_marks.push_back(off);
+        }
+    }
+    return true;
+}
+
+template <typename T>
+void keep(std::vector<T*>& list, T* item) {
+    g_pager.growing = true;
+    try {
+        list.push_back(item);
+    } catch (...) {
+        g_pager.growing = false;
+        throw;
+    }
+    g_pager.growing = false;
 }
 
 PagedRoot* pager_fetch(int code) {
@@ -589,32 +691,35 @@ PagedRoot* pager_fetch(int code) {
     if (!pager_read(g_pager.roots_at + (uint32_t)g_pager.entry_of_code[code] * 32, e, 32)) return nullptr;
     uint32_t at = pager_u32(e + 4), len = pager_u32(e + 8), data_at = pager_u32(e + 12);
     uint32_t fix_at = pager_u32(e + 16), fix_n = pager_u32(e + 20), loc_at = pager_u32(e + 24), loc_n = pager_u32(e + 28);
-    pager_evict(len);
-    PagedRoot* r = new (std::nothrow) PagedRoot();
+    std::unique_ptr<PagedRoot> r(new (std::nothrow) PagedRoot());
     if (!r) return nullptr;
-    r->bytes = (uint8_t*)std::malloc(len ? len : 4);
-    if (!r->bytes) {
-        delete r;
-        return nullptr;
-    }
     r->code = code;
     r->at = at;
     r->len = len;
-    bool ok = pager_read(data_at, r->bytes, len);
-    uint8_t buf[256];
-    for (uint32_t i = 0; ok && i < fix_n; i += 32) {
-        uint32_t n = std::min<uint32_t>(32, fix_n - i);
-        ok = pager_read(fix_at + i * 8, buf, n * 8);
-        for (uint32_t j = 0; ok && j < n; j++) {
-            uint32_t off = pager_u32(buf + j * 8), k = pager_u32(buf + j * 8 + 4);
-            bool flag = k >> 31;
-            k &= 0x7FFFFFFFu;
-            if (k >= g_pager.name_id.size() || (size_t)off + 8 > len) continue;
-            uint32_t v = flag ? g_pager.fix_value[k] : (uint32_t)g_pager.name_id[k];
-            uint8_t* w = r->bytes + off + 4;
-            bytes::put_le32(w, (bytes::le32(w) & 0xF8000000u) | (v & 0x07FFFFFFu));
-        }
+    r->data_at = data_at;
+    r->fix_at = fix_at;
+    r->fix_n = fix_n;
+    if (len <= WINDOW_ALWAYS) {
+        pager_evict(len);
+        r->bytes = (uint8_t*)std::malloc(len ? len : 4);
     }
+    bool ok = false;
+    if (!r->bytes) {
+        r->windowed = mark_fixes(r.get());
+        ok = r->windowed;
+        if (!ok && len > WINDOW_ALWAYS) {
+            std::vector<uint32_t>().swap(r->fix_marks);
+            pager_evict(len);
+            r->bytes = (uint8_t*)std::malloc(len);
+        }
+        if (!ok && !r->bytes) plat::log("bytecode for code %d is too big to load and can't be read in pieces", code);
+    }
+    if (r->bytes) {
+        r->held = len;
+        ok = pager_read(data_at, r->bytes, len) && apply_fixes(r->bytes, 0, len, fix_at, 0, fix_n, false);
+        if (ok) apply_patches(r->bytes, at, len);
+    }
+    uint8_t buf[256];
     r->locals.reserve(loc_n);
     for (uint32_t i = 0; ok && i < loc_n; i += 32) {
         uint32_t n = std::min<uint32_t>(32, loc_n - i);
@@ -626,26 +731,58 @@ PagedRoot* pager_fetch(int code) {
     }
     if (!ok) {
         std::free(r->bytes);
-        delete r;
         return nullptr;
     }
-    for (auto& w : g_pager.g->code_patches) {
-        if (w.first >= at && (size_t)w.first + 4 <= (size_t)at + len) bytes::put_le32(r->bytes + (w.first - at), w.second);
-    }
     r->used = ++g_pager.clock;
-    g_pager.growing = true;
     try {
-        g_pager.cache.push_back(r);
+        keep(g_pager.cache, r.get());
     } catch (...) {
-        g_pager.growing = false;
         std::free(r->bytes);
-        delete r;
         throw;
     }
-    g_pager.growing = false;
-    g_pager.bytes += len;
+    g_pager.bytes += r->held;
     g_pager.misses++;
-    return r;
+    return r.release();
+}
+
+CodeWindow* window_get(PagedRoot* r, uint32_t off) {
+    uint32_t start = off & ~(WIN_BYTES - 1);
+    for (CodeWindow* w : g_pager.windows) {
+        if (w->code != r->code || w->start != start) continue;
+        w->used = ++g_pager.clock;
+        w->pins++;
+        return w;
+    }
+    while (g_pager.windows.size() >= WINDOW_CACHE && drop_window()) {
+    }
+    uint32_t n = std::min<uint32_t>(WIN_BYTES + WIN_SLACK, r->len - start);
+    pager_evict(WIN_BYTES + WIN_SLACK);
+    std::unique_ptr<CodeWindow> w(new (std::nothrow) CodeWindow());
+    if (!w) return nullptr;
+    w->buf = (uint8_t*)std::malloc(WIN_BYTES + WIN_SLACK);
+    if (!w->buf) return nullptr;
+    w->code = r->code;
+    w->start = start;
+    w->n = n;
+    uint32_t target = start >= 4 ? start - 4 : 0;
+    size_t m = (size_t)(std::lower_bound(r->fix_marks.begin(), r->fix_marks.end(), target) - r->fix_marks.begin());
+    uint32_t first = (uint32_t)(m > 0 ? m - 1 : 0) * FIX_MARK;
+    if (!pager_read(r->data_at + start, w->buf, n) || !apply_fixes(w->buf, start, n, r->fix_at, first, r->fix_n, true)) {
+        std::free(w->buf);
+        return nullptr;
+    }
+    apply_patches(w->buf, r->at + start, n);
+    w->used = ++g_pager.clock;
+    w->pins = 1;
+    try {
+        keep(g_pager.windows, w.get());
+    } catch (...) {
+        std::free(w->buf);
+        throw;
+    }
+    g_pager.bytes += WIN_BYTES + WIN_SLACK;
+    g_pager.misses++;
+    return w.release();
 }
 
 struct PagePin {
@@ -660,10 +797,15 @@ struct PagePin {
 
 }
 
-size_t script_cache_trim(size_t want) { return pager_trim(want); }
+size_t memory_trim(size_t want) {
+    size_t freed = pager_trim(want);
+    if (freed < want) freed += sound_cache_trim(want - freed);
+    if (freed < want) freed += tile_bake_trim();
+    return freed;
+}
 
 static void trim_on_exhaustion() {
-    if (pager_trim(64u << 10) > 0) return;
+    if (memory_trim(64u << 10) > 0) return;
 #if defined(PORT_DEV)
     plat::log("out of memory in %s (%s), heap used %u KB, script cache %u KB", crumb::g_phase ? crumb::g_phase : "", crumb::g_code ? crumb::g_code : "",
               (unsigned)(plat::heap_used() >> 10), (unsigned)(g_pager.bytes >> 10));
@@ -780,12 +922,13 @@ static bool link_paged(Game& g) {
     g_pager.roots_at = roots_at;
     g_pager.nroots = nroots;
     g_pager.cache.reserve(256);
+    g_pager.windows.reserve(16);
     std::set_new_handler(trim_on_exhaustion);
     return true;
 }
 #else
 
-size_t script_cache_trim(size_t) { return 0; }
+size_t memory_trim(size_t) { return 0; }
 
 #endif
 
@@ -1400,7 +1543,9 @@ __attribute__((always_inline)) static inline bool same_text(const std::string& a
     return n == 1 || std::memcmp(a.data() + 1, b.data() + 1, n - 1) == 0;
 }
 
-HOT_FN static uint32_t hot_run(const uint8_t* base, uint32_t pc, uint32_t len, Frame& f) {
+constexpr uint32_t PC_END = 0xFFFFFFFFu;
+
+HOT_FN static uint32_t hot_run(const uint8_t* base, uint32_t pc, uint32_t lo, uint32_t len, Frame& f) {
     Value* const stk = g_stack;
     uint8_t* const sz = g_size;
     int sp = g_sp;
@@ -1410,7 +1555,8 @@ HOT_FN static uint32_t hot_run(const uint8_t* base, uint32_t pc, uint32_t len, F
     const bool self_ok = self && !plain_struct(self);
     const int16_t* const boff = g_boff;
     const int boff_count = g_boff_count;
-    while (pc < len) {
+    const uint32_t span = len - lo;
+    while (pc - lo < span) {
         const uint32_t w = iword(base + pc);
         const uint32_t t1 = (w >> 16) & 15;
         switch (w >> 24) {
@@ -1742,7 +1888,7 @@ HOT_FN static uint32_t hot_run(const uint8_t* base, uint32_t pc, uint32_t len, F
                 pc += t1 == T_INT ? 8 : 4;
                 break;
             case OP_EXIT:
-                pc = len;
+                pc = PC_END;
                 goto out;
             default: goto out;
         }
@@ -1891,7 +2037,14 @@ Value run_code(int code, Instance* self, Instance* other, Value* args, int argc)
         return Value();
     }
     PagePin pin(paged);
-    const uint8_t* base = paged ? paged->bytes + (c.at - paged->at) : g_game->code_blob.data() + c.at;
+    struct WindowPin {
+        CodeWindow* w = nullptr;
+        ~WindowPin() {
+            if (w) w->pins--;
+        }
+    } wpin;
+    const uint32_t coff = paged ? c.at - paged->at : 0;
+    const uint8_t* base = paged ? (paged->windowed ? nullptr : paged->bytes + coff) : g_game->code_blob.data() + c.at;
 #else
     const uint8_t* base = g_game->code_blob.data() + c.at;
 #endif
@@ -1937,9 +2090,30 @@ Value run_code(int code, Instance* self, Instance* other, Value* args, int argc)
     g_where.push_back({code, 0});
 #define SYNC() (g_where.back().second = pc)
     uint32_t pc = c.start;
+#if defined(__NDS__)
+    uint32_t win_lo = 0, win_hi = paged && paged->windowed ? 0 : len;
+#endif
     while (pc < len) {
-        pc = hot_run(base, pc, len, f);
+#if defined(__NDS__)
+        if (pc < win_lo || pc >= win_hi) {
+            CodeWindow* w = window_get(paged, coff + pc);
+            if (!w) {
+                plat::log("can't read bytecode for %s at +%x", c.name, (unsigned)pc);
+                break;
+            }
+            if (wpin.w) wpin.w->pins--;
+            wpin.w = w;
+            win_lo = w->start > coff ? w->start - coff : 0;
+            win_hi = std::min(len, std::min(w->start + WIN_BYTES, paged->len) - coff);
+            base = w->buf + ((int64_t)coff - (int64_t)w->start);
+        }
+        pc = hot_run(base, pc, win_lo, win_hi, f);
         if (pc >= len) break;
+        if (pc < win_lo || pc >= win_hi) continue;
+#else
+        pc = hot_run(base, pc, 0, len, f);
+        if (pc >= len) break;
+#endif
         uint32_t w = iword(base + pc);
         if ((w >> 26) == (OP_FUSED_FIRST >> 2)) w -= 0x20000000u;
         uint8_t op = (uint8_t)(w >> 24);
