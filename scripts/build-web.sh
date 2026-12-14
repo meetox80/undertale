@@ -7,7 +7,7 @@ engines_dir="${ENGINES_DIR:-$root/build}"
 engines=("psp/EBOOT.PBP:psp" "vita/eboot.bin:vita" "vita/param.sfo:vita" "3ds/undertale.3dsx:3ds" "3ds/undertale-forwarder.elf:3ds"
   "wii/undertale.dol:wii" "wiiu/undertale.rpx:wiiu" "ps3/EBOOT.BIN:ps3" "ps2/UNDERTALE.ELF:ps2" "xenon/xenon.elf:xbox360")
 blobs=(embedded_psp_eboot embedded_vita_eboot embedded_vita_sfo embedded_3ds_engine embedded_3ds_forwarder embedded_wii_dol embedded_wiiu_rpx
-  embedded_ps3_eboot embedded_ps2_elf embedded_xenon_elf)
+  embedded_ps3_eboot embedded_ps2_elf embedded_xenon_elf embedded_nds_engine)
 src="$root/tools/builder"
 shared="$root/shared"
 out="$root/build/web"

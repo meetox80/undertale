@@ -20,6 +20,7 @@ for pair in "${engines[@]}"; do
   "$gen/embed" "$engines_dir/${pair%%:*}" "$gen/${pair##*:}.c" "${pair##*:}"
 done
 "$gen/embed" "$src/assets/banner.bin" "$gen/embedded_banner_template.c" embedded_banner_template
+printf '#include <stddef.h>\nconst unsigned char %s[1] = {0};\nconst size_t %s_size = 0;\n' embedded_nds_engine embedded_nds_engine > "$gen/embedded_nds_engine.c"
 
 flags=(-std=c99 -O2 -D_DEFAULT_SOURCE -D_FILE_OFFSET_BITS=64 -DMINIZ_NO_STDIO -I"$src/src" -I"$src/third_party" -I"$shared")
 sources=("$src"/src/*.c "$src/third_party/miniz.c" "$shared"/buf.c "$shared"/bz.c "$shared"/qoi.c "$gen"/embedded_*.c)
