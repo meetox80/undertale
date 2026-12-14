@@ -24,6 +24,8 @@ for sym in "${blobs[@]}"; do
   printf '#include <stddef.h>\nconst unsigned char %s[1] = {0};\nconst size_t %s_size = 0;\n' "$sym" "$sym" > "$gen/$sym.c"
 done
 "$gen/embed" "$src/assets/banner.bin" "$gen/embedded_banner_template.c" embedded_banner_template
+"$gen/embed" "$src/assets/usage/undertale.usage" "$gen/embedded_usage_undertale.c" embedded_usage_undertale
+"$gen/embed" "$src/assets/usage/deltarune-chapter1.usage" "$gen/embedded_usage_deltarune_chapter1.c" embedded_usage_deltarune_chapter1
 "$zig" cc -target wasm32-wasi -std=c99 -O2 -D_DEFAULT_SOURCE -DMINIZ_NO_STDIO -D_WASI_EMULATED_PROCESS_CLOCKS -Dlocaltime=gmtime \
   -I"$src/src" -I"$src/third_party" -I"$shared" "$src"/src/*.c "$src/third_party/miniz.c" "$shared"/buf.c "$shared"/bz.c "$shared"/qoi.c \
   "$gen"/embedded_*.c -lwasi-emulated-process-clocks -Wl,--max-memory=0xFFFF0000 -Wl,-z,stack-size=8388608 -s -o "$out/undertale-builder.wasm"
