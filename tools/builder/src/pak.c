@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "version.h"
+
 static void put_le32(uint8_t* p, uint32_t v) {
     p[0] = (uint8_t)v;
     p[1] = (uint8_t)(v >> 8);
@@ -140,7 +142,7 @@ void pbp_free(Pbp* p) {
 void sfo_build(const char* title, Buf* out) {
     SfoEntry e[] = {
         {"BOOTABLE", 1, 1, NULL, 0},       {"CATEGORY", 0, 0, "MG", 4},          {"DISC_ID", 0, 0, "UTDR00001", 16},
-        {"DISC_VERSION", 0, 0, "1.00", 8}, {"MEMSIZE", 1, 1, NULL, 0},           {"PARENTAL_LEVEL", 1, 1, NULL, 0},
+        {"DISC_VERSION", 0, 0, PORT_VERSION_SFO, 8}, {"MEMSIZE", 1, 1, NULL, 0},           {"PARENTAL_LEVEL", 1, 1, NULL, 0},
         {"PSP_SYSTEM_VER", 0, 0, "1.00", 8}, {"REGION", 1, 32768, NULL, 0},       {"TITLE", 0, 0, title, 128},
     };
     sfo_write(e, (int)(sizeof(e) / sizeof(e[0])), out);

@@ -12,6 +12,7 @@
 #include "theme.h"
 #include "usage.h"
 #include "util.h"
+#include "version.h"
 #include "video.h"
 #include "wuhb.h"
 
@@ -171,7 +172,7 @@ static const char* sfo_string(const Buf* b, const char* key) {
 
 static void test_sfo_retitle(void) {
     const SfoEntry e[] = {
-        {"APP_VER", 0, 0, "01.00", 8},       {"ATTRIBUTE2", 1, 12, NULL, 0}, {"CATEGORY", 0, 0, "gd", 4},
+        {"APP_VER", 0, 0, PORT_VERSION_SFO, 8},       {"ATTRIBUTE2", 1, 12, NULL, 0}, {"CATEGORY", 0, 0, "gd", 4},
         {"STITLE", 0, 0, "Undertale", 52}, {"TITLE", 0, 0, "Undertale", 128}, {"TITLE_ID", 0, 0, "UTDR00001", 12},
     };
     Buf sfo = {0}, named = {0};

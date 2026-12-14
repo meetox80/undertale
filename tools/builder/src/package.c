@@ -10,6 +10,7 @@
 #include "ps3pkg.h"
 #include "snd0.h"
 #include "util.h"
+#include "version.h"
 #include "vpk.h"
 #include "wuhb.h"
 
@@ -265,7 +266,7 @@ static char* wii_meta(const Package* p) {
                       "<app version=\"1\">\n"
                       "  <name>%s</name>\n"
                       "  <coder>kotwicha</coder>\n"
-                      "  <version>1.00</version>\n"
+                      "  <version>" PORT_VERSION "</version>\n"
                       "  <short_description>Unofficial port, built from your own copy</short_description>\n"
                       "  <long_description>An unofficial fan port of %s with an engine written from scratch. %s "
                       "This project is not affiliated with or endorsed by Toby Fox.</long_description>\n"
@@ -289,7 +290,7 @@ static void ps3_sfo(const Package* p, Buf* out) {
                             "affiliated with or endorsed by Toby Fox or Sony Interactive Entertainment.",
                             p->prose, who);
     const SfoEntry e[] = {
-        {"APP_VER", 0, 0, "01.00", 8},
+        {"APP_VER", 0, 0, PORT_VERSION_SFO, 8},
         {"ATTRIBUTE", 1, 0, NULL, 0},
         {"BOOTABLE", 1, 1, NULL, 0},
         {"CATEGORY", 0, 0, "HG", 4},
@@ -300,7 +301,7 @@ static void ps3_sfo(const Package* p, Buf* out) {
         {"SOUND_FORMAT", 1, 1, NULL, 0},
         {"TITLE", 0, 0, p->title, 128},
         {"TITLE_ID", 0, 0, "UTDR00001", 16},
-        {"VERSION", 0, 0, "01.00", 8},
+        {"VERSION", 0, 0, PORT_VERSION_SFO, 8},
     };
     sfo_write(e, (int)(sizeof(e) / sizeof(e[0])), out);
     free(license);
