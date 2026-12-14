@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -39,14 +40,59 @@ static bool read_any(const std::string& name, std::vector<uint8_t>& raw) {
     return fs::read(bundle_name(name), raw);
 }
 
+static bool read_any(const std::string& name, fs::Blocks& out) {
+    if (fs::read_save(save_name(name), out)) return true;
+    fs::Stream* s = fs::open(bundle_name(name));
+    if (!s) return false;
+    out = fs::Blocks();
+    int64_t left = fs::size(s);
+    bool ok = left >= 0;
+    while (ok && left > 0) {
+        size_t n = (size_t)std::min<int64_t>(left, (int64_t)fs::Blocks::BLOCK);
+        out.parts.emplace_back(n, '\0');
+        ok = fs::read(s, &out.parts.back()[0], n) == n;
+        out.size += n;
+        left -= (int64_t)n;
+    }
+    fs::close(s);
+    return ok;
+}
+
 static bool exists_any(const std::string& name) { return fs::save_exists(save_name(name)) || fs::exists(bundle_name(name)); }
 
 struct TextFile {
     bool alive = false;
     bool write = false;
     std::string path;
-    std::string data;
+    fs::Blocks data;
+    size_t part = 0;
     size_t pos = 0;
+
+    int peek_at(size_t& p, size_t& q) const {
+        while (p < data.parts.size() && q >= data.parts[p].size()) {
+            p++;
+            q = 0;
+        }
+        return p < data.parts.size() ? (unsigned char)data.parts[p][q] : -1;
+    }
+
+    int peek() { return peek_at(part, pos); }
+
+    template <typename Stop>
+    std::string take_until(Stop stop) {
+        std::string s;
+        while (peek() >= 0) {
+            const std::string& p = data.parts[part];
+            size_t end = pos;
+            while (end < p.size() && !stop((unsigned char)p[end])) end++;
+            s.append(p, pos, end - pos);
+            pos = end;
+            if (end < p.size()) break;
+        }
+        return s;
+    }
+
+    void append(const std::string& s) { data.append(s.data(), s.size()); }
 };
 
 static std::vector<TextFile> g_files;
@@ -66,15 +112,15 @@ static TextFile* file_of(const Value& v) {
 }
 
 static Value v_file_text_open_read(Frame&, Value* a, int) {
-    std::vector<uint8_t> raw;
+    fs::Blocks data;
     std::string path = save_name(a[0].str());
-    if (!read_any(a[0].str(), raw)) return Value(-1.0);
+    if (!read_any(a[0].str(), data)) return Value(-1.0);
     int id = file_slot();
     TextFile& f = g_files[id];
     f = TextFile();
     f.alive = true;
     f.path = path;
-    f.data.assign(raw.begin(), raw.end());
+    f.data = std::move(data);
     return Value((double)id);
 }
 
@@ -85,10 +131,7 @@ static Value open_write(const Value& name, bool append) {
     f.alive = true;
     f.write = true;
     f.path = save_name(name.str());
-    if (append) {
-        std::vector<uint8_t> raw;
-        if (fs::read_save(f.path, raw)) f.data.assign(raw.begin(), raw.end());
-    }
+    if (append) fs::read_save(f.path, f.data);
     return Value((double)id);
 }
 
@@ -98,49 +141,54 @@ static Value v_file_text_open_append(Frame&, Value* a, int) { return open_write(
 static Value v_file_text_close(Frame&, Value* a, int) {
     TextFile* f = file_of(a[0]);
     if (!f) return Value(0.0);
-    if (f->write) fs::write_save(f->path, f->data.data(), f->data.size());
+    if (f->write) fs::write_save(f->path, std::move(f->data));
     *f = TextFile();
     return Value(0.0);
 }
 
 static Value v_file_text_eof(Frame&, Value* a, int) {
     TextFile* f = file_of(a[0]);
-    return Value(!f || f->pos >= f->data.size());
+    return Value(!f || f->peek() < 0);
 }
 
 static Value v_file_text_read_string(Frame&, Value* a, int) {
     TextFile* f = file_of(a[0]);
     if (!f) return Value(std::string());
-    size_t end = f->pos;
-    while (end < f->data.size() && f->data[end] != '\n' && f->data[end] != '\r') end++;
-    std::string s = f->data.substr(f->pos, end - f->pos);
-    f->pos = end;
-    return Value(s);
+    return Value(f->take_until([](int c) { return c == '\n' || c == '\r'; }));
 }
 
 static Value v_file_text_read_real(Frame&, Value* a, int) {
     TextFile* f = file_of(a[0]);
     if (!f) return Value(0.0);
-    while (f->pos < f->data.size() && (f->data[f->pos] == ' ' || f->data[f->pos] == '\t' || f->data[f->pos] == '\r' || f->data[f->pos] == '\n')) f->pos++;
-    const char* start = f->data.c_str() + f->pos;
+    for (int c = f->peek(); c == ' ' || c == '\t' || c == '\r' || c == '\n'; c = f->peek()) f->pos++;
+    char buf[512];
+    size_t n = 0;
+    bool word = false;
+    size_t p = f->part, q = f->pos;
+    for (int c = f->peek_at(p, q); c >= 0 && n + 1 < sizeof buf; c = f->peek_at(p, q)) {
+        bool space = std::isspace(c);
+        if (word && space) break;
+        word = word || !space;
+        buf[n++] = (char)c;
+        q++;
+    }
+    buf[n] = 0;
     char* end = nullptr;
-    double d = std::strtod(start, &end);
-    f->pos += (size_t)(end - start);
+    double d = std::strtod(buf, &end);
+    for (size_t used = (size_t)(end - buf); used > 0 && f->peek() >= 0; used--) f->pos++;
     return Value(d);
 }
 
 static Value v_file_text_readln(Frame&, Value* a, int) {
     TextFile* f = file_of(a[0]);
     if (!f) return Value(std::string());
-    size_t start = f->pos;
-    while (f->pos < f->data.size() && f->data[f->pos] != '\n') f->pos++;
-    std::string s = f->data.substr(start, f->pos - start);
-    if (f->pos < f->data.size()) f->pos++;
+    std::string s = f->take_until([](int c) { return c == '\n'; });
+    if (f->peek() >= 0) f->pos++;
     return Value(s);
 }
 
 static Value v_file_text_write_string(Frame&, Value* a, int) {
-    if (TextFile* f = file_of(a[0])) f->data += a[1].is_str() ? a[1].str() : to_string(a[1]);
+    if (TextFile* f = file_of(a[0])) f->append(a[1].is_str() ? a[1].str() : to_string(a[1]));
     return Value(0.0);
 }
 
@@ -152,14 +200,14 @@ static Value v_file_text_write_real(Frame&, Value* a, int) {
         if (n) f->data.append(buf, (size_t)n);
         else {
             std::snprintf(buf, sizeof buf, "%.15g", d);
-            f->data += buf;
+            f->data.append(buf, std::strlen(buf));
         }
     }
     return Value(0.0);
 }
 
 static Value v_file_text_writeln(Frame&, Value* a, int) {
-    if (TextFile* f = file_of(a[0])) f->data += "\r\n";
+    if (TextFile* f = file_of(a[0])) f->data.append("\r\n", 2);
     return Value(0.0);
 }
 

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <string_view>
 #include <unordered_map>
 
 #include "bytes.h"
@@ -13,6 +15,8 @@ namespace fs {
 struct Entry {
     int64_t offset;
     int64_t size;
+    uint32_t name;
+    uint32_t len;
 };
 
 struct Stream {
@@ -24,8 +28,16 @@ struct Stream {
 
 static std::string g_root;
 static bool g_packed = false;
-static std::unordered_map<std::string, Entry> g_entries;
-static std::vector<std::string> g_names;
+static std::vector<Entry> g_entries;
+static std::vector<char> g_entry_names;
+
+static std::string_view entry_name(const Entry& e) { return {g_entry_names.data() + e.name, e.len}; }
+
+static const Entry* find_entry(const std::string& rel) {
+    auto it = std::lower_bound(g_entries.begin(), g_entries.end(), std::string_view(rel), [](const Entry& e, std::string_view n) { return entry_name(e) < n; });
+    if (it == g_entries.end() || entry_name(*it) != rel) return nullptr;
+    return &*it;
+}
 
 static bool load_pack(const std::string& path) {
     plat::File* f = plat::file_open(path);
@@ -48,25 +60,37 @@ static bool load_pack(const std::string& path) {
     bool ok = plat::file_read(f, raw.data(), raw.size()) == raw.size();
     plat::file_close(f);
     if (!ok) return false;
-    size_t at = 0;
-    for (uint32_t i = 0; i < count && at + 18 <= raw.size(); i++) {
-        int64_t off = (int64_t)bytes::le64(&raw[at]);
-        int64_t size = (int64_t)bytes::le64(&raw[at + 8]);
+    size_t at = 0, total = 0;
+    uint32_t n = 0;
+    for (; n < count && at + 18 <= raw.size(); n++) {
         uint16_t len = (uint16_t)(raw[at + 16] | (raw[at + 17] << 8));
         at += 18;
         if (at + len > raw.size()) return false;
-        std::string name((const char*)&raw[at], len);
         at += len;
-        g_entries[name] = {off, size};
-        g_names.push_back(name);
+        total += len;
     }
+    g_entries.reserve(n);
+    g_entry_names.reserve(total);
+    at = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        Entry e;
+        e.offset = (int64_t)bytes::le64(&raw[at]);
+        e.size = (int64_t)bytes::le64(&raw[at + 8]);
+        e.len = (uint32_t)(raw[at + 16] | (raw[at + 17] << 8));
+        e.name = (uint32_t)g_entry_names.size();
+        at += 18;
+        g_entry_names.insert(g_entry_names.end(), raw.begin() + (ptrdiff_t)at, raw.begin() + (ptrdiff_t)(at + e.len));
+        at += e.len;
+        g_entries.push_back(e);
+    }
+    std::sort(g_entries.begin(), g_entries.end(), [](const Entry& a, const Entry& b) { return entry_name(a) < entry_name(b); });
     return true;
 }
 
 bool mount(const std::string& root) {
     g_root = root;
-    g_entries.clear();
-    g_names.clear();
+    std::vector<Entry>().swap(g_entries);
+    std::vector<char>().swap(g_entry_names);
     g_packed = load_pack(root);
     return true;
 }
@@ -77,14 +101,14 @@ static std::string disk_path(const std::string& rel) { return g_root + "/" + rel
 
 Stream* open(const std::string& rel) {
     if (g_packed) {
-        auto it = g_entries.find(rel);
-        if (it == g_entries.end()) return nullptr;
+        const Entry* e = find_entry(rel);
+        if (!e) return nullptr;
         plat::File* f = plat::file_open(g_root);
         if (!f) return nullptr;
         Stream* s = new Stream();
         s->f = f;
-        s->base = it->second.offset;
-        s->size = it->second.size;
+        s->base = e->offset;
+        s->size = e->size;
         plat::file_seek(f, s->base);
         return s;
     }
@@ -130,25 +154,32 @@ bool read(const std::string& rel, std::vector<uint8_t>& out) {
 }
 
 bool exists(const std::string& rel) {
-    if (g_packed) return g_entries.count(rel) != 0;
+    if (g_packed) return find_entry(rel) != nullptr;
     plat::File* f = plat::file_open(disk_path(rel));
     if (!f) return false;
     plat::file_close(f);
     return true;
 }
 
-std::vector<std::string> list(const std::string& prefix) {
-    std::vector<std::string> out;
-    for (const std::string& n : g_names) {
-        if (n.compare(0, prefix.size(), prefix) == 0) out.push_back(n);
-    }
-    return out;
-}
-
 std::string save_path(const std::string& rel) { return plat::save_root() + "/" + rel; }
 
+void Blocks::append(const char* p, size_t n) {
+    size += n;
+    while (n) {
+        if (parts.empty() || parts.back().size() >= BLOCK) {
+            parts.emplace_back();
+            parts.back().reserve(BLOCK);
+        }
+        std::string& b = parts.back();
+        size_t take = std::min(n, BLOCK - b.size());
+        b.append(p, take);
+        p += take;
+        n -= take;
+    }
+}
+
 struct SaveFile {
-    std::vector<uint8_t> data;
+    std::shared_ptr<const Blocks> data;
     bool exists = false;
     bool dirty = false;
     uint64_t version = 0;
@@ -159,9 +190,10 @@ static plat::Mutex* g_save_lock = nullptr;
 static volatile bool g_save_thread = false;
 static volatile bool g_save_busy = false;
 
-static bool disk_read(const std::string& rel, std::vector<uint8_t>& out) {
+static bool disk_read(const std::string& rel, Blocks& out) {
     FILE* f = std::fopen(save_path(rel).c_str(), "rb");
     if (!f) return false;
+    std::setvbuf(f, nullptr, _IONBF, 0);
     std::fseek(f, 0, SEEK_END);
     long size = std::ftell(f);
     std::fseek(f, 0, SEEK_SET);
@@ -169,13 +201,22 @@ static bool disk_read(const std::string& rel, std::vector<uint8_t>& out) {
         std::fclose(f);
         return false;
     }
-    out.resize((size_t)size);
-    size_t got = size ? std::fread(out.data(), 1, (size_t)size, f) : 0;
+    out = Blocks();
+    out.parts.reserve(((size_t)size + Blocks::BLOCK - 1) / Blocks::BLOCK);
+    size_t left = (size_t)size;
+    bool ok = true;
+    while (ok && left) {
+        size_t n = std::min(left, Blocks::BLOCK);
+        out.parts.emplace_back(n, '\0');
+        ok = std::fread(&out.parts.back()[0], 1, n, f) == n;
+        out.size += n;
+        left -= n;
+    }
     std::fclose(f);
-    return got == (size_t)size;
+    return ok;
 }
 
-static bool disk_write(const std::string& rel, const std::vector<uint8_t>& data) {
+static bool disk_write(const std::string& rel, const Blocks& data) {
     std::string path = save_path(rel);
     std::string tmp = path + ".tmp";
     FILE* f = std::fopen(tmp.c_str(), "wb");
@@ -183,7 +224,9 @@ static bool disk_write(const std::string& rel, const std::vector<uint8_t>& data)
         plat::log("save: can't create %s", tmp.c_str());
         return false;
     }
-    bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), f) == data.size();
+    std::setvbuf(f, nullptr, _IONBF, 0);
+    bool ok = true;
+    for (const std::string& p : data.parts) ok = ok && std::fwrite(p.data(), 1, p.size(), f) == p.size();
     ok = (std::fclose(f) == 0) && ok;
     if (!ok) {
         plat::log("save: writing %s failed", tmp.c_str());
@@ -208,14 +251,15 @@ static SaveFile& cached(const std::string& rel) {
     auto it = g_saves.find(rel);
     if (it != g_saves.end()) return it->second;
     SaveFile& sf = g_saves[rel];
-    sf.exists = disk_read(rel, sf.data);
-    if (!sf.exists) sf.data.clear();
+    auto data = std::make_shared<Blocks>();
+    sf.exists = disk_read(rel, *data);
+    if (sf.exists) sf.data = std::move(data);
     return sf;
 }
 
 static bool flush_one() {
     std::string rel;
-    std::vector<uint8_t> data;
+    std::shared_ptr<const Blocks> data;
     bool exists = false;
     uint64_t version = 0;
     lock_saves();
@@ -232,11 +276,12 @@ static bool flush_one() {
     if (rel.empty()) return false;
     uint64_t start = plat::time_us();
     bool ok = true;
-    if (exists) ok = disk_write(rel, data);
+    if (exists && data) ok = disk_write(rel, *data);
     else std::remove(save_path(rel).c_str());
-    plat::log("save: %s %s (%u bytes) in %llu ms", exists ? "wrote" : "removed", rel.c_str(), (unsigned)data.size(),
+    plat::log("save: %s %s (%u bytes) in %llu ms", exists ? "wrote" : "removed", rel.c_str(), (unsigned)(data ? data->size : 0),
               (unsigned long long)((plat::time_us() - start) / 1000));
     lock_saves();
+    data.reset();
     auto it = g_saves.find(rel);
     if (it != g_saves.end() && it->second.version == version && ok) it->second.dirty = false;
     g_save_busy = false;
@@ -277,16 +322,37 @@ void flush_saves() {
 bool read_save(const std::string& rel, std::vector<uint8_t>& out) {
     lock_saves();
     SaveFile& sf = cached(rel);
-    bool ok = sf.exists;
-    if (ok) out = sf.data;
+    bool ok = sf.exists && sf.data;
+    if (ok) {
+        out.clear();
+        out.reserve(sf.data->size);
+        for (const std::string& p : sf.data->parts) out.insert(out.end(), p.begin(), p.end());
+    }
+    unlock_saves();
+    return ok;
+}
+
+bool read_save(const std::string& rel, Blocks& out) {
+    lock_saves();
+    SaveFile& sf = cached(rel);
+    bool ok = sf.exists && sf.data;
+    if (ok) out = *sf.data;
     unlock_saves();
     return ok;
 }
 
 bool write_save(const std::string& rel, const void* data, size_t size) {
+    Blocks b;
+    b.append((const char*)data, size);
+    return write_save(rel, std::move(b));
+}
+
+bool write_save(const std::string& rel, Blocks&& data) {
+    if (!data.parts.empty()) data.parts.back().shrink_to_fit();
+    std::shared_ptr<const Blocks> fresh = std::make_shared<const Blocks>(std::move(data));
     lock_saves();
     SaveFile& sf = g_saves[rel];
-    sf.data.assign((const uint8_t*)data, (const uint8_t*)data + size);
+    sf.data = std::move(fresh);
     sf.exists = true;
     mark_dirty(sf);
     unlock_saves();
@@ -307,7 +373,7 @@ bool remove_save(const std::string& rel) {
     bool had = sf.exists;
     if (had) {
         sf.exists = false;
-        sf.data.clear();
+        sf.data.reset();
         mark_dirty(sf);
     }
     unlock_saves();
@@ -322,9 +388,9 @@ bool rename_save(const std::string& from, const std::string& to) {
         unlock_saves();
         return false;
     }
-    std::vector<uint8_t> data = src.data;
+    std::shared_ptr<const Blocks> data = std::move(src.data);
     src.exists = false;
-    src.data.clear();
+    src.data.reset();
     mark_dirty(src);
     SaveFile& dst = g_saves[to];
     dst.data = std::move(data);
