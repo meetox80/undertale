@@ -42,19 +42,19 @@ struct Sprite {
     std::string name;
     int w = 0, h = 0;
     int left = 0, right = 0, bottom = 0, top = 0;
-    bool smooth = false;
     int bbox_mode = 0;
-    bool sep_masks = false;
     int ox = 0, oy = 0;
     float speed = 1;
     int speed_type = 1;
+    bool smooth = false;
+    bool sep_masks = false;
+    bool masks_loaded = false;
+    bool dynamic = false;
     std::vector<int> frames;
     int64_t mask_at = 0;
     int mask_count = 0;
     int mask_w = 0, mask_h = 0;
-    bool masks_loaded = false;
     std::vector<std::vector<uint8_t>> masks;
-    bool dynamic = false;
     std::vector<void*> owned;
 };
 
@@ -140,11 +140,11 @@ struct EventSpan {
 struct Object {
     std::string name;
     int sprite = -1;
-    bool visible = true, solid = false;
     int depth = 0;
-    bool persistent = false;
     int parent = -1;
     int mask = -1;
+    bool visible = true, solid = false;
+    bool persistent = false;
     bool managed = true;
     std::unique_ptr<Event[]> event_list;
     uint16_t event_end[EV_COUNT] = {};

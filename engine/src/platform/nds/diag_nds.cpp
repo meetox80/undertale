@@ -25,6 +25,7 @@ static constexpr int KEPT = 4;
 static constexpr uint32_t SYNC_MS = 1000;
 static constexpr size_t PROBE = 256u << 10;
 static FILE* g_file = nullptr;
+static char g_file_buf[2048];
 static ::Mutex g_lock;
 static uint64_t g_start = 0;
 static uint32_t g_synced = 0;
@@ -50,6 +51,7 @@ void open(const std::string& base) {
     std::remove(name(KEPT).c_str());
     for (int n = KEPT; n > 0; n--) std::rename(name(n - 1).c_str(), name(n).c_str());
     g_file = std::fopen(name(0).c_str(), "wb");
+    if (g_file) std::setvbuf(g_file, g_file_buf, _IOFBF, sizeof(g_file_buf));
 }
 
 void write(const char* line, size_t len) {
