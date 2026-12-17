@@ -7,6 +7,7 @@ import { Theme } from "./theme.js";
 const CONSOLE_KEY = "undertale-console";
 const PS2_BOOT_FILE = "UTDR_000.01";
 const SECTOR = 2048;
+const NO_MEMORY = /out of memory|allocate memory|allocation failed/i;
 
 const ui = Object.fromEntries(
   [
@@ -187,8 +188,9 @@ function findExtra(suffix) {
 
 function failureText(result) {
   if (result.downloadFailed) return `Couldn't download the builder. Check your connection and build again. (${result.message})`;
-  if (result.crashed) return `The build crashed in this browser. Please try a current Chrome, Edge or Firefox. (${result.message})`;
-  const reason = result.lines.filter((line) => /error/i.test(line)).pop() ?? result.lines.at(-1) ?? "";
+  const reason = result.message ?? result.lines.filter((line) => /error/i.test(line)).pop() ?? result.lines.at(-1) ?? "";
+  if (NO_MEMORY.test(reason)) return "Your device ran out of memory. Close other tabs and apps, then build again.";
+  if (result.crashed) return `The build crashed in this browser. Please try a current Chrome, Edge or Firefox. (${reason})`;
   return `The build failed. ${reason}`;
 }
 

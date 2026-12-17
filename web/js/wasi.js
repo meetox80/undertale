@@ -3,6 +3,7 @@ const FILETYPE = { UNKNOWN: 0, CHARACTER_DEVICE: 2, DIRECTORY: 3, REGULAR_FILE: 
 const OPEN = { CREATE: 1, DIRECTORY: 2, EXCLUSIVE: 4, TRUNCATE: 8 };
 const FD_APPEND = 1;
 const ALL_RIGHTS = 0xffffffffffffffffn;
+const WINDOW_SIZE = 256 * 1024;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -16,18 +17,20 @@ export class MemoryFile {
     this.bytes = null;
     this.size = blob ? blob.size : 0;
     this.openCount = 0;
-    this.modified = false;
+    this.window = null;
+    this.windowStart = 0;
   }
 
   get isDirectory() {
     return false;
   }
 
+  readBlob(start, end) {
+    return new Uint8Array(new FileReaderSync().readAsArrayBuffer(this.blob.slice(start, end)));
+  }
+
   load() {
-    if (!this.bytes) {
-      this.bytes = this.blob && this.blob.size ? new Uint8Array(new FileReaderSync().readAsArrayBuffer(this.blob)) : new Uint8Array(0);
-      this.size = this.bytes.length;
-    }
+    this.bytes ??= this.blob?.size ? this.readBlob(0, this.blob.size) : new Uint8Array(0);
     return this.bytes;
   }
 
@@ -40,7 +43,6 @@ export class MemoryFile {
     grown.set(current.subarray(0, this.size));
     this.bytes = grown;
     this.blob = null;
-    this.modified = true;
     return grown;
   }
 
@@ -48,12 +50,11 @@ export class MemoryFile {
     this.blob = null;
     this.bytes = new Uint8Array(0);
     this.size = 0;
-    this.modified = true;
   }
 
   release() {
     this.openCount--;
-    if (this.openCount <= 0 && !this.modified && this.blob) this.bytes = null;
+    if (this.openCount <= 0) this.window = null;
   }
 
   contents() {
@@ -61,10 +62,23 @@ export class MemoryFile {
   }
 
   readInto(target, position) {
-    const bytes = this.load();
     const take = Math.max(0, Math.min(target.length, this.size - position));
-    if (take > 0) target.set(bytes.subarray(position, position + take));
+    if (take === 0) return 0;
+    if (this.bytes) target.set(this.bytes.subarray(position, position + take));
+    else if (take >= WINDOW_SIZE) target.set(this.readBlob(position, position + take));
+    else target.set(this.windowAt(position, take));
     return take;
+  }
+
+  windowAt(position, length) {
+    const end = this.windowStart + (this.window?.length ?? 0);
+    if (position < this.windowStart || position + length > end) {
+      const size = position === end ? WINDOW_SIZE : length;
+      this.windowStart = position;
+      this.window = this.readBlob(position, Math.min(this.size, position + size));
+    }
+    const from = position - this.windowStart;
+    return this.window.subarray(from, from + length);
   }
 
   writeFrom(source, position) {

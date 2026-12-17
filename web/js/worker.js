@@ -12,7 +12,7 @@ const OUTPUTS = {
   xbox360: { name: "undertale.pak", path: "undertale/undertale.pak", args: ["-o", "/out"] },
 };
 const MOVIES_DIR = "movies-done";
-const MAX_PENDING_FRAMES = 24;
+const MAX_PENDING_FRAMES = 8;
 
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -96,23 +96,36 @@ function moviePreset({ module, target }) {
   self.postMessage({ type: "done", code: runBuilder(module, ["--target", target, "--movie-preset"], {}, new MemoryDirectory()) });
 }
 
-function packFrames(movie, width, height, rate, frames) {
-  const header = new DataView(new ArrayBuffer(24 + (frames.length + 1) * 4));
+function frameTable(movie, width, height, rate, sizes) {
+  const header = new DataView(new ArrayBuffer(24 + (sizes.length + 1) * 4));
   [..."UTV1"].forEach((letter, i) => header.setUint8(i, letter.charCodeAt(0)));
   [width, height, movie.width, movie.height].forEach((value, i) => header.setUint16(4 + i * 2, value, true));
-  [rate.num, rate.den, frames.length].forEach((value, i) => header.setUint32(12 + i * 4, value, true));
+  [rate.num, rate.den, sizes.length].forEach((value, i) => header.setUint32(12 + i * 4, value, true));
 
   let offset = header.byteLength;
-  frames.forEach((frame, i) => {
+  sizes.forEach((size, i) => {
     header.setUint32(24 + i * 4, offset, true);
-    offset += frame.size;
+    offset += size;
   });
-  header.setUint32(24 + frames.length * 4, offset, true);
-
-  return new Blob([header.buffer, ...frames]);
+  header.setUint32(24 + sizes.length * 4, offset, true);
+  return header.buffer;
 }
 
-async function convertMovie({ movie: blob, preset }) {
+async function convertMovie({ movie: blob, preset, name }) {
+  const output = await openOutput(name);
+  let converted;
+  try {
+    converted = await writeFrames(blob, preset, output);
+    output.flush();
+  } finally {
+    output.close();
+  }
+  const root = await navigator.storage.getDirectory();
+  const frames = await (await root.getFileHandle(name)).getFile();
+  self.postMessage({ type: "done", code: 0, utv: new Blob([converted.table, frames]), hasAudio: converted.hasAudio });
+}
+
+async function writeFrames(blob, preset, output) {
   const buffer = await blob.arrayBuffer();
   const movie = readMovie(buffer);
   if (typeof VideoDecoder === "undefined") throw new Error("this browser can't decode video");
@@ -129,21 +142,38 @@ async function convertMovie({ movie: blob, preset }) {
   const context = canvas.getContext("2d", { alpha: false });
   context.imageSmoothingQuality = "high";
 
-  const frames = [];
+  const sizes = [];
+  let filled = 0;
+  let position = 0;
   let encoding = 0;
+  let writing = Promise.resolve();
   let current = null;
   let currentSlot = 0;
   let failure = null;
 
+  const writeFrame = async (jpeg, repeats) => {
+    try {
+      const bytes = new Uint8Array(await (await jpeg).arrayBuffer());
+      for (let i = 0; i < repeats && !failure; i++) {
+        position += output.write(bytes, { at: position });
+        sizes.push(bytes.length);
+        if (sizes.length % 30 === 0) self.postMessage({ type: "line", line: `frames ${sizes.length}/${total}` });
+      }
+    } catch (error) {
+      failure ??= error;
+    } finally {
+      encoding--;
+    }
+  };
+
   const writeFramesUntil = (slot) => {
-    if (!current || slot <= frames.length) return;
+    if (!current || slot <= filled) return;
     context.drawImage(current, 0, 0, width, height);
     encoding++;
-    const jpeg = canvas.convertToBlob({ type: "image/jpeg", quality: preset.quality / 100 }).finally(() => encoding--);
-    while (frames.length < slot) {
-      frames.push(jpeg);
-      if (frames.length % 30 === 0) self.postMessage({ type: "line", line: `frames ${frames.length}/${total}` });
-    }
+    const jpeg = canvas.convertToBlob({ type: "image/jpeg", quality: preset.quality / 100 });
+    const repeats = slot - filled;
+    filled = slot;
+    writing = writing.then(() => writeFrame(jpeg, repeats));
   };
 
   const decoder = new VideoDecoder({
@@ -155,7 +185,7 @@ async function convertMovie({ movie: blob, preset }) {
       currentSlot = slot;
     },
     error: (error) => {
-      failure = error;
+      failure ??= error;
     },
   });
   decoder.configure(config);
@@ -178,10 +208,11 @@ async function convertMovie({ movie: blob, preset }) {
   writeFramesUntil(Math.max(total, currentSlot + 1));
   current?.close();
   decoder.close();
-  if (frames.length === 0) throw new Error("no frames came out of the movie");
+  await writing;
+  if (failure) throw failure;
+  if (sizes.length === 0) throw new Error("no frames came out of the movie");
 
-  const utv = packFrames(movie, width, height, rate, await Promise.all(frames));
-  self.postMessage({ type: "done", code: 0, utv, hasAudio: movie.hasAudio });
+  return { table: frameTable(movie, width, height, rate, sizes), hasAudio: movie.hasAudio };
 }
 
 async function build({ module, games, env, movies, target, engine }) {
@@ -225,6 +256,8 @@ self.onmessage = async (event) => {
     else if (event.data.preset) moviePreset(event.data);
     else await build(event.data);
   } catch (error) {
-    self.postMessage({ type: "crash", message: String(error?.stack ?? error) });
+    const message = error?.name ? `${error.name}: ${error.message}` : String(error);
+    const stack = String(error?.stack ?? "").split("\n").map((line) => line.trim());
+    self.postMessage({ type: "crash", message, stack: stack.filter((line) => line && line !== message) });
   }
 };

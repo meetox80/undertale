@@ -1,3 +1,5 @@
+import { clearMovies, movieFramesName } from "./storage.js";
+
 export const CONSOLES = {
   psp: { name: "PSP", engine: ["EBOOT.PBP"] },
   vita: { name: "PS Vita", engine: ["eboot.bin", "param.sfo"] },
@@ -11,7 +13,7 @@ export const CONSOLES = {
 
 const BUILDER_FILE = "undertale-builder.wasm";
 const MOVIES = { from: 0.02, to: 0.36, text: "Converting Deltarune's movies" };
-const MAX_MOVIE_WORKERS = 4;
+const MAX_MOVIE_WORKERS = matchMedia("(pointer: coarse)").matches ? 1 : 4;
 const MOVIE_FILE = /\.mp4$/i;
 const CRACKED = /this copy of (Undertale|Deltarune) looks cracked: (.*)$/;
 
@@ -100,7 +102,6 @@ async function movieSound(blob) {
 
 export class Builder {
   constructor() {
-    this.worker = null;
     this.module = null;
     this.sizes = null;
     this.engines = new Map();
@@ -182,6 +183,7 @@ export class Builder {
     if (movies.crack) return { ok: false, code: 3, crack: movies.crack, lines };
     const from = movies.count > 0 ? MOVIES.to : MOVIES.from;
     const result = await this.build({ module, games, env, target, engine, movies: movies.files, from, onProgress, log, lines });
+    await clearMovies();
     return { ...result, missingMovies: movies.missing, seconds: (performance.now() - started) / 1000 };
   }
 
@@ -215,9 +217,9 @@ export class Builder {
       onProgress(MOVIES.from + (MOVIES.to - MOVIES.from) * fraction, `${MOVIES.text}: ${finished} of ${count}${timeLeft(started, fraction)}`);
     };
 
-    const convert = async (movie) => {
+    const convert = async (movie, name) => {
       const worker = newWorker();
-      const converted = await ask(worker, { movie: movie.blob, preset }, (line) => {
+      const converted = await ask(worker, { movie: movie.blob, preset, name }, (line) => {
         const frames = line.match(/^frames (\d+)\/(\d+)$/);
         if (!frames) return;
         progress.set(movie, Math.min(1, Number(frames[1]) / Number(frames[2])));
@@ -227,7 +229,7 @@ export class Builder {
 
       if (converted.type !== "done") {
         result.missing.push(movie.path.split("/").pop());
-        log(`  ${movie.path}: ${converted.message.split("\n")[0]}`);
+        log(`  ${movie.path}: ${converted.message}`);
         return;
       }
       const base = `deltarune/${movie.path.replace(MOVIE_FILE, "")}`;
@@ -245,7 +247,7 @@ export class Builder {
     const lane = async () => {
       while (queue.length > 0) {
         const movie = queue.shift();
-        await convert(movie);
+        await convert(movie, movieFramesName(count - queue.length));
         progress.set(movie, 1);
         finished++;
         report();
@@ -254,25 +256,27 @@ export class Builder {
 
     log("movies");
     report();
+    await clearMovies();
     const lanes = Math.max(1, Math.min(MAX_MOVIE_WORKERS, navigator.hardwareConcurrency || 4, count));
     await Promise.all(Array.from({ length: lanes }, lane));
     return result;
   }
 
   async build({ module, games, env, target, engine, movies, from, onProgress, log, lines }) {
-    this.worker ??= newWorker();
+    const worker = newWorker();
     onProgress(from, "Reading your games...");
 
-    const data = await ask(this.worker, { module, games, env, target, engine, movies }, (line) => {
+    const data = await ask(worker, { module, games, env, target, engine, movies }, (line) => {
       const status = line.match(/^status (\d+) (.*)$/);
       if (status) onProgress(from + (1 - from) * (Number(status[1]) / 1000), status[2]);
       else if (!/^\s+(progress|frames) \d/.test(line)) log(line);
     });
 
+    worker.terminate();
+
     if (data.type === "crash") {
-      this.worker.terminate();
-      this.worker = null;
-      return { ok: false, crashed: true, message: data.message.split("\n")[0], lines };
+      [data.message, ...(data.stack ?? []).map((line) => `  ${line}`)].forEach(log);
+      return { ok: false, crashed: true, message: data.message, lines };
     }
     return {
       ok: data.code === 0 && Boolean(data.output),

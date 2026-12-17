@@ -1,3 +1,5 @@
+const MOVIE_FRAMES = /^movie-\d+\.frames$/;
+
 async function storageRoot() {
   if (!navigator.storage?.getDirectory) return null;
   try {
@@ -5,6 +7,20 @@ async function storageRoot() {
   } catch {
     return null;
   }
+}
+
+export function movieFramesName(index) {
+  return `movie-${index}.frames`;
+}
+
+export async function clearMovies() {
+  const root = await storageRoot();
+  if (!root) return;
+  try {
+    const names = [];
+    for await (const name of root.keys()) if (MOVIE_FRAMES.test(name)) names.push(name);
+    for (const name of names) await root.removeEntry(name);
+  } catch {}
 }
 
 async function writeText(root, name, text) {
