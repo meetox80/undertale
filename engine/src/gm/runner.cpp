@@ -389,6 +389,7 @@ Instance* create_instance(double x, double y, int object, bool run_create) {
 void destroy_instance(Instance* inst, bool run_event_flag) {
     if (!inst || inst->dead) return;
     if (run_event_flag) perform_event(inst, inst, EV_DESTROY, 0);
+    perform_event(inst, inst, EV_CLEANUP, 0);
     inst->dead = true;
 }
 
@@ -710,10 +711,21 @@ static void save_room_state() {
 }
 
 static void drop_room_instances() {
+    for (Instance* i : std::vector<Instance*>(R->insts)) {
+        if (i->dead || i->persistent) continue;
+        perform_event(i, i, EV_CLEANUP, 0);
+        i->dead = true;
+    }
     for (Instance* i : R->insts) {
         if (!i->persistent) i->dead = true;
     }
     purge();
+}
+
+static void cleanup_all_instances() {
+    for (Instance* i : std::vector<Instance*>(R->insts)) {
+        if (!i->dead) perform_event(i, i, EV_CLEANUP, 0);
+    }
 }
 
 void update_port_extents() {
@@ -1227,6 +1239,7 @@ void run_game() {
             tour_step();
             if (R->restart) {
                 R->restart = false;
+                cleanup_all_instances();
                 reset_state();
                 start();
             } else if (R->next_room >= 0) {
