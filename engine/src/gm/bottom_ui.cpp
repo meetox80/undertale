@@ -11,6 +11,7 @@
 #include "input.h"
 #include "runtime.h"
 #include "value.h"
+#include "../platform/gfx.h"
 #include "../platform/platform.h"
 
 namespace gm {
@@ -537,6 +538,7 @@ void bottom_ui_reset() {
 }
 
 void bottom_ui_step() {
+    if (!profile::BOTTOM_MENU) return;
     g_active = false;
     if (!R || !R->game) return;
     refresh_ids();
@@ -574,7 +576,7 @@ void bottom_ui_step() {
 }
 
 bool bottom_ui_redirect_begin(Instance* inst) {
-    if (!R || !R->game || !inst) return false;
+    if (!profile::BOTTOM_MENU || !R || !R->game || !inst) return false;
     refresh_ids();
     if (g_ids.darkctl < 0 || g_ids.interact < 0 || inst->object != g_ids.darkctl) return false;
     if ((int)global_num(g_ids.interact) != 5) return false;

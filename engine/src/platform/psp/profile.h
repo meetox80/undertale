@@ -14,6 +14,7 @@ constexpr int OFFSET_Y = 16;
 constexpr TexLayout TEX_LAYOUT = TexLayout::PspSwizzle;
 constexpr int TEX_MAX = 512;
 constexpr bool NINTENDO_BUTTONS = false;
+constexpr bool BOTTOM_MENU = false;
 constexpr const char* CONFIRM_NAME = "Cross";
 constexpr const char* CANCEL_NAME = "Circle";
 constexpr const char* MENU_NAME = "Triangle";

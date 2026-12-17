@@ -14,6 +14,7 @@ constexpr int OFFSET_Y = 0;
 constexpr TexLayout TEX_LAYOUT = TexLayout::Argb;
 constexpr int TEX_MAX = 2048;
 constexpr bool NINTENDO_BUTTONS = false;
+constexpr bool BOTTOM_MENU = false;
 constexpr const char* CONFIRM_NAME = "A";
 constexpr const char* CANCEL_NAME = "B";
 constexpr const char* MENU_NAME = "Y";
