@@ -28,7 +28,7 @@ done
 "$gen/embed" "$src/assets/usage/deltarune-chapter1.usage" "$gen/embedded_usage_deltarune_chapter1.c" embedded_usage_deltarune_chapter1
 "$zig" cc -target wasm32-wasi -std=c99 -O2 -D_DEFAULT_SOURCE -DMINIZ_NO_STDIO -D_WASI_EMULATED_PROCESS_CLOCKS -Dlocaltime=gmtime \
   -I"$src/src" -I"$src/third_party" -I"$shared" "$src"/src/*.c "$src/third_party/miniz.c" "$shared"/buf.c "$shared"/bz.c "$shared"/qoi.c \
-  "$gen"/embedded_*.c -lwasi-emulated-process-clocks -Wl,--max-memory=0xFFFF0000 -Wl,-z,stack-size=8388608 -s -o "$out/undertale-builder.wasm"
+  "$gen"/embedded_*.c -lwasi-emulated-process-clocks -Wl,--max-memory=0x10000000 -Wl,-z,stack-size=1048576 -s -o "$out/undertale-builder.wasm"
 cp -r "$root"/web/. "$out/"
 sizes="\"undertale-builder.wasm\": $(wc -c < "$out/undertale-builder.wasm" | tr -d ' ')"
 for pair in "${engines[@]}"; do
