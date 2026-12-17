@@ -3,13 +3,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "qoi.h"
-
-static int name_is(const Win* w, uint32_t at, const char* name) {
-    size_t n = strlen(name);
-    return at >= 4 && win_u32(w, at - 4) == n && (size_t)at + n <= w->data.len && !memcmp(w->data.data + at, name, n);
-}
-
 static uint32_t sprite_at(const Win* w, int sprite) {
     const WinChunk* c = win_chunk(w, "SPRT");
     if (!c || sprite < 0 || (uint32_t)sprite >= win_u32(w, c->at)) return 0;
@@ -35,7 +28,7 @@ int sprite_find(const Win* w, const char* name) {
     if (!c) return -1;
     uint32_t n = win_u32(w, c->at);
     for (uint32_t i = 0; i < n; i++) {
-        if (name_is(w, win_u32(w, win_u32(w, c->at + 4 + i * 4)), name)) return (int)i;
+        if (win_text_is(w, win_u32(w, win_u32(w, c->at + 4 + i * 4)), name)) return (int)i;
     }
     return -1;
 }
@@ -50,9 +43,8 @@ static Image* item_image(const Win* w, uint32_t at) {
     int tx = win_u16(w, at + 8), ty = win_u16(w, at + 10), tw = win_u16(w, at + 12), th = win_u16(w, at + 14);
     int bw = win_u16(w, at + 16), bh = win_u16(w, at + 18), page = (int16_t)win_u16(w, at + 20);
     if (page < 0 || page >= w->npages || !sw || !sh || !tw || !th || !bw || !bh) return NULL;
-    const WinPage* pg = &w->pages[page];
     int pw, ph;
-    uint8_t* px = gm_texture_decode(w->data.data + pg->data_at, pg->size, &pw, &ph);
+    uint8_t* px = win_texture(w, page, &pw, &ph);
     if (!px) return NULL;
     Image* out = img_new(bw, bh);
     for (int y = 0; y < th; y++) {

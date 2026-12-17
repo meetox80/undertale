@@ -25,8 +25,12 @@ typedef struct {
     int w, h;
 } WinPage;
 
+typedef struct WinFile WinFile;
+
 typedef struct {
     Buf data;
+    uint32_t size;
+    WinFile* file;
     WinChunk chunks[WIN_MAX_CHUNKS];
     int nchunks;
     int bytecode;
@@ -38,11 +42,14 @@ typedef struct {
 } Win;
 
 int win_load(const char* path, Win* w);
+int win_open(const char* path, Win* w);
 void win_free(Win* w);
+int win_read(const Win* w, uint32_t at, void* dst, uint32_t len);
+int win_text_is(const Win* w, uint32_t at, const char* text);
+uint8_t* win_texture(const Win* w, int page, int* pw, int* ph);
 const WinChunk* win_chunk(const Win* w, const char* name);
 uint32_t win_u32(const Win* w, uint32_t at);
 uint16_t win_u16(const Win* w, uint32_t at);
-void win_put_u16(Win* w, uint32_t at, uint16_t v);
 uint32_t* win_list(const Win* w, uint32_t at, uint32_t* count);
 int win_view_ratio(const Win* w);
 

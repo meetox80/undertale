@@ -8,8 +8,12 @@
 #define MAX_SELECTORS 18002
 #define MAX_LEN 23
 
+#define READ_STEP (1u << 14)
+
 typedef struct {
-    const uint8_t* p;
+    BzRead read;
+    void* from;
+    uint8_t* p;
     size_t len;
     size_t pos;
     uint32_t acc;
@@ -17,9 +21,15 @@ typedef struct {
     int bad;
 } Bits;
 
+static int refill(Bits* b) {
+    b->pos = 0;
+    b->len = b->read(b->from, b->p, READ_STEP);
+    return b->len > 0;
+}
+
 static uint32_t get(Bits* b, int n) {
     while (b->bits < n) {
-        if (b->pos >= b->len) {
+        if (b->pos >= b->len && !refill(b)) {
             b->bad = 1;
             b->acc <<= 8;
         } else {
@@ -200,44 +210,39 @@ static int block(Bits* b, uint32_t* tt, size_t cap, uint8_t* sel, Buf* out) {
     return 1;
 }
 
-int bz_decode(const uint8_t* src, size_t len, Buf* out) {
-    if (len < 4 || src[0] != 'B' || src[1] != 'Z' || src[2] != 'h' || src[3] < '1' || src[3] > '9') return 0;
-    size_t cap = (size_t)(src[3] - '0') * 100000;
-    uint32_t* tt = malloc(cap * sizeof(uint32_t));
-    uint8_t* sel = malloc(MAX_SELECTORS + 32768);
-    if (!tt || !sel) {
-        free(tt);
-        free(sel);
-        return 0;
-    }
-    Bits b = {src, len, 4, 0, 0, 0};
-    int ok = 1;
-    for (;;) {
+static uint32_t stream_level(Bits* b) {
+    if (get(b, 8) != 'B' || get(b, 8) != 'Z' || get(b, 8) != 'h') return 0;
+    uint32_t level = get(b, 8) - '0';
+    return !b->bad && level >= 1 && level <= 9 ? level : 0;
+}
+
+int bz_stream(BzRead read, void* from, BzSink sink, void* to) {
+    uint8_t* in = malloc(READ_STEP);
+    Bits b = {read, from, in, 0, 0, 0, 0, 0};
+    uint32_t level = in ? stream_level(&b) : 0;
+    size_t cap = (size_t)level * 100000;
+    uint32_t* tt = level ? malloc(cap * sizeof(uint32_t)) : NULL;
+    uint8_t* sel = level ? malloc(MAX_SELECTORS + 32768) : NULL;
+    Buf out = {0};
+    int ok = tt && sel;
+    while (ok) {
         uint32_t hi = get(&b, 24), lo = get(&b, 24);
         if (b.bad) {
             ok = 0;
-            break;
-        }
-        if (hi == 0x314159 && lo == 0x265359) {
-            if (!block(&b, tt, cap, sel, out)) {
-                ok = 0;
-                break;
-            }
+        } else if (hi == 0x314159 && lo == 0x265359) {
+            ok = block(&b, tt, cap, sel, &out) && sink(to, &out);
         } else if (hi == 0x177245 && lo == 0x385090) {
             get(&b, 16);
             get(&b, 16);
             b.bits &= ~7;
-            if (b.pos + 4 <= len && src[b.pos] == 'B' && src[b.pos + 1] == 'Z' && src[b.pos + 2] == 'h') {
-                b.pos += 4;
-                b.bits = 0;
-                continue;
-            }
-            break;
+            uint32_t next = stream_level(&b);
+            if (!next || next > level) break;
         } else {
             ok = 0;
-            break;
         }
     }
+    buf_free(&out);
+    free(in);
     free(tt);
     free(sel);
     return ok;

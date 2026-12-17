@@ -5,7 +5,6 @@
 #include <string.h>
 
 #include "miniz.h"
-#include "qoi.h"
 #include "target.h"
 #include "util.h"
 
@@ -84,27 +83,30 @@ void atlas_place(Atlas* a, Box* boxes, int nboxes, int page, int limit, int gutt
     }
 }
 
-static void copy_box(uint8_t* dst, int dw, int dh, const uint8_t* src, int sw, int sh, int sx, int sy, int w, int h, int dx, int dy, int gutter) {
-    for (int y = -gutter; y < h + gutter; y++) {
-        int ty = dy + y;
-        if (ty < 0 || ty >= dh) continue;
-        int fy = sy + (y < 0 ? 0 : y >= h ? h - 1 : y);
+static void copy_box(uint8_t* dst, int dw, int dh, int top, const uint8_t* src, int sw, int sh, const Piece* p, int gutter) {
+    int x0 = -gutter > -p->dx ? -gutter : -p->dx, x1 = p->w + gutter < dw - p->dx ? p->w + gutter : dw - p->dx;
+    int y0 = -gutter > top - p->dy ? -gutter : top - p->dy, y1 = p->h + gutter < top + dh - p->dy ? p->h + gutter : top + dh - p->dy;
+    for (int y = y0; y < y1; y++) {
+        int fy = p->y + (y < 0 ? 0 : y >= p->h ? p->h - 1 : y);
         if (fy < 0) fy = 0;
         if (fy >= sh) fy = sh - 1;
-        for (int x = -gutter; x < w + gutter; x++) {
-            int tx = dx + x;
-            if (tx < 0 || tx >= dw) continue;
-            int fx = sx + (x < 0 ? 0 : x >= w ? w - 1 : x);
+        const uint8_t* from = src + (size_t)fy * sw * 4;
+        uint8_t* to = dst + ((size_t)(p->dy + y - top) * dw + p->dx) * 4;
+        for (int x = x0; x < x1; x++) {
+            if (!x && p->x >= 0 && p->x + p->w <= sw && p->w < x1) {
+                memcpy(to, from + (size_t)p->x * 4, (size_t)p->w * 4);
+                x = p->w;
+            }
+            int fx = p->x + (x < 0 ? 0 : x >= p->w ? p->w - 1 : x);
             if (fx < 0) fx = 0;
             if (fx >= sw) fx = sw - 1;
-            memcpy(dst + ((size_t)ty * dw + tx) * 4, src + ((size_t)fy * sw + fx) * 4, 4);
+            memcpy(to + (ptrdiff_t)x * 4, from + (size_t)fx * 4, 4);
         }
     }
 }
 
-static uint8_t* halve(const uint8_t* px, int w, int h) {
+static void halve(const uint8_t* px, int w, int h, uint8_t* out) {
     int ow = w / 2, oh = h / 2;
-    uint8_t* out = xcalloc((size_t)ow * oh, 4);
     for (int y = 0; y < oh; y++) {
         for (int x = 0; x < ow; x++) {
             int sum[4] = {0, 0, 0, 0};
@@ -117,6 +119,7 @@ static uint8_t* halve(const uint8_t* px, int w, int h) {
                 sum[3] += a;
             }
             uint8_t* o = out + ((size_t)y * ow + x) * 4;
+            memset(o, 0, 4);
             if (sum[3]) {
                 o[0] = (uint8_t)((sum[0] + sum[3] / 2) / sum[3]);
                 o[1] = (uint8_t)((sum[1] + sum[3] / 2) / sum[3]);
@@ -125,7 +128,6 @@ static uint8_t* halve(const uint8_t* px, int w, int h) {
             o[3] = (uint8_t)((sum[3] + 2) / 4);
         }
     }
-    return out;
 }
 
 static int overlap(int i, int num, int o, int den) {
@@ -224,27 +226,99 @@ static int find_color(const uint32_t* pal, int n, uint32_t c) {
     return -1;
 }
 
-static int try_palette(Sheet* s, const uint8_t* px, uint8_t** out) {
-    size_t n = (size_t)s->w * s->h;
+#define BAND 8
+
+typedef struct {
+    const uint8_t* src;
+    int pw, ph;
+    Piece* boxes;
+    int nboxes;
+    int lw;
+    int gutter;
+    uint8_t* wide;
+} Painter;
+
+static int atlas_gutter(const Atlas* a) { return a->scale < 1 ? (a->den > 2 ? a->den : 2) : 1; }
+
+static void add_box(Painter* p, int* cap, const Region* rg, const Piece* piece) {
+    if (p->nboxes == *cap) {
+        *cap = *cap ? *cap * 2 : 64;
+        p->boxes = xrealloc(p->boxes, sizeof(Piece) * (size_t)*cap);
+    }
+    Piece* b = &p->boxes[p->nboxes++];
+    *b = *piece;
+    b->x += rg->sx;
+    b->y += rg->sy;
+}
+
+static void painter_open(Painter* p, const Atlas* a, int si, const uint8_t* src, int pw, int ph) {
+    memset(p, 0, sizeof *p);
+    p->src = src;
+    p->pw = pw;
+    p->ph = ph;
+    p->lw = a->sheets[si].lw;
+    p->gutter = atlas_gutter(a);
+    int cap = 0;
+    for (int r = 0; r < a->nregions; r++) {
+        const Region* rg = &a->regions[r];
+        if (rg->page != a->sheets[si].page) continue;
+        if (rg->split < 0) {
+            Piece whole = {0, 0, rg->w, rg->h, rg->sheet, rg->dx, rg->dy};
+            if (rg->sheet == si) add_box(p, &cap, rg, &whole);
+            continue;
+        }
+        for (int k = 0; k < rg->npieces; k++) {
+            if (a->pieces[rg->first_piece + k].sheet == si) add_box(p, &cap, rg, &a->pieces[rg->first_piece + k]);
+        }
+    }
+}
+
+static void painter_close(Painter* p) {
+    free(p->boxes);
+    free(p->wide);
+}
+
+static void paint_full(const Painter* p, int top, int rows, uint8_t* out) {
+    memset(out, 0, (size_t)p->lw * (size_t)rows * 4);
+    for (int i = 0; i < p->nboxes; i++) {
+        const Piece* b = &p->boxes[i];
+        if (b->dy - p->gutter < top + rows && b->dy + b->h + p->gutter > top) copy_box(out, p->lw, rows, top, p->src, p->pw, p->ph, b, p->gutter);
+    }
+}
+
+static void paint(const Painter* p, int top, int rows, uint8_t* out) {
+    if (!p->wide) {
+        paint_full(p, top, rows, out);
+        return;
+    }
+    paint_full(p, top * 2, rows * 2, p->wide);
+    halve(p->wide, p->lw, rows * 2, out);
+}
+
+static int try_palette(Sheet* s, const Painter* p, uint8_t* band, uint8_t** out) {
     int count = 0;
-    uint8_t* idx = xmalloc(n);
+    uint8_t* idx = xmalloc((size_t)s->w * s->h);
     int last = -1;
     uint32_t last_c = 0;
-    for (size_t i = 0; i < n; i++) {
-        const uint8_t* p = px + i * 4;
-        uint32_t c = p[3] ? ((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24)) : 0;
-        int k = (last >= 0 && c == last_c) ? last : find_color(s->palette, count, c);
-        if (k < 0) {
-            if (count == 256) {
-                free(idx);
-                return 0;
+    for (int y = 0; y < s->h; y += BAND) {
+        int rows = s->h - y < BAND ? s->h - y : BAND;
+        paint(p, y, rows, band);
+        for (size_t i = 0; i < (size_t)s->w * (size_t)rows; i++) {
+            const uint8_t* q = band + i * 4;
+            uint32_t c = q[3] ? ((uint32_t)q[0] | ((uint32_t)q[1] << 8) | ((uint32_t)q[2] << 16) | ((uint32_t)q[3] << 24)) : 0;
+            int k = (last >= 0 && c == last_c) ? last : find_color(s->palette, count, c);
+            if (k < 0) {
+                if (count == 256) {
+                    free(idx);
+                    return 0;
+                }
+                s->palette[count] = c;
+                k = count++;
             }
-            s->palette[count] = c;
-            k = count++;
+            last = k;
+            last_c = c;
+            idx[(size_t)y * s->w + i] = (uint8_t)k;
         }
-        last = k;
-        last_c = c;
-        idx[i] = (uint8_t)k;
     }
     for (int i = count; i < 256; i++) s->palette[i] = 0;
     *out = idx;
@@ -426,75 +500,109 @@ static void encode_nds(Sheet* s, const uint8_t* px) {
     free(raw);
 }
 
-static void encode(Sheet* s, const uint8_t* px) {
-    if (g_target->layout == TEX_NDS) {
-        encode_nds(s, px);
-        return;
+static void squash(mz_stream* z, Buf* out, const uint8_t* p, size_t n, int flush) {
+    z->next_in = p;
+    z->avail_in = (unsigned)n;
+    int st = MZ_OK;
+    do {
+        buf_reserve(out, 1 << 15);
+        unsigned room = (unsigned)(out->cap - out->len);
+        z->next_out = out->data + out->len;
+        z->avail_out = room;
+        st = mz_deflate(z, flush);
+        out->len += room - z->avail_out;
+        if (st != MZ_OK && st != MZ_STREAM_END) fatal("texture compression failed");
+    } while (flush == MZ_FINISH ? st != MZ_STREAM_END : z->avail_in > 0);
+}
+
+static void pack_indexed(Sheet* s, const uint8_t* idx, mz_stream* z) {
+    s->format = 4;
+    s->has_palette = 1;
+    s->stride = round_up(s->w, 16);
+    s->rows = round_up(s->h, 8);
+    s->raw_len = (uint32_t)s->stride * (uint32_t)s->rows;
+    uint8_t* raw = xcalloc(s->raw_len, 1);
+    for (int r = 0; r < s->h; r++) {
+        for (int c = 0; c < s->w; c++) {
+            raw[((size_t)(r / 8) * (size_t)(s->stride / 16) + (size_t)(c / 16)) * 128 + (size_t)(r % 8) * 16 + (size_t)(c % 16)] = idx[(size_t)r * s->w + c];
+        }
     }
-    uint8_t* idx = NULL;
-    size_t raw_len;
-    uint8_t* raw;
-    if (g_target->palette && try_palette(s, px, &idx)) {
-        s->format = 4;
-        s->has_palette = 1;
-        s->stride = round_up(s->w, 16);
-        s->rows = round_up(s->h, 8);
-        raw_len = (size_t)s->stride * s->rows;
-        raw = xcalloc(raw_len, 1);
-        for (int r = 0; r < s->h; r++) {
-            for (int c = 0; c < s->w; c++) {
-                raw[((size_t)(r / 8) * (size_t)(s->stride / 16) + (size_t)(c / 16)) * 128 + (size_t)(r % 8) * 16 + (size_t)(c % 16)] = idx[(size_t)r * s->w + c];
-            }
-        }
-        free(idx);
-    } else {
-        s->format = 0;
-        switch (g_target->layout) {
-            case TEX_PSP:
-                s->stride = round_up(s->w, 4);
-                s->rows = round_up(s->h, 8);
-                break;
-            case TEX_PICA:
-                s->stride = pow2_at_least(s->w, 8);
-                s->rows = pow2_at_least(s->h, 8);
-                break;
-            case TEX_GX:
-                s->stride = round_up(s->w, 4);
-                s->rows = round_up(s->h, 4);
-                break;
-            default:
-                s->stride = s->w;
-                s->rows = s->h;
-                break;
-        }
-        raw_len = (size_t)s->stride * s->rows * 4;
-        raw = xcalloc(raw_len, 1);
-        for (int r = 0; r < s->rows; r++) {
-            int sy = r < s->h ? r : s->h - 1;
+    squash(z, &s->data, raw, s->raw_len, MZ_FINISH);
+    free(raw);
+}
+
+static void pack_texels(Sheet* s, const Painter* p, uint8_t* band, mz_stream* z) {
+    s->format = 0;
+    switch (g_target->layout) {
+        case TEX_PSP:
+            s->stride = round_up(s->w, 4);
+            s->rows = round_up(s->h, 8);
+            break;
+        case TEX_PICA:
+            s->stride = pow2_at_least(s->w, 8);
+            s->rows = pow2_at_least(s->h, 8);
+            break;
+        case TEX_GX:
+            s->stride = round_up(s->w, 4);
+            s->rows = round_up(s->h, 4);
+            break;
+        default:
+            s->stride = s->w;
+            s->rows = s->h;
+            break;
+    }
+    s->raw_len = (uint32_t)s->stride * (uint32_t)s->rows * 4;
+    uint8_t* raw = xmalloc((size_t)s->stride * BAND * 4);
+    for (int y = 0; y < s->rows; y += BAND) {
+        int rows = s->rows - y < BAND ? s->rows - y : BAND;
+        int top = g_target->layout == TEX_PICA ? s->rows - y - rows : y;
+        int first = top < s->h ? top : s->h - 1, last = top + rows < s->h ? top + rows : s->h;
+        paint(p, first, last - first, band);
+        for (int r = 0; r < rows; r++) {
+            int sy = (top + r < s->h ? top + r : s->h - 1) - first;
             for (int c = 0; c < s->stride; c++) {
                 int sx = c < s->w ? c : s->w - 1;
-                put_texel(raw, s->stride, s->rows, c, r, px + ((size_t)sy * s->w + sx) * 4);
+                put_texel(raw, s->stride, rows, c, r, band + ((size_t)sy * s->w + sx) * 4);
             }
         }
+        squash(z, &s->data, raw, (size_t)s->stride * (size_t)rows * 4, y + rows < s->rows ? MZ_NO_FLUSH : MZ_FINISH);
     }
-    mz_ulong cap = mz_compressBound((mz_ulong)raw_len);
-    buf_reserve(&s->data, cap);
-    mz_ulong clen = cap;
-    if (mz_compress2(s->data.data, &clen, raw, (mz_ulong)raw_len, 6) != MZ_OK) fatal("texture compression failed");
-    s->data.len = clen;
-    s->raw_len = (uint32_t)raw_len;
     free(raw);
+}
+
+static void encode(Sheet* s, Painter* p, int den) {
+    int half = s->num == 1 && den == 2;
+    if (s->num < den && !half) fatal("textures can't be scaled by %d/%d for this console", s->num, den);
+    s->w = half ? s->lw / 2 : s->lw;
+    s->h = half ? s->lh / 2 : s->lh;
+    if (half) p->wide = xmalloc((size_t)s->lw * BAND * 2 * 4);
+    uint8_t* band = xmalloc((size_t)s->w * BAND * 4);
+    uint8_t* idx = NULL;
+    int indexed = g_target->palette && try_palette(s, p, band, &idx);
+    mz_stream z;
+    memset(&z, 0, sizeof z);
+    if (mz_deflateInit(&z, 6) != MZ_OK) fatal("out of memory while compressing textures");
+    if (indexed) pack_indexed(s, idx, &z);
+    else pack_texels(s, p, band, &z);
+    mz_deflateEnd(&z);
+    free(idx);
+    free(band);
 }
 
 typedef struct {
     const Win* w;
     Atlas* a;
+    SheetSink sink;
+    void* ctx;
+    Mutex* lock;
+    uint8_t* ready;
+    int next;
 } Job;
 
 static uint32_t font_glyphs(const Win* w, uint32_t p) {
     for (uint32_t q = p + 40; q <= p + 56; q += 4) {
         uint32_t n = win_u32(w, q);
-        if (!n || n > 0xFFFF || q + 4 + (uint64_t)n * 4 > w->data.len) continue;
+        if (!n || n > 0xFFFF || q + 4 + (uint64_t)n * 4 > w->size) continue;
         uint32_t at = q + 4 + n * 4;
         int ok = 1;
         for (uint32_t i = 0; i < n && ok; i++) {
@@ -694,7 +802,7 @@ static void mark_fine_fonts(const Win* w, Atlas* a) {
             if (wi->page != page) {
                 free(src);
                 page = wi->page;
-                src = gm_texture_decode(w->data.data + w->pages[page].data_at, w->pages[page].size, &pw, &ph);
+                src = win_texture(w, page, &pw, &ph);
                 if (!src) fatal("can't decode texture page %d", page);
             }
             if (font_is_fine(w, fonts[i], wi, src, pw, ph)) a->regions[a->item_region[t]].fine = 1;
@@ -729,10 +837,11 @@ static void mark_fine_sprites(Atlas* a) {
 
 static uint8_t* resample(const Atlas* a, Sheet* s, uint8_t* px) {
     if (s->num == 1 && a->den == 2) {
-        uint8_t* half = halve(px, s->lw, s->lh);
-        free(px);
         s->w = s->lw / 2;
         s->h = s->lh / 2;
+        uint8_t* half = xmalloc((size_t)s->w * s->h * 4);
+        halve(px, s->lw, s->lh, half);
+        free(px);
         return half;
     }
     if (s->num < a->den) {
@@ -754,23 +863,20 @@ static void blit_job(void* ctx, int page) {
     int used = 0;
     for (int r = 0; r < a->nregions && !used; r++) used = a->regions[r].clustered && a->regions[r].page == page;
     if (!used) return;
-    const WinPage* pg = &w->pages[page];
     int pw, ph;
-    uint8_t* src = gm_texture_decode(w->data.data + pg->data_at, pg->size, &pw, &ph);
+    uint8_t* src = win_texture(w, page, &pw, &ph);
     if (!src) fatal("can't decode texture page %d", page);
-    int gutter = a->scale < 1 ? (a->den > 2 ? a->den : 2) : 1;
+    int gutter = atlas_gutter(a);
     for (int r = 0; r < a->nregions; r++) {
         Region* rg = &a->regions[r];
         if (!rg->clustered || rg->page != page) continue;
-        if (rg->split < 0) {
-            Sheet* s = &a->sheets[rg->sheet];
-            copy_box(s->work, s->lw, s->lh, src, pw, ph, rg->sx, rg->sy, rg->w, rg->h, rg->dx, rg->dy, gutter);
-            continue;
-        }
-        for (int k = 0; k < rg->npieces; k++) {
-            Piece* p = &a->pieces[rg->first_piece + k];
-            Sheet* s = &a->sheets[p->sheet];
-            copy_box(s->work, s->lw, s->lh, src, pw, ph, rg->sx + p->x, rg->sy + p->y, p->w, p->h, p->dx, p->dy, gutter);
+        Piece whole = {0, 0, rg->w, rg->h, rg->sheet, rg->dx, rg->dy};
+        for (int k = 0; k < (rg->split < 0 ? 1 : rg->npieces); k++) {
+            Piece p = rg->split < 0 ? whole : a->pieces[rg->first_piece + k];
+            Sheet* s = &a->sheets[p.sheet];
+            p.x += rg->sx;
+            p.y += rg->sy;
+            copy_box(s->work, s->lw, s->lh, 0, src, pw, ph, &p, gutter);
         }
     }
     free(src);
@@ -782,48 +888,57 @@ static void encode_job(void* ctx, int si) {
     if (!s->work) return;
     uint8_t* px = resample(j->a, s, s->work);
     s->work = NULL;
-    encode(s, px);
+    encode_nds(s, px);
     free(px);
+}
+
+static void encode_page(const Win* w, Atlas* a, int page) {
+    int first = 0;
+    while (first < a->nsheets && a->sheets[first].page != page) first++;
+    if (first == a->nsheets) return;
+    int pw, ph;
+    uint8_t* src = win_texture(w, page, &pw, &ph);
+    if (!src) fatal("can't decode texture page %d", page);
+    for (int si = first; si < a->nsheets && a->sheets[si].page == page; si++) {
+        Sheet* s = &a->sheets[si];
+        Painter p;
+        painter_open(&p, a, si, src, pw, ph);
+        if (g_target->layout == TEX_NDS) {
+            uint8_t* px = xmalloc((size_t)s->lw * s->lh * 4);
+            paint_full(&p, 0, s->lh, px);
+            px = resample(a, s, px);
+            if (s->num < a->den) refit_glyphs(w, a, si, px, src, pw, ph);
+            encode_nds(s, px);
+            free(px);
+        } else {
+            encode(s, &p, a->den);
+        }
+        painter_close(&p);
+    }
+    free(src);
 }
 
 static void page_job(void* ctx, int page) {
     Job* j = ctx;
-    const Win* w = j->w;
-    Atlas* a = j->a;
-    int first = -1;
-    for (int i = 0; i < a->nsheets; i++) {
-        if (a->sheets[i].page == page) {
-            first = i;
-            break;
+    encode_page(j->w, j->a, page);
+    if (!j->sink) return;
+    mutex_lock(j->lock);
+    j->ready[page] = 1;
+    for (; j->next < j->w->npages && j->ready[j->next]; j->next++) {
+        for (int i = 0; i < j->a->nsheets; i++) {
+            if (j->a->sheets[i].page != j->next) continue;
+            j->sink(j->ctx, i, &j->a->sheets[i]);
+            buf_free(&j->a->sheets[i].data);
         }
     }
-    if (first < 0) return;
-    const WinPage* pg = &w->pages[page];
-    int pw, ph;
-    uint8_t* src = gm_texture_decode(w->data.data + pg->data_at, pg->size, &pw, &ph);
-    if (!src) fatal("can't decode texture page %d", page);
-    int gutter = a->scale < 1 ? (a->den > 2 ? a->den : 2) : 1;
-    for (int si = first; si < a->nsheets && a->sheets[si].page == page; si++) {
-        Sheet* s = &a->sheets[si];
-        uint8_t* px = xcalloc((size_t)s->lw * s->lh, 4);
-        for (int r = 0; r < a->nregions; r++) {
-            Region* rg = &a->regions[r];
-            if (rg->page != page) continue;
-            if (rg->split < 0) {
-                if (rg->sheet == si) copy_box(px, s->lw, s->lh, src, pw, ph, rg->sx, rg->sy, rg->w, rg->h, rg->dx, rg->dy, gutter);
-                continue;
-            }
-            for (int k = 0; k < rg->npieces; k++) {
-                Piece* p = &a->pieces[rg->first_piece + k];
-                if (p->sheet == si) copy_box(px, s->lw, s->lh, src, pw, ph, rg->sx + p->x, rg->sy + p->y, p->w, p->h, p->dx, p->dy, gutter);
-            }
-        }
-        px = resample(a, s, px);
-        if (g_target->layout == TEX_NDS && s->num < a->den) refit_glyphs(w, a, si, px, src, pw, ph);
-        encode(s, px);
-        free(px);
-    }
-    free(src);
+    mutex_unlock(j->lock);
+}
+
+void atlas_stream(const Win* w, Atlas* a, int jobs, SheetSink sink, void* ctx) {
+    Job j = {w, a, sink, ctx, mutex_new(), xcalloc((size_t)(w->npages ? w->npages : 1), 1), 0};
+    run_jobs(page_job, &j, w->npages, jobs);
+    free(j.ready);
+    mutex_free(j.lock);
 }
 
 int atlas_build(const Win* w, double scale, Atlas* a, int jobs, const Usage* usage) {
@@ -869,7 +984,7 @@ int atlas_build(const Win* w, double scale, Atlas* a, int jobs, const Usage* usa
         mark_font_regions(w, a);
         grouped = atlas_group(a, usage);
     }
-    int gutter = scale < 1 ? (a->den > 2 ? a->den : 2) : 1;
+    int gutter = atlas_gutter(a);
     int align = scale < 1 ? a->den : 1;
     for (int page = 0; page < w->npages; page++) {
         for (int fine = 0; fine < 2; fine++) {
@@ -907,7 +1022,8 @@ int atlas_build(const Win* w, double scale, Atlas* a, int jobs, const Usage* usa
             free(boxes);
         }
     }
-    Job j = {w, a};
+    if (g_target->layout != TEX_NDS) return 1;
+    Job j = {.w = w, .a = a};
     run_jobs(page_job, &j, w->npages, jobs);
     if (grouped) {
         for (int i = 0; i < a->nsheets; i++) {
@@ -921,13 +1037,12 @@ int atlas_build(const Win* w, double scale, Atlas* a, int jobs, const Usage* usa
     return 1;
 }
 
-void sheet_encode(Sheet* s, const uint8_t* px) { encode(s, px); }
+void sheet_encode(Sheet* s, const uint8_t* px) { encode_nds(s, px); }
 
 int atlas_opaque_bounds(const Win* w, int page, int sx, int sy, int sw, int sh, int* bx, int* by, int* bw, int* bh) {
     if (page < 0 || page >= w->npages) return 0;
-    const WinPage* pg = &w->pages[page];
     int pw, ph;
-    uint8_t* src = gm_texture_decode(w->data.data + pg->data_at, pg->size, &pw, &ph);
+    uint8_t* src = win_texture(w, page, &pw, &ph);
     if (!src) fatal("can't decode texture page %d", page);
     int x0 = sw, y0 = sh, x1 = -1, y1 = -1;
     for (int y = 0; y < sh && sy + y < ph; y++) {
@@ -951,9 +1066,8 @@ int atlas_opaque_bounds(const Win* w, int page, int sx, int sy, int sw, int sh, 
 
 int atlas_add_unscaled(const Win* w, Atlas* a, int page, int sx, int sy, int sw, int sh) {
     if (page < 0 || page >= w->npages || sw <= 0 || sh <= 0 || sw > g_target->max_tex || sh > g_target->max_tex) return -1;
-    const WinPage* pg = &w->pages[page];
     int pw, ph;
-    uint8_t* src = gm_texture_decode(w->data.data + pg->data_at, pg->size, &pw, &ph);
+    uint8_t* src = win_texture(w, page, &pw, &ph);
     if (!src) fatal("can't decode texture page %d", page);
     a->sheets = xrealloc(a->sheets, sizeof(Sheet) * (size_t)(a->nsheets + 1));
     Sheet* s = &a->sheets[a->nsheets];
@@ -962,8 +1076,9 @@ int atlas_add_unscaled(const Win* w, Atlas* a, int page, int sx, int sy, int sw,
     s->lw = s->w = pow2_at_least(sw, 16);
     s->lh = s->h = pow2_at_least(sh, 16);
     uint8_t* px = xcalloc((size_t)s->w * s->h, 4);
-    copy_box(px, s->w, s->h, src, pw, ph, sx, sy, sw, sh, 0, 0, 0);
-    encode(s, px);
+    Piece p = {sx, sy, sw, sh, a->nsheets, 0, 0};
+    copy_box(px, s->w, s->h, 0, src, pw, ph, &p, 0);
+    encode_nds(s, px);
     free(px);
     free(src);
     return a->nsheets++;

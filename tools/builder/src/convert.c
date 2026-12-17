@@ -2,7 +2,6 @@
 #include "plnk.h"
 #include "ptxt.h"
 #include "image.h"
-#include "qoi.h"
 #include "sprite.h"
 #include "convert.h"
 
@@ -14,76 +13,141 @@
 #include "util.h"
 #include "win.h"
 
-static void put32(Buf* b, size_t at, uint32_t v) {
-    b->data[at] = (uint8_t)v;
-    b->data[at + 1] = (uint8_t)(v >> 8);
-    b->data[at + 2] = (uint8_t)(v >> 16);
-    b->data[at + 3] = (uint8_t)(v >> 24);
+#define COPY_STEP (1u << 16)
+#define SHEET_ENTRY 48
+#define ITEM_LEN 22
+
+static void set32(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
 }
 
-static void align4(Buf* b) {
-    while (b->len & 3) buf_u8(b, 0);
+static void set16(uint8_t* p, uint16_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
 }
 
-static void patch_items(Win* w, const Atlas* a) {
+static void put32(Pak* p, uint32_t v) {
+    uint8_t b[4];
+    set32(b, v);
+    pak_write(p, b, 4);
+}
+
+static uint32_t tell(const Pak* p) { return (uint32_t)pak_entry_len(p); }
+
+static void align4(Pak* p) {
+    static const uint8_t zero[4];
+    pak_write(p, zero, (4 - tell(p) % 4) % 4);
+}
+
+static uint32_t begin_chunk(Pak* p, const char* name) {
+    pak_write(p, name, 4);
+    put32(p, 0);
+    return tell(p);
+}
+
+static void end_chunk(Pak* p, uint32_t body) {
+    uint8_t len[4];
+    set32(len, tell(p) - body);
+    pak_patch(p, body - 4, len, 4);
+}
+
+static void write_chunk(Pak* p, const char* name, const Buf* b) {
+    pak_write(p, name, 4);
+    put32(p, (uint32_t)b->len);
+    pak_write(p, b->data, b->len);
+}
+
+static void copy_range(Pak* p, const Win* w, uint32_t at, uint32_t len) {
+    uint8_t* step = xmalloc(COPY_STEP);
+    while (len) {
+        uint32_t n = len < COPY_STEP ? len : COPY_STEP;
+        if (!win_read(w, at, step, n)) fatal("can't read the game data at %u", at);
+        pak_write(p, step, n);
+        at += n;
+        len -= n;
+    }
+    free(step);
+}
+
+static void patch_items(const Win* w, const Atlas* a, const WinChunk* c, uint8_t* items) {
     for (int i = 0; i < w->nitems; i++) {
         int r = a->item_region[i];
         if (r < 0) continue;
         const Region* rg = &a->regions[r];
         uint32_t at = w->items[i].at;
+        if (at < c->at || (uint64_t)at + ITEM_LEN > (uint64_t)c->at + c->len) fatal("texture item %d lies outside its chunk", i);
+        uint8_t* item = items + (at - c->at);
         if (rg->split >= 0) {
-            win_put_u16(w, at + 20, (uint16_t)(int16_t)(-(rg->split + 1)));
+            set16(item + 20, (uint16_t)(int16_t)(-(rg->split + 1)));
             continue;
         }
-        win_put_u16(w, at, (uint16_t)rg->dx);
-        win_put_u16(w, at + 2, (uint16_t)rg->dy);
-        win_put_u16(w, at + 20, (uint16_t)rg->sheet);
+        set16(item, (uint16_t)rg->dx);
+        set16(item + 2, (uint16_t)rg->dy);
+        set16(item + 20, (uint16_t)rg->sheet);
     }
 }
 
-static void write_pages(Buf* out, const Atlas* a) {
-    buf_put(out, "PTEX", 4);
-    size_t len_at = out->len;
-    buf_u32(out, 0);
-    size_t body = out->len;
-    buf_u32(out, (uint32_t)a->nsheets);
-    size_t table = out->len;
-    buf_zero(out, (size_t)a->nsheets * 48);
-    for (int i = 0; i < a->nsheets; i++) {
-        const Sheet* s = &a->sheets[i];
-        size_t e = table + (size_t)i * 48;
-        uint32_t pal_at = 0;
-        if (s->has_palette) {
-            align4(out);
-            pal_at = (uint32_t)out->len;
-            for (int k = 0; k < 256; k++) buf_u32(out, s->palette[k]);
-        }
-        align4(out);
-        uint32_t data_at = (uint32_t)out->len;
-        buf_put(out, s->data.data, s->data.len);
-        put32(out, e, (uint32_t)s->lw);
-        put32(out, e + 4, (uint32_t)s->lh);
-        put32(out, e + 8, (uint32_t)s->w);
-        put32(out, e + 12, (uint32_t)s->h);
-        put32(out, e + 16, (uint32_t)s->format);
-        put32(out, e + 20, (uint32_t)s->stride);
-        put32(out, e + 24, (uint32_t)s->rows);
-        put32(out, e + 28, data_at);
-        put32(out, e + 32, (uint32_t)s->data.len);
-        put32(out, e + 36, s->raw_len);
-        put32(out, e + 40, pal_at);
-        put32(out, e + 44, 0);
+static void write_head(Pak* p, const Win* w, const Atlas* a, uint32_t len) {
+    const WinChunk* c = win_chunk(w, "TPAG");
+    if (!c) {
+        copy_range(p, w, 0, len);
+        return;
     }
-    align4(out);
-    put32(out, len_at, (uint32_t)(out->len - body));
+    uint8_t* items = xmalloc(c->len);
+    if (!win_read(w, c->at, items, c->len)) fatal("can't read the texture items");
+    patch_items(w, a, c, items);
+    copy_range(p, w, 0, c->at);
+    pak_write(p, items, c->len);
+    copy_range(p, w, c->at + c->len, len - c->at - c->len);
+    free(items);
 }
 
-static void write_splits(Buf* out, const Atlas* a) {
-    buf_put(out, "PSPL", 4);
-    size_t len_at = out->len;
-    buf_u32(out, 0);
-    size_t body = out->len;
-    buf_u32(out, (uint32_t)a->nsplits);
+typedef struct {
+    Pak* pak;
+    uint8_t* table;
+} PageWriter;
+
+static void write_sheet(void* ctx, int index, const Sheet* s) {
+    PageWriter* pw = ctx;
+    Pak* p = pw->pak;
+    uint32_t pal_at = 0;
+    align4(p);
+    if (s->has_palette) {
+        pal_at = tell(p);
+        for (int k = 0; k < 256; k++) put32(p, s->palette[k]);
+    }
+    const uint32_t entry[SHEET_ENTRY / 4] = {
+        (uint32_t)s->lw, (uint32_t)s->lh, (uint32_t)s->w, (uint32_t)s->h, (uint32_t)s->format, (uint32_t)s->stride,
+        (uint32_t)s->rows, tell(p), (uint32_t)s->data.len, s->raw_len, pal_at, 0,
+    };
+    pak_write(p, s->data.data, s->data.len);
+    for (int k = 0; k < SHEET_ENTRY / 4; k++) set32(pw->table + (size_t)index * SHEET_ENTRY + (size_t)k * 4, entry[k]);
+}
+
+static void write_pages(Pak* p, const Win* w, Atlas* a, int jobs) {
+    uint32_t body = begin_chunk(p, "PTEX");
+    put32(p, (uint32_t)a->nsheets);
+    size_t table_len = (size_t)a->nsheets * SHEET_ENTRY;
+    uint32_t table_at = tell(p);
+    PageWriter pw = {p, xcalloc(table_len, 1)};
+    pak_write(p, pw.table, table_len);
+    if (g_target->id == TARGET_NDS) {
+        for (int i = 0; i < a->nsheets; i++) write_sheet(&pw, i, &a->sheets[i]);
+    } else {
+        atlas_stream(w, a, jobs, write_sheet, &pw);
+    }
+    align4(p);
+    pak_patch(p, table_at, pw.table, table_len);
+    free(pw.table);
+    end_chunk(p, body);
+}
+
+static void write_splits(Pak* p, const Atlas* a) {
+    Buf out = {0};
+    buf_u32(&out, (uint32_t)a->nsplits);
     for (int s = 0; s < a->nsplits; s++) {
         const Region* rg = NULL;
         for (int r = 0; r < a->nregions; r++) {
@@ -92,77 +156,72 @@ static void write_splits(Buf* out, const Atlas* a) {
                 break;
             }
         }
-        buf_u32(out, rg ? (uint32_t)rg->npieces : 0);
+        buf_u32(&out, rg ? (uint32_t)rg->npieces : 0);
         for (int k = 0; rg && k < rg->npieces; k++) {
-            const Piece* p = &a->pieces[rg->first_piece + k];
-            buf_u16(out, (uint16_t)p->x);
-            buf_u16(out, (uint16_t)p->y);
-            buf_u16(out, (uint16_t)p->w);
-            buf_u16(out, (uint16_t)p->h);
-            buf_u16(out, (uint16_t)p->dx);
-            buf_u16(out, (uint16_t)p->dy);
-            buf_u16(out, (uint16_t)p->sheet);
-            buf_u16(out, 0);
+            const Piece* q = &a->pieces[rg->first_piece + k];
+            buf_u16(&out, (uint16_t)q->x);
+            buf_u16(&out, (uint16_t)q->y);
+            buf_u16(&out, (uint16_t)q->w);
+            buf_u16(&out, (uint16_t)q->h);
+            buf_u16(&out, (uint16_t)q->dx);
+            buf_u16(&out, (uint16_t)q->dy);
+            buf_u16(&out, (uint16_t)q->sheet);
+            buf_u16(&out, 0);
         }
     }
-    put32(out, len_at, (uint32_t)(out->len - body));
+    write_chunk(p, "PSPL", &out);
+    buf_free(&out);
 }
 
-static void write_audio(Buf* out, const Win* w, const WinChunk* c) {
+static void write_audio(Pak* p, const Win* w, const WinChunk* c) {
     uint32_t n;
     uint32_t* ptrs = win_list(w, c->at, &n);
-    buf_put(out, "AUDO", 4);
-    size_t len_at = out->len;
-    buf_u32(out, 0);
-    size_t body = out->len;
-    buf_u32(out, n);
-    size_t table = out->len;
-    buf_zero(out, (size_t)n * 4);
+    uint32_t body = begin_chunk(p, "AUDO");
+    put32(p, n);
+    uint8_t* table = xcalloc(n ? n : 1, 4);
+    uint32_t table_at = tell(p);
+    pak_write(p, table, (size_t)n * 4);
     for (uint32_t i = 0; i < n; i++) {
-        align4(out);
+        align4(p);
         uint32_t len = win_u32(w, ptrs[i]);
-        put32(out, table + i * 4, (uint32_t)out->len);
+        set32(table + (size_t)i * 4, tell(p));
         if (g_target->id == TARGET_NDS && len) {
             Buf wav = {0};
             if (!audio_to_nds(w->data.data + ptrs[i] + 4, len, NDS_RAM_SECONDS, &wav)) fatal("can't decode embedded sound %u", i);
-            buf_u32(out, (uint32_t)wav.len);
-            buf_put(out, wav.data, wav.len);
+            put32(p, (uint32_t)wav.len);
+            pak_write(p, wav.data, wav.len);
             buf_free(&wav);
             continue;
         }
-        buf_put(out, w->data.data + ptrs[i], (size_t)len + 4);
+        copy_range(p, w, ptrs[i], len + 4);
     }
-    align4(out);
-    put32(out, len_at, (uint32_t)(out->len - body));
+    align4(p);
+    pak_patch(p, table_at, table, (size_t)n * 4);
+    end_chunk(p, body);
+    free(table);
     free(ptrs);
 }
 
-static void write_plnk(Buf* out, const Win* w, const char* path) {
+static void write_plnk(Pak* p, const Win* w, const char* path) {
     Buf plnk = {0};
     if (!plnk_build(w, &plnk)) {
         log_msg("%s: bytecode %d can't be linked ahead of time, so the DS links it while loading", path, w->bytecode);
         return;
     }
-    size_t data_at = out->len + 8;
+    size_t data_at = (size_t)tell(p) + 8;
     if (data_at % PLNK_PAGE) {
-        size_t pad = (PLNK_PAGE - (data_at + 8) % PLNK_PAGE) % PLNK_PAGE;
-        buf_put(out, "PADD", 4);
-        buf_u32(out, (uint32_t)pad);
-        buf_zero(out, pad);
+        Buf pad = {0};
+        buf_zero(&pad, (PLNK_PAGE - (data_at + 8) % PLNK_PAGE) % PLNK_PAGE);
+        write_chunk(p, "PADD", &pad);
+        buf_free(&pad);
     }
-    buf_put(out, "PLNK", 4);
-    buf_u32(out, (uint32_t)plnk.len);
-    buf_put(out, plnk.data, plnk.len);
+    write_chunk(p, "PLNK", &plnk);
     buf_free(&plnk);
 }
 
-static void write_ptxt(Buf* out, const Win* w, const char* path) {
+static void write_ptxt(Pak* p, const Win* w, const char* path) {
     Buf tables = {0};
-    if (ptxt_build(w, path, &tables)) {
-        buf_put(out, "PTXT", 4);
-        buf_u32(out, (uint32_t)tables.len);
-        buf_put(out, tables.data, tables.len);
-    }
+    if (ptxt_build(w, path, &tables)) write_chunk(p, "PTXT", &tables);
     buf_free(&tables);
 }
 
@@ -181,10 +240,8 @@ static int menu_fonts(const Win* w, Atlas* a, MenuFont* out, int cap) {
     int count = 0;
     for (uint32_t i = 0; i < n && count < cap; i++) {
         uint32_t np = win_u32(w, fonts[i]);
-        if (np < 4 || np >= w->data.len) continue;
-        uint32_t len = win_u32(w, np - 4);
         int wanted = 0;
-        for (size_t k = 0; k < sizeof NAMES / sizeof NAMES[0]; k++) wanted |= len == strlen(NAMES[k]) && !memcmp(w->data.data + np, NAMES[k], len);
+        for (size_t k = 0; k < sizeof NAMES / sizeof NAMES[0]; k++) wanted |= win_text_is(w, np, NAMES[k]);
         if (!wanted) continue;
         uint32_t item = win_u32(w, fonts[i] + 28);
         for (int t = 0; t < w->nitems; t++) {
@@ -230,30 +287,32 @@ static int menu_logos(const Win* w, Atlas* a, MenuLogo* out, int cap) {
     return count;
 }
 
-static void write_menu_sprites(Buf* out, const MenuLogo* f, int n) {
-    buf_put(out, "PSPR", 4);
-    buf_u32(out, 4 + (uint32_t)n * 16);
-    buf_u32(out, (uint32_t)n);
+static void write_menu_sprites(Pak* p, const MenuLogo* f, int n) {
+    Buf out = {0};
+    buf_u32(&out, (uint32_t)n);
     for (int i = 0; i < n; i++) {
-        buf_u32(out, f[i].sprite);
-        buf_u32(out, (uint32_t)f[i].sheet);
-        buf_u16(out, (uint16_t)f[i].x);
-        buf_u16(out, (uint16_t)f[i].y);
-        buf_u16(out, (uint16_t)f[i].w);
-        buf_u16(out, (uint16_t)f[i].h);
+        buf_u32(&out, f[i].sprite);
+        buf_u32(&out, (uint32_t)f[i].sheet);
+        buf_u16(&out, (uint16_t)f[i].x);
+        buf_u16(&out, (uint16_t)f[i].y);
+        buf_u16(&out, (uint16_t)f[i].w);
+        buf_u16(&out, (uint16_t)f[i].h);
     }
+    write_chunk(p, "PSPR", &out);
+    buf_free(&out);
 }
 
-static void write_menu_fonts(Buf* out, const MenuFont* f, int n) {
-    buf_put(out, "PFNT", 4);
-    buf_u32(out, 4 + (uint32_t)n * 12);
-    buf_u32(out, (uint32_t)n);
+static void write_menu_fonts(Pak* p, const MenuFont* f, int n) {
+    Buf out = {0};
+    buf_u32(&out, (uint32_t)n);
     for (int i = 0; i < n; i++) {
-        buf_u32(out, f[i].font);
-        buf_u32(out, (uint32_t)f[i].sheet);
-        buf_u16(out, (uint16_t)f[i].x);
-        buf_u16(out, (uint16_t)f[i].y);
+        buf_u32(&out, f[i].font);
+        buf_u32(&out, (uint32_t)f[i].sheet);
+        buf_u16(&out, (uint16_t)f[i].x);
+        buf_u16(&out, (uint16_t)f[i].y);
     }
+    write_chunk(p, "PFNT", &out);
+    buf_free(&out);
 }
 
 #define LOGO_MAX_W 230
@@ -282,9 +341,8 @@ static void menu_logo(const Win* w, Buf* out) {
             if (w->items[t].at == item) it = &w->items[t];
         }
         if (!it || it->page < 0 || it->page >= w->npages) continue;
-        const WinPage* pg = &w->pages[it->page];
         int pw, ph;
-        uint8_t* page = gm_texture_decode(w->data.data + pg->data_at, pg->size, &pw, &ph);
+        uint8_t* page = win_texture(w, it->page, &pw, &ph);
         if (!page) fatal("can't decode texture page %d", it->page);
         int iw = (int)it->sw, ih = (int)it->sh;
         uint8_t* full = xcalloc((size_t)iw * ih, 4);
@@ -356,12 +414,16 @@ static void menu_logo(const Win* w, Buf* out) {
     }
 }
 
-int convert_win(const char* path, const char* prefix, Buf* out, Buf* menu_logo_out, int jobs) {
+int convert_win(const char* path, const char* prefix, Pak* pak, Buf* menu_logo_out, int jobs) {
     Win w;
-    if (!win_load(path, &w)) return 0;
+    int nds = g_target->id == TARGET_NDS;
+    if (!(nds ? win_load(path, &w) : win_open(path, &w))) {
+        win_free(&w);
+        return 0;
+    }
     const WinChunk* txtr = win_chunk(&w, "TXTR");
     const WinChunk* audo = win_chunk(&w, "AUDO");
-    uint32_t tail = (uint32_t)w.data.len;
+    uint32_t tail = w.size;
     if (txtr && txtr->at - 8 < tail) tail = txtr->at - 8;
     if (audo && audo->at - 8 < tail) tail = audo->at - 8;
     for (int i = 0; i < w.nchunks; i++) {
@@ -373,26 +435,32 @@ int convert_win(const char* path, const char* prefix, Buf* out, Buf* menu_logo_o
     if (scale < g_target->min_scale) scale = g_target->min_scale;
     Atlas a;
     Usage usage;
-    int profiled = g_target->id == TARGET_NDS && usage_for(prefix, w.nitems, &usage);
+    int profiled = nds && usage_for(prefix, w.nitems, &usage);
     atlas_build(&w, scale, &a, jobs, profiled ? &usage : NULL);
     if (profiled) usage_free(&usage);
-    patch_items(&w, &a);
     MenuFont fonts[2];
-    int nfonts = g_target->id == TARGET_NDS && scale < 1 ? menu_fonts(&w, &a, fonts, 2) : 0;
+    int nfonts = nds && scale < 1 ? menu_fonts(&w, &a, fonts, 2) : 0;
     MenuLogo logos[2];
-    int nlogos = g_target->id == TARGET_NDS && scale < 1 ? menu_logos(&w, &a, logos, 2) : 0;
-    buf_put(out, w.data.data, tail);
-    write_pages(out, &a);
-    write_splits(out, &a);
-    if (nfonts) write_menu_fonts(out, fonts, nfonts);
-    if (nlogos) write_menu_sprites(out, logos, nlogos);
-    if (audo) write_audio(out, &w, audo);
-    if (g_target->id == TARGET_NDS) {
-        write_plnk(out, &w, path);
-        write_ptxt(out, &w, path);
+    int nlogos = nds && scale < 1 ? menu_logos(&w, &a, logos, 2) : 0;
+    if (nds) pak_align(pak, PLNK_PAGE);
+    char* name = str_fmt("%s/game.win", prefix);
+    pak_begin(pak, name);
+    free(name);
+    write_head(pak, &w, &a, tail);
+    write_pages(pak, &w, &a, jobs);
+    write_splits(pak, &a);
+    if (nfonts) write_menu_fonts(pak, fonts, nfonts);
+    if (nlogos) write_menu_sprites(pak, logos, nlogos);
+    if (audo) write_audio(pak, &w, audo);
+    if (nds) {
+        write_plnk(pak, &w, path);
+        write_ptxt(pak, &w, path);
     }
-    put32(out, 4, (uint32_t)(out->len - 8));
-    if (menu_logo_out && g_target->id == TARGET_NDS) menu_logo(&w, menu_logo_out);
+    uint8_t total[4];
+    set32(total, tell(pak) - 8);
+    pak_patch(pak, 4, total, 4);
+    pak_end(pak);
+    if (menu_logo_out && nds) menu_logo(&w, menu_logo_out);
     log_msg("%s: %d pages into %d sheets, %d split, scale %.2f%s", path, w.npages, a.nsheets, a.nsplits, scale, a.grouped ? ", grouped by room" : "");
     atlas_free(&a);
     win_free(&w);

@@ -3,7 +3,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "qoi.h"
 #include "util.h"
 
 #define PIXEL 64
@@ -38,18 +37,13 @@ static void be64(Buf* b, uint64_t v) {
     be32(b, (uint32_t)v);
 }
 
-static int same_name(const Win* w, uint32_t at, const char* name) {
-    size_t n = strlen(name);
-    return at >= 4 && win_u32(w, at - 4) == n && (size_t)at + n <= w->data.len && !memcmp(w->data.data + at, name, n);
-}
-
 static uint32_t find_font(const Win* w, const char* name) {
     const WinChunk* c = win_chunk(w, "FONT");
     if (!c) return 0;
     uint32_t n = win_u32(w, c->at);
     for (uint32_t i = 0; i < n; i++) {
         uint32_t p = win_u32(w, c->at + 4 + i * 4);
-        if (p && same_name(w, win_u32(w, p), name)) return p;
+        if (p && win_text_is(w, win_u32(w, p), name)) return p;
     }
     return 0;
 }
@@ -57,7 +51,7 @@ static uint32_t find_font(const Win* w, const char* name) {
 static uint32_t glyph_table(const Win* w, uint32_t p) {
     for (uint32_t q = p + 40; q <= p + 56; q += 4) {
         uint32_t n = win_u32(w, q);
-        if (!n || n > 0xFFFF || (size_t)q + 4 + (size_t)n * 4 > w->data.len) continue;
+        if (!n || n > 0xFFFF || (uint64_t)q + 4 + (uint64_t)n * 4 > w->size) continue;
         uint32_t at = q + 4 + n * 4;
         int ok = 1;
         for (uint32_t i = 0; i < n && ok; i++) {
@@ -386,7 +380,7 @@ int font_truetype(const Win* w, const char* name, const char* family, Buf* out) 
     int page = (int16_t)win_u16(w, item + 20);
     if (page < 0 || page >= w->npages) return 0;
     int pw = 0, ph = 0;
-    uint8_t* pixels = gm_texture_decode(w->data.data + w->pages[page].data_at, w->pages[page].size, &pw, &ph);
+    uint8_t* pixels = win_texture(w, page, &pw, &ph);
     int n = 0;
     Glyph* g = pixels ? load_glyphs(w, p, &n) : NULL;
     if (!n) {

@@ -3,28 +3,88 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "texture.h"
 #include "util.h"
 
+#define BLOCK_BITS 14
+#define BLOCK_SIZE (1u << BLOCK_BITS)
+#define BLOCK_COUNT 32
+#define DECODE_ROOM (5u << 20)
+
+typedef struct {
+    uint32_t tag;
+    uint32_t len;
+    uint8_t bytes[BLOCK_SIZE];
+} Block;
+
+struct WinFile {
+    FILE* f;
+    Mutex* lock;
+    Block* blocks;
+};
+
+static const Block* block_at(WinFile* wf, uint32_t index) {
+    Block* b = &wf->blocks[index % BLOCK_COUNT];
+    if (b->tag != index + 1) {
+        b->tag = 0;
+        if (!file_seek(wf->f, (uint64_t)index << BLOCK_BITS)) return NULL;
+        b->len = (uint32_t)fread(b->bytes, 1, BLOCK_SIZE, wf->f);
+        if (!b->len) return NULL;
+        b->tag = index + 1;
+    }
+    return b;
+}
+
+static int read_blocks(WinFile* wf, uint32_t at, uint8_t* dst, uint32_t len) {
+    while (len) {
+        const Block* b = block_at(wf, at >> BLOCK_BITS);
+        uint32_t from = at & (BLOCK_SIZE - 1);
+        if (!b || from >= b->len) return 0;
+        uint32_t n = b->len - from < len ? b->len - from : len;
+        memcpy(dst, b->bytes + from, n);
+        dst += n;
+        at += n;
+        len -= n;
+    }
+    return 1;
+}
+
+int win_read(const Win* w, uint32_t at, void* dst, uint32_t len) {
+    if ((uint64_t)at + len > w->size) return 0;
+    if (!w->file) {
+        memcpy(dst, w->data.data + at, len);
+        return 1;
+    }
+    WinFile* wf = w->file;
+    mutex_lock(wf->lock);
+    int ok = len < BLOCK_SIZE ? read_blocks(wf, at, dst, len) : file_seek(wf->f, at) && fread(dst, 1, len, wf->f) == len;
+    mutex_unlock(wf->lock);
+    return ok;
+}
+
 uint32_t win_u32(const Win* w, uint32_t at) {
-    if ((size_t)at + 4 > w->data.len) return 0;
-    const uint8_t* p = w->data.data + at;
+    uint8_t p[4];
+    if (!win_read(w, at, p, 4)) return 0;
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
 uint16_t win_u16(const Win* w, uint32_t at) {
-    if ((size_t)at + 2 > w->data.len) return 0;
-    return (uint16_t)(w->data.data[at] | (w->data.data[at + 1] << 8));
+    uint8_t p[2];
+    if (!win_read(w, at, p, 2)) return 0;
+    return (uint16_t)(p[0] | (p[1] << 8));
 }
 
-void win_put_u16(Win* w, uint32_t at, uint16_t v) {
-    w->data.data[at] = (uint8_t)v;
-    w->data.data[at + 1] = (uint8_t)(v >> 8);
+int win_text_is(const Win* w, uint32_t at, const char* text) {
+    uint32_t n = (uint32_t)strlen(text);
+    char found[256];
+    if (at < 4 || n > sizeof found || win_u32(w, at - 4) != n || !win_read(w, at, found, n)) return 0;
+    return !memcmp(found, text, n);
 }
 
 uint32_t* win_list(const Win* w, uint32_t at, uint32_t* count) {
     uint32_t n = win_u32(w, at);
     *count = 0;
-    if ((size_t)at + 4 + (size_t)n * 4 > w->data.len) return NULL;
+    if ((uint64_t)at + 4 + (uint64_t)n * 4 > w->size) return NULL;
     uint32_t* out = xmalloc((size_t)(n ? n : 1) * 4);
     for (uint32_t i = 0; i < n; i++) out[i] = win_u32(w, at + 4 + i * 4);
     *count = n;
@@ -41,7 +101,8 @@ const WinChunk* win_chunk(const Win* w, const char* name) {
 static uint32_t png_size(const Win* w, uint32_t at, uint32_t limit) {
     uint32_t p = at + 8;
     while (p + 12 <= limit) {
-        const uint8_t* h = w->data.data + p;
+        uint8_t h[8];
+        if (!win_read(w, p, h, 8)) break;
         uint32_t len = ((uint32_t)h[0] << 24) | ((uint32_t)h[1] << 16) | ((uint32_t)h[2] << 8) | h[3];
         p += 12 + len;
         if (!memcmp(h + 4, "IEND", 4)) return p - at;
@@ -68,7 +129,8 @@ static void load_pages(Win* w) {
             uint32_t d = win_u32(w, ptrs[j] + stride - 4);
             if (d > data && d < next) next = d;
         }
-        const uint8_t* h = w->data.data + data;
+        uint8_t h[24] = {0};
+        win_read(w, data, h, limit - data < sizeof h ? limit - data : (uint32_t)sizeof h);
         if (!memcmp(h, "\x89PNG", 4)) {
             pg->w = (int)(((uint32_t)h[16] << 24) | (h[17] << 16) | (h[18] << 8) | h[19]);
             pg->h = (int)(((uint32_t)h[20] << 24) | (h[21] << 16) | (h[22] << 8) | h[23]);
@@ -103,15 +165,14 @@ static void load_items(Win* w) {
     free(ptrs);
 }
 
-int win_load(const char* path, Win* w) {
-    memset(w, 0, sizeof *w);
-    if (!file_read(path, &w->data)) return 0;
-    if (w->data.len < 16 || memcmp(w->data.data, "FORM", 4)) return 0;
+static int parse(Win* w) {
+    uint8_t head[12];
+    if (w->size < 16 || !win_read(w, 0, head, 4) || memcmp(head, "FORM", 4)) return 0;
     uint32_t end = 8 + win_u32(w, 4);
-    if (end > w->data.len) end = (uint32_t)w->data.len;
+    if (end > w->size) end = w->size;
     for (uint32_t p = 8; p + 8 <= end && w->nchunks < WIN_MAX_CHUNKS;) {
         WinChunk* c = &w->chunks[w->nchunks++];
-        memcpy(c->name, w->data.data + p, 4);
+        win_read(w, p, c->name, 4);
         c->name[4] = 0;
         c->at = p + 8;
         c->len = win_u32(w, p + 4);
@@ -119,7 +180,7 @@ int win_load(const char* path, Win* w) {
     }
     const WinChunk* gen = win_chunk(w, "GEN8");
     if (gen) {
-        w->bytecode = w->data.data[gen->at + 1];
+        w->bytecode = win_u16(w, gen->at) >> 8;
         w->major = (int)win_u32(w, gen->at + 44);
     }
     load_pages(w);
@@ -127,11 +188,65 @@ int win_load(const char* path, Win* w) {
     return 1;
 }
 
+int win_load(const char* path, Win* w) {
+    memset(w, 0, sizeof *w);
+    if (!file_read(path, &w->data)) return 0;
+    w->size = (uint32_t)w->data.len;
+    return parse(w);
+}
+
+int win_open(const char* path, Win* w) {
+    memset(w, 0, sizeof *w);
+    FILE* f = file_open(path, "rb");
+    if (!f) return 0;
+    uint64_t len = 0;
+    if (!file_length(f, &len) || len > UINT32_MAX) {
+        fclose(f);
+        return 0;
+    }
+    setvbuf(f, NULL, _IONBF, 0);
+    w->size = (uint32_t)len;
+    w->file = xcalloc(1, sizeof(WinFile));
+    w->file->f = f;
+    w->file->lock = mutex_new();
+    w->file->blocks = xcalloc(BLOCK_COUNT, sizeof(Block));
+    return parse(w);
+}
+
 void win_free(Win* w) {
+    if (w->file) {
+        fclose(w->file->f);
+        mutex_free(w->file->lock);
+        free(w->file->blocks);
+        free(w->file);
+    }
     buf_free(&w->data);
     free(w->items);
     free(w->pages);
     memset(w, 0, sizeof *w);
+}
+
+typedef struct {
+    const Win* w;
+    uint32_t at;
+} PageSource;
+
+static int read_page(void* ctx, size_t at, uint8_t* dst, size_t n) {
+    const PageSource* p = ctx;
+    return win_read(p->w, p->at + (uint32_t)at, dst, (uint32_t)n);
+}
+
+uint8_t* win_texture(const Win* w, int page, int* pw, int* ph) {
+    if (page < 0 || page >= w->npages) return NULL;
+    const WinPage* pg = &w->pages[page];
+    PageSource source = {w, pg->data_at};
+    uint8_t* px = texture_decode(read_page, &source, pg->size, pw, ph);
+    if (!px) {
+        void* pixels = xmalloc((size_t)pg->w * (size_t)pg->h * 4);
+        free(xmalloc(DECODE_ROOM));
+        free(pixels);
+    }
+    return px;
 }
 
 int win_view_ratio(const Win* w) {

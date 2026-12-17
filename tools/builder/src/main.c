@@ -62,21 +62,16 @@ static int keep_file(const char* name) {
 
 static int pak_win(Walk* w, const char* src, const char* prefix) {
     progress_span((double)w->done / w->wins, (double)(w->done + 1) / w->wins);
-    Buf out = {0};
-    char* name = str_fmt("%s/game.win", prefix);
     Buf logo = {0};
-    int ok = convert_win(src, prefix, &out, &logo, w->jobs);
+    int ok = convert_win(src, prefix, w->pak, &logo, w->jobs);
     if (!ok) fprintf(stderr, "error: can't convert %s\n", src);
-    if (ok && g_target->id == TARGET_NDS) ok = pak_align(w->pak, PLNK_PAGE);
-    ok = ok && pak_add(w->pak, name, out.data, out.len);
+    ok = ok && !w->pak->failed;
     if (ok && logo.len) {
         char* logo_name = str_fmt("%s/menu_logo.bin", prefix);
         ok = pak_add(w->pak, logo_name, logo.data, logo.len);
         free(logo_name);
     }
     buf_free(&logo);
-    buf_free(&out);
-    free(name);
     w->done++;
     return ok;
 }
@@ -474,7 +469,10 @@ static int run_interactive(Options* o) {
     return rc;
 }
 
+static void out_of_memory(size_t n) { fatal("out of memory, %.1f MB more was needed", n / 1048576.0); }
+
 int main(int argc, char** argv) {
+    xalloc_set_handlers(NULL, out_of_memory);
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
     int wargc = 0;

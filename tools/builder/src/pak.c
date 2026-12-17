@@ -51,6 +51,26 @@ int pak_align(Pak* p, uint32_t to) {
     return 1;
 }
 
+int pak_begin(Pak* p, const char* name) {
+    add_entry(p, name, 0);
+    return !p->failed;
+}
+
+int pak_write(Pak* p, const void* data, size_t len) { return sink_write(p, data, len); }
+
+uint64_t pak_entry_len(const Pak* p) { return p->pos - p->entries[p->count - 1].offset; }
+
+int pak_patch(Pak* p, uint64_t at, const void* data, size_t len) {
+    uint64_t start = p->base + p->entries[p->count - 1].offset;
+    if (!file_seek(p->f, start + at) || fwrite(data, 1, len, p->f) != len || !file_seek(p->f, p->base + p->pos)) p->failed = 1;
+    return !p->failed;
+}
+
+int pak_end(Pak* p) {
+    p->entries[p->count - 1].size = pak_entry_len(p);
+    return !p->failed;
+}
+
 int pak_add(Pak* p, const char* name, const void* data, size_t len) {
     add_entry(p, name, len);
     return sink_write(p, data, len);

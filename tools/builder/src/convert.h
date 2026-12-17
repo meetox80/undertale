@@ -2,7 +2,8 @@
 #define TB_CONVERT_H
 
 #include "buf.h"
+#include "pak.h"
 
-int convert_win(const char* path, const char* prefix, Buf* out, Buf* menu_logo, int jobs);
+int convert_win(const char* path, const char* prefix, Pak* pak, Buf* menu_logo, int jobs);
 
 #endif

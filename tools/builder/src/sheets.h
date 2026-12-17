@@ -58,7 +58,10 @@ typedef struct {
     int grouped;
 } Atlas;
 
+typedef void (*SheetSink)(void* ctx, int index, const Sheet* s);
+
 int atlas_build(const Win* w, double scale, Atlas* a, int jobs, const Usage* usage);
+void atlas_stream(const Win* w, Atlas* a, int jobs, SheetSink sink, void* ctx);
 void atlas_place(Atlas* a, Box* boxes, int nboxes, int page, int limit, int gutter, int align, int num);
 int atlas_group(Atlas* a, const Usage* usage);
 void atlas_report(const Atlas* a, const Usage* usage);

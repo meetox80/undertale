@@ -10,7 +10,10 @@
 extern "C" {
 #endif
 
-int bz_decode(const uint8_t* src, size_t len, Buf* out);
+typedef size_t (*BzRead)(void* ctx, uint8_t* dst, size_t n);
+typedef int (*BzSink)(void* ctx, Buf* out);
+
+int bz_stream(BzRead read, void* from, BzSink sink, void* to);
 
 #ifdef __cplusplus
 }

@@ -7,6 +7,9 @@
 #include "../third_party/miniz.h"
 
 #define STBI_WRITE_NO_STDIO
+#define STBIW_MALLOC(n) xmalloc(n)
+#define STBIW_REALLOC(p, n) xrealloc(p, n)
+#define STBIW_FREE(p) free(p)
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "../third_party/stb_image_write.h"
 

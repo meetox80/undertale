@@ -42,7 +42,7 @@ static int game_art(const Games* g, GameKind kind, Image** logo, Image** heart) 
     char* path = games_logo_win(g, kind);
     Win w;
     memset(&w, 0, sizeof(w));
-    if (path && win_load(path, &w)) {
+    if (path && win_open(path, &w)) {
         *logo = trim(sprite_frame(&w, sprite_find(&w, LOGO_SPRITE[kind]), 0));
         *heart = trim(sprite_frame(&w, sprite_find(&w, "spr_heart"), 0));
     }

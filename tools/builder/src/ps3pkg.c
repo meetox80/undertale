@@ -217,8 +217,8 @@ static void crypt_job(void* ctx, int index) {
     CryptJob* j = ctx;
     uint64_t off = (uint64_t)index * CHUNK;
     size_t n = j->len - off < CHUNK ? (size_t)(j->len - off) : CHUNK;
-    uint8_t* buf = malloc(n);
-    FILE* f = buf ? file_open(j->path, "r+b") : NULL;
+    uint8_t* buf = xmalloc(n);
+    FILE* f = file_open(j->path, "r+b");
     int ok = f && file_seek(f, j->at + off) && fread(buf, 1, n, f) == n;
     if (ok) {
         xor_keystream(j->key, j->counter + off / 16, buf, n);

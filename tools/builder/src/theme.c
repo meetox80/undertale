@@ -275,13 +275,19 @@ static uint32_t find_sound(const Win* w, const char* name) {
     const WinChunk* c = win_chunk(w, "SOND");
     if (!c) return 0;
     uint32_t n = win_u32(w, c->at);
-    size_t len = strlen(name);
     for (uint32_t i = 0; i < n; i++) {
         uint32_t p = win_u32(w, c->at + 4 + i * 4);
-        uint32_t at = p ? win_u32(w, p) : 0;
-        if (at >= 4 && win_u32(w, at - 4) == len && (size_t)at + len <= w->data.len && !memcmp(w->data.data + at, name, len)) return p;
+        if (p && win_text_is(w, win_u32(w, p), name)) return p;
     }
     return 0;
+}
+
+static int read_range(const Win* w, uint32_t at, uint32_t len, Buf* out) {
+    if ((uint64_t)at + len > w->size) return 0;
+    buf_reserve(out, len);
+    if (!win_read(w, at, out->data + out->len, len)) return 0;
+    out->len += len;
+    return 1;
 }
 
 static int embedded_audio(const Win* w, int index, Buf* out) {
@@ -289,9 +295,7 @@ static int embedded_audio(const Win* w, int index, Buf* out) {
     if (!c || index < 0 || (uint32_t)index >= win_u32(w, c->at)) return 0;
     uint32_t p = win_u32(w, c->at + 4 + (uint32_t)index * 4);
     uint32_t len = win_u32(w, p);
-    if (!len || (size_t)p + 4 + len > w->data.len) return 0;
-    buf_put(out, w->data.data + p + 4, len);
-    return 1;
+    return len && read_range(w, p + 4, len, out);
 }
 
 static int read_sound(const Win* w, const char* dir, const char* name, Buf* out) {
@@ -303,15 +307,16 @@ static int read_sound(const Win* w, const char* dir, const char* name, Buf* out)
         if (group <= 0) return embedded_audio(w, audio, out);
         char* file = str_fmt("%s/audiogroup%d.dat", dir, group);
         Win pack;
-        int ok = win_load(file, &pack) && embedded_audio(&pack, audio, out);
+        int ok = win_open(file, &pack) && embedded_audio(&pack, audio, out);
         win_free(&pack);
         free(file);
         return ok;
     }
     uint32_t at = win_u32(w, p + 12);
     uint32_t len = at >= 4 ? win_u32(w, at - 4) : 0;
-    if (!len || len > 255 || (size_t)at + len > w->data.len) return 0;
-    char* file = xstrndup((const char*)w->data.data + at, len);
+    char name_of[256] = {0};
+    if (!len || len > 255 || !win_read(w, at, name_of, len)) return 0;
+    char* file = xstrdup(name_of);
     char* full = strchr(file, '.') ? path_join(dir, file) : str_fmt("%s/%s.ogg", dir, file);
     int ok = file_exists(full) && file_read(full, out);
     free(full);
@@ -431,15 +436,25 @@ static void lines(const Win* w, const Source* s, const char* root, Buf* json) {
     } else {
         const WinChunk* c = win_chunk(w, "STRG");
         uint32_t n = c ? win_u32(w, c->at) : 0;
-        for (const Line* l = s->lines; l->key; l++) {
-            for (uint32_t i = 0; i < n; i++) {
-                uint32_t p = win_u32(w, c->at + 4 + i * 4);
-                uint32_t len = win_u32(w, p);
-                if ((size_t)p + 4 + len > w->data.len || theme_hash(w->data.data + p + 4, len) != l->hash) continue;
-                put_line(json, &count, l->key, (const char*)w->data.data + p + 4, len);
-                break;
+        int nlines = 0;
+        while (s->lines[nlines].key) nlines++;
+        uint32_t* found = xcalloc((size_t)nlines + 1, sizeof(uint32_t));
+        Buf text = {0};
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t p = win_u32(w, c->at + 4 + i * 4);
+            text.len = 0;
+            if (!read_range(w, p + 4, win_u32(w, p), &text)) continue;
+            uint32_t hash = theme_hash(text.data, text.len);
+            for (int k = 0; k < nlines; k++) {
+                if (!found[k] && s->lines[k].hash == hash) found[k] = p;
             }
         }
+        for (int k = 0; k < nlines; k++) {
+            text.len = 0;
+            if (found[k] && read_range(w, found[k] + 4, win_u32(w, found[k]), &text)) put_line(json, &count, s->lines[k].key, (const char*)text.data, text.len);
+        }
+        free(found);
+        buf_free(&text);
     }
     buf_u8(json, '}');
 }
@@ -448,7 +463,7 @@ static int game_theme(const Source* s, const char* root, const char* out, Buf* j
     char* path = path_join(root, s->data);
     char* dir = path_parent(path);
     Win w;
-    int ok = win_load(path, &w);
+    int ok = win_open(path, &w);
     if (ok) {
         put_json(json, s->tag);
         put_text(json, ":{");
