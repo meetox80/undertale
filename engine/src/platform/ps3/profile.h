@@ -18,6 +18,7 @@ constexpr const char* CONFIRM_NAME = "Cross";
 constexpr const char* CANCEL_NAME = "Circle";
 constexpr const char* MENU_NAME = "Triangle";
 constexpr const char* PAD_NAME = "Sony DualShock 4";
+constexpr bool BOTTOM_MENU = false;
 constexpr int AUDIO_RATE = 48000;
 constexpr size_t HEAP_RESERVE = 8u << 20;
 constexpr size_t TEXEL_CACHE = 48u << 20;

@@ -18,6 +18,7 @@ constexpr const char* CONFIRM_NAME = "2 or A";
 constexpr const char* CANCEL_NAME = "1 or B";
 constexpr const char* MENU_NAME = "A or X";
 constexpr const char* PAD_NAME = "Nintendo Wii Remote";
+constexpr bool BOTTOM_MENU = false;
 constexpr int AUDIO_RATE = 48000;
 constexpr size_t HEAP_RESERVE = 4u << 20;
 constexpr size_t TEXEL_CACHE = 12u << 20;

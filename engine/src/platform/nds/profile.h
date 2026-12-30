@@ -18,6 +18,7 @@ constexpr const char* CONFIRM_NAME = "A";
 constexpr const char* CANCEL_NAME = "B";
 constexpr const char* MENU_NAME = "X";
 constexpr const char* PAD_NAME = "Nintendo DS";
+constexpr bool BOTTOM_MENU = false;
 constexpr int AUDIO_RATE = 32728;
 constexpr size_t HEAP_RESERVE = 48u << 10;
 constexpr size_t TEXEL_CACHE = 512u << 10;

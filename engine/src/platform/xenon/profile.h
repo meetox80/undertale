@@ -18,6 +18,7 @@ constexpr const char* CONFIRM_NAME = "A";
 constexpr const char* CANCEL_NAME = "B";
 constexpr const char* MENU_NAME = "Y";
 constexpr const char* PAD_NAME = "Xbox 360 Controller";
+constexpr bool BOTTOM_MENU = false;
 constexpr int AUDIO_RATE = 48000;
 constexpr size_t HEAP_RESERVE = 8u << 20;
 constexpr size_t TEXEL_CACHE = 64u << 20;
