@@ -16,6 +16,10 @@
 #include "build_info.h"
 #include "shader.h"
 
+#if defined(HW_RVL)
+#include "../platform/wii/wii.h"
+#endif
+
 #if defined(PORT_PNG)
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
@@ -38,8 +42,13 @@ struct TexSlot {
     float lw = 0, lh = 0;
     bool dynamic = false;
     uint64_t used = 0;
+    uint64_t seen = 0;
     uint64_t failed = 0;
     bool doomed = false;
+#if defined(HW_RVL)
+    bool shrunk = false;
+    uint32_t order = UINT32_MAX;
+#endif
 };
 
 struct Surface {
@@ -145,6 +154,7 @@ static void texels_forget(gfx::Texture* t) {
 }
 
 static void shaded_release() {
+    g_texel_stamp++;
     for (gfx::Texture* t : g_shaded) gfx::texture_destroy(t);
     g_shaded.clear();
     g_shaded_bytes = 0;
@@ -240,9 +250,14 @@ static size_t target_bytes() {
 static bool over_vram(size_t need) { return g_tex_bytes + target_bytes() + need > g_tex_budget; }
 
 static bool over_heap(size_t need) {
+#if defined(HW_RVL)
+    (void)need;
+    return false;
+#else
     size_t limit = plat::heap_limit();
     if (!limit) return false;
     return plat::heap_used() + profile::HEAP_RESERVE + need > limit;
+#endif
 }
 
 static bool on_screen(const TexSlot& s) {
@@ -280,7 +295,32 @@ static void doom_shown(size_t need) {
 #endif
 }
 
+// Set for the rest of the room once its pages do not all fit: from then on only sprites in view load theirs.
+static bool g_crowded = false;
+#if defined(HW_RVL)
+static uint32_t g_order = 0;
+static constexpr uint64_t STAY_OUT_FRAMES = 60;
+#endif
+static int g_crowded_room = -1;
+
+static void crowded_reset() {
+    int room = R ? R->room : -1;
+#if defined(HW_RVL)
+    g_order = 0;
+#endif
+    if (room == g_crowded_room) return;
+#if defined(HW_RVL)
+    for (TexSlot& s : g_slots) {
+        s.failed = 0;
+        s.order = UINT32_MAX;
+    }
+#endif
+    g_crowded_room = room;
+    g_crowded = false;
+}
+
 static void drop_doomed() {
+    crowded_reset();
     if (!g_doomed) return;
     g_doomed = false;
     for (size_t i = 0; i < g_slots.size(); i++) {
@@ -355,6 +395,141 @@ static size_t evict_lru(size_t need) {
     return freed;
 }
 
+static bool drop_idle_texels() {
+    int best = -1;
+    for (size_t i = 0; i < g_texels.size(); i++) {
+        if (g_texels[i]->used == g_texel_stamp || !g_texels[i]->bytes()) continue;
+        if (best < 0 || g_texels[i]->used < g_texels[best]->used) best = (int)i;
+    }
+    if (best < 0) return false;
+    g_texel_bytes -= std::min(g_texel_bytes, g_texels[best]->bytes());
+    g_texels.erase(g_texels.begin() + best);
+    return true;
+}
+
+// Frees something so that a block of `need` bytes may fit: first a page that has been off screen for a while and leaves
+// a big enough hole, then shader copies, then a page only used outside the view, then any page this frame has not drawn.
+static bool evict_for(size_t need, bool last_frame_too = true) {
+#if defined(__NDS__)
+    (void)need;
+    (void)last_frame_too;
+    return false;
+#else
+    auto oldest = [&](uint64_t TexSlot::*stamp, size_t least) {
+        int best = -1;
+        for (size_t i = 0; i < g_slots.size(); i++) {
+            const TexSlot& s = g_slots[i];
+            if (!s.tex || s.dynamic || s.*stamp + 1 >= g_frame || gfx::texture_bytes(s.tex) < least) continue;
+            if (best < 0 || s.*stamp < g_slots[best].*stamp) best = (int)i;
+        }
+        return best;
+    };
+    int best = oldest(&TexSlot::used, need);
+    if (best < 0) {
+        if (drop_idle_texels()) return true;
+        g_crowded = true;
+        best = oldest(&TexSlot::seen, need);
+        if (best < 0) best = oldest(&TexSlot::seen, 0);
+        if (best < 0) return last_frame_too && evict_one("space");
+    }
+    size_t bytes = gfx::texture_bytes(g_slots[best].tex);
+    plat::log("texture page %d evicted for space: %u KB, idle %u frames", best, (unsigned)(bytes >> 10), (unsigned)(g_frame - g_slots[best].used));
+    g_stat_evictions++;
+    g_tex_bytes -= bytes;
+    drop(g_slots[best].tex);
+    g_slots[best].tex = nullptr;
+    return true;
+#endif
+}
+
+#if defined(HW_RVL)
+// Packs the page that loses the least: one without soft edges if there is any, then the biggest.
+static bool shrink_one() {
+    int best = -1;
+    size_t best_soft = 0, best_bytes = 0;
+    for (size_t i = 0; i < g_slots.size(); i++) {
+        const TexSlot& s = g_slots[i];
+        if (!s.tex || s.dynamic || s.shrunk) continue;
+        size_t soft = gfx::texture_soft(s.tex), bytes = gfx::texture_bytes(s.tex);
+        if (best >= 0 && (soft > best_soft || (soft == best_soft && bytes <= best_bytes))) continue;
+        best = (int)i;
+        best_soft = soft;
+        best_bytes = bytes;
+    }
+    if (best < 0) return false;
+    TexSlot& s = g_slots[best];
+    s.shrunk = true;
+    if (gfx::texture_shrink(s.tex)) g_tex_bytes -= best_bytes - gfx::texture_bytes(s.tex);
+    plat::log("texture page %d packed: %u KB", best, (unsigned)(gfx::texture_bytes(s.tex) >> 10));
+    return true;
+}
+
+// When not even packed pages fit, what the frame draws last (text, faces, menus) matters more than the backdrop it draws
+// first. The earliest page gives way, unless that is the one asking, and stays out for a while so pages do not keep swapping.
+static bool take_earliest(size_t need, uint32_t order) {
+    auto earliest = [&](size_t least) {
+        int best = -1;
+        for (size_t i = 0; i < g_slots.size(); i++) {
+            const TexSlot& s = g_slots[i];
+            if (!s.tex || s.dynamic || s.order >= order || gfx::texture_bytes(s.tex) < least) continue;
+            bool shading = false;
+            for (const std::unique_ptr<Texels>& e : g_texels) shading |= e->page == (int)i && e->used == g_texel_stamp;
+            if (!shading && (best < 0 || s.order < g_slots[best].order)) best = (int)i;
+        }
+        return best;
+    };
+    int best = earliest(need);
+    if (best < 0) best = earliest(0);
+    if (best < 0) return false;
+    TexSlot& s = g_slots[best];
+    size_t bytes = gfx::texture_bytes(s.tex);
+    plat::log("texture page %d gives way: %u KB", best, (unsigned)(bytes >> 10));
+    gfx::flush();
+    g_stat_evictions++;
+    g_tex_bytes -= bytes;
+    drop(s.tex);
+    s.tex = nullptr;
+    s.failed = g_frame + STAY_OUT_FRAMES;
+    return true;
+}
+
+static bool make_room(size_t need, uint32_t order = UINT32_MAX) { return evict_for(need, false) || shrink_one() || take_earliest(need, order); }
+#else
+static bool make_room(size_t need) { return evict_for(need); }
+#endif
+
+static gfx::Texture* make_target(int w, int h) {
+    gfx::Texture* t = gfx::target_create(w, h);
+    if (w > profile::TEX_MAX || h > profile::TEX_MAX) return t;
+    size_t need = (size_t)std::max(1, w) * std::max(1, h) * 4;
+    while (!t && make_room(need)) t = gfx::target_create(w, h);
+    return t;
+}
+
+template <class F>
+static bool with_room(size_t need, F fn) {
+    for (;;) {
+        try {
+            return fn();
+        } catch (const std::bad_alloc&) {
+            if (!make_room(need)) return false;
+        }
+    }
+}
+
+#if defined(HW_RVL)
+static bool inflate_page(const Page& p, void* dst);
+
+static gfx::Texture* load_compact(const Page& p, uint32_t order) {
+    void* stage = (gfx::Format)p.format == gfx::Format::RGBA8888 ? gfx::staging((size_t)p.raw) : nullptr;
+    if (!stage || !with_room((size_t)p.size, [&] { return inflate_page(p, stage); })) return nullptr;
+    size_t bytes = gfx::texture_pack(p.stride, p.rows, stage);
+    void* data = gfx::alloc(bytes);
+    while (!data && make_room(bytes, order)) data = gfx::alloc(bytes);
+    return data ? gfx::texture_compact(p.w, p.h, p.stride, p.rows, stage, bytes, data) : nullptr;
+}
+#endif
+
 static void out_of_texture_memory(int page, size_t need) {
     size_t freed = evict_lru(need);
     plat::log("texture page %d: no memory for %u KB (textures %u KB, heap used %u KB), freed %u KB for the next frame", page, (unsigned)(need >> 10),
@@ -386,7 +561,16 @@ void texture_page_drop_all() {
 
 void texture_cache_trim() { evict(0, 0); }
 
+#if defined(HW_RVL)
+// This can run while any list here or in the renderer is growing, so it never flushes draws, and for the small blocks those
+// lists use it only shrinks pages.
+static bool reclaim(size_t need) { return (need >= (64u << 10) && evict_for(need, false)) || shrink_one(); }
+#endif
+
 void texture_slots_reset() {
+#if defined(HW_RVL)
+    wii::set_reclaim(reclaim);
+#endif
     for (TexSlot& s : g_slots) {
         if (s.tex) {
             g_tex_bytes -= std::min(g_tex_bytes, gfx::texture_bytes(s.tex));
@@ -511,12 +695,23 @@ static gfx::Texture* load_page(int index) {
         }
         evict((size_t)p.raw, stage + (pal ? 1024 : 0));
         void* buf = gfx::scratch((size_t)p.raw);
+#if defined(HW_RVL)
+        while (!buf && evict_for((size_t)p.raw, false)) buf = gfx::scratch((size_t)p.raw);
+        if (!buf) {
+            gfx::Texture* c = load_compact(p, g_slots[index].order);
+            gfx::release(pal);
+            if (c) g_tex_bytes += gfx::texture_bytes(c);
+            return c;
+        }
+#else
+        while (!buf && evict_for((size_t)p.raw)) buf = gfx::scratch((size_t)p.raw);
+#endif
         if (!buf) {
             gfx::release(pal);
             out_of_texture_memory(index, stage + (pal ? 1024 : 0));
             return nullptr;
         }
-        if (!inflate_page(p, buf)) {
+        if (!with_room((size_t)p.size, [&] { return inflate_page(p, buf); })) {
             gfx::release(buf);
             gfx::release(pal);
             return nullptr;
@@ -528,7 +723,7 @@ static gfx::Texture* load_page(int index) {
     return t;
 }
 
-static TexSlot* slot(int page) {
+static TexSlot* slot(int page, bool visible = true) {
     if (g_slots.size() < g_game->pages.size()) {
         size_t old = g_slots.size();
         g_slots.resize(g_game->pages.size());
@@ -542,10 +737,15 @@ static TexSlot* slot(int page) {
     if (!s.tex && !s.dynamic && g_frame >= s.failed) {
         double t0 = plat::time_seconds();
         g_load_deferred = false;
+#if defined(HW_RVL)
+        s.shrunk = false;
+#endif
         s.tex = load_page(page);
 #if defined(__NDS__)
         for (int tries = 0; !s.tex && g_vram_refused && tries < 8 && evict_one("fragmentation"); tries++) s.tex = load_page(page);
         if (!s.tex && g_vram_refused) doom_shown(g_game->pages[page].raw);
+#else
+        for (int tries = 0; !s.tex && g_vram_refused && tries < 8 && evict_for((size_t)g_game->pages[page].raw); tries++) s.tex = load_page(page);
 #endif
         if (s.tex) {
             size_t bytes = gfx::texture_bytes(s.tex);
@@ -560,12 +760,20 @@ static TexSlot* slot(int page) {
                 s.failed = g_frame + 1;
             } else {
                 if (g_frame > s.failed + 1) plat::log("texture page %d failed to load", page);
+#if defined(HW_RVL)
+                s.failed = g_frame + STAY_OUT_FRAMES;
+#else
                 s.failed = g_frame + LOAD_RETRY_FRAMES;
+#endif
             }
         }
     }
     if (!s.tex) return nullptr;
     s.used = g_frame;
+    if (visible) s.seen = g_frame;
+#if defined(HW_RVL)
+    if (visible) s.order = ++g_order;
+#endif
     return &s;
 }
 
@@ -704,7 +912,7 @@ static gfx::Texture* silhouette(gfx::Texture* src, int x, int y, int w, int h) {
     }
     if (!hit) {
         trim_silhouettes((size_t)w * h * 4);
-        gfx::Texture* t = gfx::target_create(w, h);
+        gfx::Texture* t = make_target(w, h);
         if (!t) return nullptr;
         g_sils.push_back({src, t, x, y, w, h, g_frame});
         g_sil_bytes += gfx::texture_bytes(t);
@@ -726,7 +934,7 @@ static gfx::Texture* alpha_snapshot(gfx::Texture* d) {
     if (!g_snap.tex || gfx::texture_width(g_snap.tex) != w || gfx::texture_height(g_snap.tex) != h) {
         if (g_snap.tex) gfx::texture_destroy(g_snap.tex);
         g_snap = Snapshot();
-        g_snap.tex = gfx::target_create(w, h);
+        g_snap.tex = make_target(w, h);
         if (!g_snap.tex) return nullptr;
     }
     gfx::Blend copy{gfx::F_ONE, gfx::F_ZERO};
@@ -870,6 +1078,7 @@ static void fogged(gfx::Texture* tex, const gfx::Vertex* v, int n, bool smooth) 
     }
 }
 
+#if !defined(HW_RVL)
 static bool decode_page(int index, Texels& out) {
     Game& g = *g_game;
     if (index < 0 || index >= (int)g.pages.size()) return false;
@@ -905,6 +1114,7 @@ static bool decode_page(int index, Texels& out) {
     out.h = p.h;
     return true;
 }
+#endif
 
 static uint32_t texel_fetch(const void* ctx, int x, int y) {
     const Texels* t = (const Texels*)ctx;
@@ -912,12 +1122,23 @@ static uint32_t texel_fetch(const void* ctx, int x, int y) {
     return gfx::expand(t->fmt, gfx::stored(t->raw.data(), x, y, t->stride, t->rows, gfx::bpp_of(t->fmt), tmp), t->paletted ? t->pal : nullptr);
 }
 
+#if defined(HW_RVL)
+static uint32_t page_fetch(const void* ctx, int x, int y) { return gfx::texture_texel(((const Texels*)ctx)->tex, x, y); }
+#endif
+
 static glsl::Sampler sampler_of(const Texels* t, bool smooth, bool repeat) {
     glsl::Sampler s;
     s.w = t->w;
     s.h = t->h;
     s.smooth = smooth;
     s.repeat = repeat;
+#if defined(HW_RVL)
+    if (t->page >= 0) {
+        s.fetch = page_fetch;
+        s.ctx = t;
+        return s;
+    }
+#endif
     if (t->raw.empty()) {
         s.px = t->px.data();
     } else {
@@ -935,15 +1156,7 @@ static bool read_target(gfx::Texture* t, Texels& out) {
 }
 
 static void texels_make_room(size_t need) {
-    while (g_texel_bytes + need > profile::TEXEL_CACHE) {
-        int best = -1;
-        for (size_t i = 0; i < g_texels.size(); i++) {
-            if (g_texels[i]->used == g_texel_stamp) continue;
-            if (best < 0 || g_texels[i]->used < g_texels[best]->used) best = (int)i;
-        }
-        if (best < 0) break;
-        g_texel_bytes -= std::min(g_texel_bytes, g_texels[best]->bytes());
-        g_texels.erase(g_texels.begin() + best);
+    while (g_texel_bytes + need > profile::TEXEL_CACHE && drop_idle_texels()) {
     }
 }
 
@@ -955,6 +1168,27 @@ static const Texels* texels_keep(std::unique_ptr<Texels> e) {
     return g_texels.back().get();
 }
 
+#if defined(HW_RVL)
+// The CPU can read a loaded page, so shaders need no copy of it.
+static const Texels* texels_page(int page) {
+    TexSlot* s = slot(page);
+    if (!s) return nullptr;
+    Texels* t = nullptr;
+    for (const std::unique_ptr<Texels>& e : g_texels) {
+        if (e->page == page) t = e.get();
+    }
+    if (!t) {
+        g_texels.emplace_back(new Texels());
+        t = g_texels.back().get();
+        t->page = page;
+    }
+    t->tex = s->tex;
+    t->w = gfx::texture_width(s->tex);
+    t->h = gfx::texture_height(s->tex);
+    t->used = g_texel_stamp;
+    return t;
+}
+#else
 static const Texels* texels_page(int page) {
     for (const std::unique_ptr<Texels>& e : g_texels) {
         if (e->page != page) continue;
@@ -963,9 +1197,11 @@ static const Texels* texels_page(int page) {
     }
     std::unique_ptr<Texels> e(new Texels());
     e->page = page;
-    if (!decode_page(page, *e)) return nullptr;
+    size_t need = page < (int)g_game->pages.size() ? (size_t)g_game->pages[page].raw : 0;
+    if (!with_room(need, [&] { return decode_page(page, *e); })) return nullptr;
     return texels_keep(std::move(e));
 }
+#endif
 
 static const Texels* texels_target(gfx::Texture* t) {
     if (!t) return nullptr;
@@ -973,7 +1209,8 @@ static const Texels* texels_target(gfx::Texture* t) {
     for (const std::unique_ptr<Texels>& e : g_texels) {
         if (e->page >= 0 || e->tex != t) continue;
         if (live && e->serial != g_alpha_serial) {
-            if (!read_target(t, *e)) return nullptr;
+            e->used = g_texel_stamp;
+            if (!with_room(gfx::texture_bytes(t), [&] { return read_target(t, *e); })) return nullptr;
             e->serial = g_alpha_serial;
         }
         e->used = g_texel_stamp;
@@ -983,7 +1220,7 @@ static const Texels* texels_target(gfx::Texture* t) {
     e->tex = t;
     e->live = live;
     e->serial = g_alpha_serial;
-    if (!read_target(t, *e)) return nullptr;
+    if (!with_room(gfx::texture_bytes(t), [&] { return read_target(t, *e); })) return nullptr;
     return texels_keep(std::move(e));
 }
 
@@ -1104,12 +1341,19 @@ static bool shaded(gfx::Texture* tex, const gfx::Vertex* v, int n, bool smooth) 
     pass.opaque = !g_draw.blend_on || (b.src == gfx::F_ONE && b.dst == gfx::F_ZERO);
     pass.out = &cv;
     double began = plat::time_seconds();
-    bool drawn = glsl::shade(pass);
+    bool drawn = false, ran = false;
+    with_room(area * 4 / ((size_t)step * step), [&] {
+        drawn = glsl::shade(pass);
+        return ran = true;
+    });
+    if (!ran) return false;
     double spent = steady ? (double)cost * ns / 1000.0 : (plat::time_seconds() - began) * 1e6;
     g_shader_credit -= spent;
     if (!steady && cost >= CALIBRATE_MIN_COST) g_shader_ns = g_shader_ns * 0.7 + spent * 1000.0 / (double)cost * 0.3;
     if (!drawn || cv.w <= 0 || cv.h <= 0) return true;
     gfx::Texture* ct = gfx::texture_rgba(cv.w, cv.h, cv.px.data());
+    size_t need = (size_t)cv.w * cv.h * 4;
+    while (!ct && cv.w <= profile::TEX_MAX && cv.h <= profile::TEX_MAX && make_room(need)) ct = gfx::texture_rgba(cv.w, cv.h, cv.px.data());
     if (!ct) return false;
     g_shaded.push_back(ct);
     g_shaded_bytes += (size_t)cv.w * cv.h * 4;
@@ -1235,6 +1479,44 @@ static const TexItem* item(int index) {
     return &g_game->items[index];
 }
 
+// The slot to draw a part of a page with, or null if it lands outside the target.
+static TexSlot* visible_slot(int page, float lx0, float ly0, float lx1, float ly1, float x, float y, float xs, float ys, float angle) {
+#if !defined(__NDS__)
+    bool shown = page >= 0 && page < (int)g_slots.size() && g_slots[page].seen == g_frame;
+    if (!shown && !g_custom_vp) {
+        float px[4] = {lx0 * xs, lx1 * xs, lx1 * xs, lx0 * xs}, py[4] = {ly0 * ys, ly0 * ys, ly1 * ys, ly1 * ys};
+        float c = 1, sn = 0;
+        if (angle != 0) {
+            float r = (float)(-angle * M_PI / 180.0);
+            c = std::cos(r);
+            sn = std::sin(r);
+        }
+        float bx0 = 1e9f, by0 = 1e9f, bx1 = -1e9f, by1 = -1e9f;
+        for (int k = 0; k < 4; k++) {
+            float X = x + px[k] * c - py[k] * sn, Y = y + px[k] * sn + py[k] * c;
+            map(X, Y);
+            bx0 = std::min(bx0, X);
+            by0 = std::min(by0, Y);
+            bx1 = std::max(bx1, X);
+            by1 = std::max(by1, Y);
+        }
+        gfx::Texture* d = gfx::current_target();
+        float cx0 = 0, cy0 = 0, cx1 = (float)(d ? gfx::texture_width(d) : gfx::SCREEN_W), cy1 = (float)(d ? gfx::texture_height(d) : gfx::SCREEN_H);
+        if (g_clip[2] >= 0) {
+            cx0 = (float)g_clip[0];
+            cy0 = (float)g_clip[1];
+            cx1 = cx0 + (float)g_clip[2];
+            cy1 = cy0 + (float)g_clip[3];
+        }
+        if (bx1 < cx0 - 1 || by1 < cy0 - 1 || bx0 > cx1 + 1 || by0 > cy1 + 1) {
+            if (!g_crowded) slot(page, false);
+            return nullptr;
+        }
+    }
+#endif
+    return slot(page);
+}
+
 PORT_HOT static void draw_region(const TexItem* t, float ix0, float iy0, float ix1, float iy1, float lx0, float ly0, float lx1, float ly1, float x, float y,
                                  float xs, float ys, float angle, uint32_t color) {
     if (ix1 <= ix0 || iy1 <= iy0) return;
@@ -1242,7 +1524,7 @@ PORT_HOT static void draw_region(const TexItem* t, float ix0, float iy0, float i
     usage_mark(t);
 #endif
     if (t->page >= 0) {
-        TexSlot* s = slot(t->page);
+        TexSlot* s = visible_slot(t->page, lx0, ly0, lx1, ly1, x, y, xs, ys, angle);
         if (s) textured(s, t->sx + ix0, t->sy + iy0, t->sx + ix1, t->sy + iy1, lx0, ly0, lx1, ly1, x, y, xs, ys, angle, color);
         return;
     }
@@ -1259,7 +1541,7 @@ PORT_HOT static void draw_region(const TexItem* t, float ix0, float iy0, float i
         float a0 = std::max(ix0, (float)p.x), b0 = std::max(iy0, (float)p.y);
         float a1 = std::min(ix1, (float)(p.x + p.w)), b1 = std::min(iy1, (float)(p.y + p.h));
         if (a1 <= a0 || b1 <= b0) continue;
-        TexSlot* s = slot(p.page);
+        TexSlot* s = visible_slot(p.page, lx0 + (a0 - ix0) * kx, ly0 + (b0 - iy0) * ky, lx0 + (a1 - ix0) * kx, ly0 + (b1 - iy0) * ky, x, y, xs, ys, angle);
         if (!s) continue;
         textured(s, p.sx + (a0 - p.x), p.sy + (b0 - p.y), p.sx + (a1 - p.x), p.sy + (b1 - p.y), lx0 + (a0 - ix0) * kx, ly0 + (b0 - iy0) * ky,
                  lx0 + (a1 - ix0) * kx, ly0 + (b1 - iy0) * ky, x, y, xs, ys, angle, color);
@@ -2200,7 +2482,7 @@ static bool make_surface(Surface& s, int w, int h, float scale) {
     s.w = std::max(1, w);
     s.h = std::max(1, h);
     s.scale = scale;
-    s.tex = gfx::target_create((int)std::ceil(s.w * s.scale), (int)std::ceil(s.h * s.scale));
+    s.tex = make_target((int)std::ceil(s.w * s.scale), (int)std::ceil(s.h * s.scale));
     if (!s.tex) {
         s = Surface();
         return false;
@@ -2237,8 +2519,13 @@ bool surface_resize(int id, int w, int h) {
     Surface* s = surf(id);
     if (!s) return false;
     if (s->w == w && s->h == h) return true;
+    // Games resize application_surface while it is being drawn to, so whatever pointed at the old one has to follow.
+    bool base = g_base_target == s->tex, bound = gfx::current_target() == s->tex;
     drop(s->tex);
-    return make_surface(*s, w, h, s->scale);
+    bool made = make_surface(*s, w, h, s->scale);
+    if (base) g_base_target = s->tex;
+    if (bound) bind(s->tex);
+    return made;
 }
 
 static Surface* app_surface() {
@@ -2255,6 +2542,7 @@ static Surface* app_surface() {
 void surface_free(int id) {
     Surface* s = surf(id);
     if (!s || id == 0) return;
+    if (g_base_target == s->tex) g_base_target = nullptr;
     drop(s->tex);
     *s = Surface();
 }

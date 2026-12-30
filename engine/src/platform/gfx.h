@@ -69,6 +69,19 @@ int texture_width(const Texture* t);
 int texture_height(const Texture* t);
 bool texture_lost(const Texture* t);
 
+#if defined(HW_RVL)
+// 16-bit pages, with a palette if 256 colours do, for when the full colour ones on screen do not all fit in memory.
+void* staging(size_t bytes);
+// Packs full colour pixels in place and returns the size they take now, to copy into a block of that size.
+size_t texture_pack(int stride, int rows, void* pixels);
+Texture* texture_compact(int w, int h, int stride, int rows, const void* packed, size_t bytes, void* data);
+bool texture_shrink(Texture* t);
+size_t texture_soft(Texture* t);
+uint32_t texture_texel(const Texture* t, int x, int y);
+// Runs the queued draws, so that the pages they use can be freed.
+void flush();
+#endif
+
 void init();
 void shutdown();
 void begin_frame();

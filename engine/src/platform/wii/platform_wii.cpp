@@ -368,11 +368,44 @@ void unlock() {
 }
 
 constexpr size_t LARGE_BLOCK = 64 * 1024;
+constexpr size_t MEM1_RESERVE = 8u << 20;
+
+// Large blocks go to untouched MEM1 while enough of it stays free for small ones, which leaves the MEM2 arena to textures.
+static void* large_alloc(size_t size) {
+    if ((size_t)SYS_GetArena1Size() >= size + MEM1_RESERVE) {
+        if (void* p = std::malloc(size)) return p;
+    }
+    return wii::arena_alloc(size);
+}
+
+static bool (*g_reclaim)(size_t) = nullptr;
+static lwp_t g_reclaim_thread = LWP_THREAD_NULL;
+
+void wii::set_reclaim(bool (*fn)(size_t bytes)) {
+    g_reclaim = fn;
+    g_reclaim_thread = LWP_GetSelf();
+}
+
+static bool reclaim(size_t size) {
+    static bool busy = false;
+    if (!g_reclaim || LWP_GetSelf() != g_reclaim_thread || busy) return false;
+    busy = true;
+    bool freed = g_reclaim(size);
+    busy = false;
+    return freed;
+}
+
+static void* try_alloc(size_t size) {
+    void* p = size >= LARGE_BLOCK ? large_alloc(size) : nullptr;
+    if (!p) p = std::malloc(size);
+    if (!p && size < LARGE_BLOCK) p = wii::arena_alloc(size);
+    return p;
+}
 
 static void* checked_alloc(size_t size) {
     if (size == 0) size = 1;
-    void* p = size >= LARGE_BLOCK ? wii::arena_alloc(size) : nullptr;
-    if (!p) p = std::malloc(size);
+    void* p = try_alloc(size);
+    while (!p && reclaim(size)) p = try_alloc(size);
     if (!p) {
         plat::log("out of memory: %u bytes requested, heap used %u of %u KB", (unsigned)size, (unsigned)(plat::heap_used() / 1024),
                   (unsigned)(plat::heap_limit() / 1024));
