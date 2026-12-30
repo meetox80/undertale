@@ -386,9 +386,17 @@ Instance* create_instance(double x, double y, int object, bool run_create) {
     return i;
 }
 
+// Where games free the surfaces and data structures an instance owns.
+static void clean_up(Instance* inst) {
+    if (inst->dead || inst->cleaned) return;
+    inst->cleaned = true;
+    perform_event(inst, inst, EV_CLEANUP, 0);
+}
+
 void destroy_instance(Instance* inst, bool run_event_flag) {
     if (!inst || inst->dead) return;
     if (run_event_flag) perform_event(inst, inst, EV_DESTROY, 0);
+    clean_up(inst);
     inst->dead = true;
 }
 
@@ -710,6 +718,9 @@ static void save_room_state() {
 }
 
 static void drop_room_instances() {
+    for (Instance* i : std::vector<Instance*>(R->insts)) {
+        if (!i->persistent) clean_up(i);
+    }
     for (Instance* i : R->insts) {
         if (!i->persistent) i->dead = true;
     }

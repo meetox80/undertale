@@ -75,6 +75,7 @@ struct Instance {
     bool visible = true, solid = false, persistent = false;
     bool active = true;
     bool dead = false;
+    bool cleaned = false;
     bool in_room = true;
     double alarm[12] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
     int path = -1;
