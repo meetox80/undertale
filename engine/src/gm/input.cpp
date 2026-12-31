@@ -98,6 +98,8 @@ void input_update() {
     }
 }
 
+bool input_changed() { return std::memcmp(g_down, g_prev, sizeof g_down) || std::memcmp(g_pad, g_pad_prev, sizeof g_pad); }
+
 bool key_down(int k) {
     if (k == 1) {
         for (int i = 2; i < 256; i++) {

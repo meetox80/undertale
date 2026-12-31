@@ -1222,16 +1222,18 @@ void run_game() {
         while (acc >= 1.0 && plat::running()) {
             acc -= 1.0;
             input_update();
+            // Text boxes look for a new press while they draw, so the step that has it can't be skipped.
+            const bool show = !realtime || acc < 1.0 || input_changed();
             crumb::phase("sound");
             sound_update();
             crumb::phase("video");
             video_step();
 #if defined(__NDS__)
             double step_from = plat::time_seconds();
-            step(!realtime || acc < 1.0);
+            step(show);
             step_cost = plat::time_seconds() - step_from;
 #else
-            step(!realtime || acc < 1.0);
+            step(show);
 #endif
             announce_gamepad();
             script_room_step();
@@ -1249,6 +1251,10 @@ void run_game() {
                 g_prof.phase[PROF_ROOM] += plat::time_seconds() - t0;
             }
             if (acc > 4) acc = 0;
+            if (realtime && show) {
+                acc = std::min(acc, 2.0);
+                break;
+            }
         }
         plat::frame_end();
     }
