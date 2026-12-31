@@ -216,28 +216,34 @@ static bool disk_read(const std::string& rel, Blocks& out) {
     return ok;
 }
 
-static bool disk_write(const std::string& rel, const Blocks& data) {
-    std::string path = save_path(rel);
-    std::string tmp = path + ".tmp";
-    FILE* f = std::fopen(tmp.c_str(), "wb");
+static bool write_blocks(const std::string& path, const Blocks& data) {
+    FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) {
-        plat::log("save: can't create %s", tmp.c_str());
+        plat::log("save: can't create %s", path.c_str());
         return false;
     }
     std::setvbuf(f, nullptr, _IONBF, 0);
     bool ok = true;
     for (const std::string& p : data.parts) ok = ok && std::fwrite(p.data(), 1, p.size(), f) == p.size();
     ok = (std::fclose(f) == 0) && ok;
-    if (!ok) {
-        plat::log("save: writing %s failed", tmp.c_str());
-        return false;
-    }
+    if (!ok) plat::log("save: writing %s failed", path.c_str());
+    return ok;
+}
+
+static bool disk_write(const std::string& rel, const Blocks& data) {
+    std::string path = save_path(rel);
+#if defined(__PS2__)
+    return write_blocks(path, data);
+#else
+    std::string tmp = path + ".tmp";
+    if (!write_blocks(tmp, data)) return false;
     std::remove(path.c_str());
     if (std::rename(tmp.c_str(), path.c_str()) != 0) {
         plat::log("save: can't rename %s", tmp.c_str());
         return false;
     }
     return true;
+#endif
 }
 
 static void lock_saves() {

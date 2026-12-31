@@ -142,8 +142,8 @@ static std::string join(const std::string& dir, const std::string& name) {
     return dir + "/" + name;
 }
 
-static bool usb_mounted() {
-    DIR* d = opendir("mass:/");
+static bool dir_exists(const std::string& path) {
+    DIR* d = opendir(path.c_str());
     if (!d) return false;
     closedir(d);
     return true;
@@ -152,7 +152,7 @@ static bool usb_mounted() {
 static void wait_usb(const std::string& probe) {
     for (int i = 0; i < 100; i++) {
         struct stat st;
-        if (probe.empty() ? usb_mounted() : stat(probe.c_str(), &st) == 0) return;
+        if (probe.empty() ? dir_exists("mass:/") : stat(probe.c_str(), &st) == 0) return;
         DelayThread(50 * 1000);
     }
 }
@@ -245,8 +245,7 @@ static bool find_data(Boot kind, const std::string& base) {
 static std::string pick_card() {
     for (const char* card : {"mc0:", "mc1:"}) {
         std::string dir = std::string(card) + "/UNDERTALE";
-        struct stat st;
-        if (stat(dir.c_str(), &st) == 0) return dir;
+        if (dir_exists(dir)) return dir;
     }
     for (const char* card : {"mc0:", "mc1:"}) {
         std::string dir = std::string(card) + "/UNDERTALE";
@@ -448,9 +447,7 @@ const std::string& data_root() { return g_opt.data_root; }
 const std::string& save_root() { return g_opt.save_root; }
 
 bool make_dir(const std::string& path) {
-    struct stat st;
-    if (stat(path.c_str(), &st) == 0) return true;
-    return mkdir(path.c_str(), 0777) == 0;
+    return dir_exists(path) || mkdir(path.c_str(), 0777) == 0;
 }
 
 void log(const char* fmt, ...) {
