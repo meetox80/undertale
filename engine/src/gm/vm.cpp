@@ -1378,7 +1378,26 @@ static Value arith(uint8_t op, const Value& a, const Value& b) {
     return Value();
 }
 
+// Text that holds a number, such as "5".
+static bool numeric_text(const Value& v, double& out) {
+    const char* p = v.s->s.c_str();
+    while (*p == ' ' || (*p >= '\t' && *p <= '\r')) p++;
+    const char* digit = p + (*p == '-' || *p == '+');
+    if (*digit == '.') digit++;
+    if (*digit < '0' || *digit > '9') return false;
+    char* end;
+    out = std::strtod(p, &end);
+    while (*end == ' ' || (*end >= '\t' && *end <= '\r')) end++;
+    return *end == 0;
+}
+
 static bool cmp(int kind, const Value& a, const Value& b) {
+    // GameMaker orders a number and text that holds a number by their values. DELTARUNE waits on timer >= "5" in cutscenes.
+    if (kind != 3 && kind != 4 && a.is_str() != b.is_str()) {
+        const Value& other = a.is_str() ? b : a;
+        double n;
+        if ((other.k == Kind::Real || other.k == Kind::Int64) && numeric_text(a.is_str() ? a : b, n)) return a.is_str() ? cmp(kind, Value(n), b) : cmp(kind, a, Value(n));
+    }
     switch (kind) {
         case 1: return compare(a, b) < 0;
         case 2: return compare(a, b) <= 0;
