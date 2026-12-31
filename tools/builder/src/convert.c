@@ -219,10 +219,17 @@ static void write_plnk(Pak* p, const Win* w, const char* path) {
     buf_free(&plnk);
 }
 
-static void write_ptxt(Pak* p, const Win* w, const char* path) {
+static void write_ptxt(Pak* p, const Win* w, uint32_t tail, const char* path) {
+    Win head = *w;
+    if (w->file) {
+        head.data = (Buf){0};
+        buf_zero(&head.data, tail);
+        if (!win_read(w, 0, head.data.data, tail)) fatal("can't read %s", path);
+    }
     Buf tables = {0};
-    if (ptxt_build(w, path, &tables)) write_chunk(p, "PTXT", &tables);
+    if (ptxt_build(&head, path, &tables)) write_chunk(p, "PTXT", &tables);
     buf_free(&tables);
+    if (w->file) buf_free(&head.data);
 }
 
 typedef struct {
@@ -452,10 +459,8 @@ int convert_win(const char* path, const char* prefix, Pak* pak, Buf* menu_logo_o
     if (nfonts) write_menu_fonts(pak, fonts, nfonts);
     if (nlogos) write_menu_sprites(pak, logos, nlogos);
     if (audo) write_audio(pak, &w, audo);
-    if (nds) {
-        write_plnk(pak, &w, path);
-        write_ptxt(pak, &w, path);
-    }
+    if (nds) write_plnk(pak, &w, path);
+    if (nds || g_target->id == TARGET_PS2) write_ptxt(pak, &w, tail, path);
     uint8_t total[4];
     set32(total, tell(pak) - 8);
     pak_patch(pak, 4, total, 4);

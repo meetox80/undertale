@@ -226,7 +226,8 @@ static void free_list(int id) {
 
 int ds_map_new() { return g_maps.add(); }
 
-static int ds_map_new_text(const TextTable& table) {
+static int ds_map_new_text(TextTable& table) {
+    text_hold(table);
     int id = g_maps.add();
     g_maps.get(id)->text = &table;
     return id;
@@ -243,16 +244,16 @@ static bool path_ends(const std::string& path, const std::string& tail) {
 }
 
 bool run_text_hook(int table, Value* args, int argc, Value& out) {
-    const std::vector<TextTable>& texts = g_game->texts;
+    std::vector<TextTable>& texts = g_game->texts;
     if (table >= 0) {
-        const TextTable& t = texts[(size_t)table];
+        TextTable& t = texts[(size_t)table];
         R->global_self.vars.get(var_id(t.var)) = Value((double)ds_map_new_text(t));
         out = Value();
         return true;
     }
     if (argc < 1 || !args[0].is_str()) return false;
     std::string path = args[0].str();
-    for (const TextTable& t : texts) {
+    for (TextTable& t : texts) {
         if (t.kind != 1 || !path_ends(path, t.name)) continue;
         out = Value((double)ds_map_new_text(t));
         return true;

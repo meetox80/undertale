@@ -414,7 +414,7 @@ int ptxt_build(const Win* w, const char* win_path, Buf* out) {
     n = find_json(win_path, tables, n);
     if (n) write_tables(out, tables, n);
     for (int i = 0; i < n; i++) {
-        log_msg("%s: %u texts from %s are read from the card", win_path, tables[i].n, tables[i].name);
+        log_msg("%s: %u texts from %s are kept in the pack", win_path, tables[i].n, tables[i].name);
         table_free(&tables[i]);
     }
     return n;

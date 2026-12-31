@@ -150,6 +150,8 @@ void apply_console_ui(Game& g) {
     for (size_t i = 0; i < found.size(); i++) {
         if (found[i] >= 0) replace_string(g, found[i], swaps[i].second);
     }
+    g.text_swaps.clear();
+    for (const auto& s : swaps) g.text_swaps.emplace_back(s.first, s.second);
     trim_instruction_lines(g);
 }
 

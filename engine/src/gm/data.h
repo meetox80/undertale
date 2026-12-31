@@ -386,6 +386,7 @@ struct Game {
     std::vector<char> code_names;
     std::vector<TextTable> texts;
     std::vector<TextHook> text_hooks;
+    std::vector<std::pair<std::string, std::string>> text_swaps;
     std::vector<uint8_t> code_blob;
     StringTable strings;
     int64_t code_base = 0;

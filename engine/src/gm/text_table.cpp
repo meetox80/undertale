@@ -1,6 +1,8 @@
 #include "text_table.h"
 
 #include <algorithm>
+#include <cstring>
+#include <new>
 
 #include "../core/bytes.h"
 #include "data.h"
@@ -31,7 +33,13 @@ static uint32_t hash_of(const std::string& s) {
     return h;
 }
 
-static bool read_at(const TextTable& t, uint32_t off, void* dst, size_t n) { return !n || read_range(*t.game, t.base + off, dst, n); }
+static bool read_at(const TextTable& t, uint32_t off, void* dst, size_t n) {
+    if (t.held && off >= t.records && off + n <= t.end) {
+        std::memcpy(dst, t.held.get() + (off - t.records), n);
+        return true;
+    }
+    return !n || read_range(*t.game, t.base + off, dst, n);
+}
 
 static bool read_text(const TextTable& t, uint32_t off, std::string& out, size_t n) {
     out.resize(n);
@@ -45,7 +53,14 @@ static bool entry_at(const TextTable& t, uint32_t off, std::string& key, std::st
     if (want && klen != want->size()) return false;
     if (!read_text(t, off + 6, key, klen)) return false;
     if (want && key != *want) return false;
-    return !value || read_text(t, off + 6 + klen, *value, bytes::le32(head + 2));
+    if (!value) return true;
+    if (!read_text(t, off + 6 + klen, *value, bytes::le32(head + 2))) return false;
+    for (const auto& s : t.game->text_swaps) {
+        if (*value != s.first) continue;
+        *value = s.second;
+        break;
+    }
+    return true;
 }
 
 bool text_entry(const TextTable& t, int pos, std::string& key, std::string* value) {
@@ -99,6 +114,17 @@ bool text_get(const TextTable& t, const std::string& key, std::string& value) {
     return slot->found;
 }
 
+void text_hold(TextTable& t) {
+#if !defined(__NDS__)
+    if (t.held || t.end <= t.records) return;
+    size_t n = t.end - t.records;
+    std::unique_ptr<uint8_t[]> data(new (std::nothrow) uint8_t[n]);
+    if (data && read_at(t, t.records, data.get(), n)) t.held = std::move(data);
+#else
+    (void)t;
+#endif
+}
+
 void text_tables_load(Game& g, int64_t base, int64_t len) {
     g.texts.clear();
     std::vector<Cached>().swap(g_cache);
@@ -115,7 +141,9 @@ void text_tables_load(Game& g, int64_t base, int64_t len) {
         t.kind = (int)bytes::le32(e);
         t.count = bytes::le32(e + 12);
         t.records = bytes::le32(e + 16);
+        t.end = (uint32_t)len;
         uint32_t names[2] = {bytes::le32(e + 4), bytes::le32(e + 8)};
+        if (i) g.texts.back().end = names[0];
         for (int k = 0; k < 2; k++) {
             uint8_t size[2];
             if (!read_at(t, names[k], size, 2)) return;
