@@ -32,6 +32,9 @@ struct Texture {
     uint8_t* data = nullptr;
     size_t bytes = 0;
     bool target = false;
+    bool compact = false;
+    bool indexed = false;
+    int soft = -1;
     GXTexObj obj;
 };
 
@@ -65,6 +68,8 @@ static bool g_busy = false;
 static bool g_drawn = false;
 static Texture g_screen;
 static Texture g_scratch;
+static uint8_t* g_staging = nullptr;
+constexpr size_t STAGING_BYTES = (size_t)profile::TEX_MAX * profile::TEX_MAX * 4;
 static Texture* g_cur = &g_screen;
 static int g_sx0 = 0, g_sy0 = 0, g_sx1 = SCREEN_W, g_sy1 = SCREEN_H;
 static uint8_t g_mask = MASK_RGB | MASK_A;
@@ -72,7 +77,8 @@ static std::vector<Cmd> g_cmds;
 static std::vector<Vtx> g_verts;
 static std::vector<Texture*> g_garbage;
 
-constexpr size_t ARENA_KEEP = 16u << 20;
+constexpr size_t ARENA_KEEP = 2u << 20;
+constexpr uint32_t ARENA_PAGE = 512u << 10;
 constexpr size_t ARENA_MIN_BLOCK = 32u << 10;
 constexpr uint32_t ARENA_UNIT = 32;
 constexpr size_t ARENA_MAX_BLOCKS = 4096;
@@ -81,6 +87,7 @@ struct ArenaBlock {
     uint32_t at;
     uint32_t len;
     bool used;
+    Texture* owner = nullptr;
 };
 
 struct Arena {
@@ -119,21 +126,31 @@ static void* arena_alloc(size_t bytes) {
     for (size_t i = 0; i < g_arena.count; i++) {
         const ArenaBlock& b = g_arena.blocks[i];
         if (b.used || b.len < need) continue;
-        if (best == g_arena.count || b.len < g_arena.blocks[best].len) best = i;
+        if (best == g_arena.count || b.len < g_arena.blocks[best].len || (need < ARENA_PAGE && b.len == g_arena.blocks[best].len)) best = i;
         if (b.len == need) break;
     }
+    // Pages fill the arena from the bottom and smaller blocks from the top, so the holes pages leave stay whole.
+    bool top = need < ARENA_PAGE;
     void* out = nullptr;
     if (best < g_arena.count) {
         ArenaBlock& b = g_arena.blocks[best];
         if (b.len > need && g_arena.count < ARENA_MAX_BLOCKS) {
             std::memmove(&g_arena.blocks[best + 2], &g_arena.blocks[best + 1], (g_arena.count - best - 1) * sizeof(ArenaBlock));
-            g_arena.blocks[best + 1] = {b.at + need, b.len - need, false};
             g_arena.count++;
-            b.len = need;
+            if (top) {
+                g_arena.blocks[best + 1] = {b.at + b.len - need, need, false};
+                b.len -= need;
+                best++;
+            } else {
+                g_arena.blocks[best + 1] = {b.at + need, b.len - need, false};
+                b.len = need;
+            }
         }
-        b.used = true;
-        g_arena.free_bytes -= b.len;
-        out = g_arena.base + b.at;
+        ArenaBlock& taken = g_arena.blocks[best];
+        taken.used = true;
+        taken.owner = nullptr;
+        g_arena.free_bytes -= taken.len;
+        out = g_arena.base + taken.at;
     }
     LWP_MutexUnlock(g_arena.lock);
     return out;
@@ -148,6 +165,7 @@ static void arena_release(void* p) {
     size_t i = (size_t)(std::lower_bound(blocks, blocks + g_arena.count, at, [](const ArenaBlock& b, uint32_t v) { return b.at < v; }) - blocks);
     if (i < g_arena.count && blocks[i].at == at && blocks[i].used) {
         blocks[i].used = false;
+        blocks[i].owner = nullptr;
         g_arena.free_bytes += blocks[i].len;
         size_t first = i > 0 && !blocks[i - 1].used ? i - 1 : i;
         size_t last = i + 1 < g_arena.count && !blocks[i + 1].used ? i + 1 : i;
@@ -158,10 +176,107 @@ static void arena_release(void* p) {
     LWP_MutexUnlock(g_arena.lock);
 }
 
+static bool arena_shrink(void* p, size_t bytes) {
+    uint32_t at = (uint32_t)((uint8_t*)p - g_arena.base), keep = (uint32_t)((bytes + ARENA_UNIT - 1) / ARENA_UNIT * ARENA_UNIT);
+    LWP_MutexLock(g_arena.lock);
+    ArenaBlock* blocks = g_arena.blocks;
+    size_t i = (size_t)(std::lower_bound(blocks, blocks + g_arena.count, at, [](const ArenaBlock& b, uint32_t v) { return b.at < v; }) - blocks);
+    bool ok = i < g_arena.count && blocks[i].at == at && blocks[i].used && blocks[i].len > keep;
+    uint32_t cut = ok ? blocks[i].len - keep : 0;
+    if (ok && i + 1 < g_arena.count && !blocks[i + 1].used) {
+        blocks[i + 1].at -= cut;
+        blocks[i + 1].len += cut;
+    } else if (ok && g_arena.count < ARENA_MAX_BLOCKS) {
+        std::memmove(&blocks[i + 2], &blocks[i + 1], (g_arena.count - i - 1) * sizeof(ArenaBlock));
+        blocks[i + 1] = {at + keep, cut, false};
+        g_arena.count++;
+    } else {
+        ok = false;
+    }
+    if (ok) {
+        blocks[i].len = keep;
+        g_arena.free_bytes += cut;
+    }
+    LWP_MutexUnlock(g_arena.lock);
+    return ok;
+}
+
+static void arena_own(Texture* t) {
+    if (t == &g_screen || t == &g_scratch || !arena_owns(t->data)) return;
+    uint32_t at = (uint32_t)(t->data - g_arena.base);
+    LWP_MutexLock(g_arena.lock);
+    ArenaBlock* blocks = g_arena.blocks;
+    size_t i = (size_t)(std::lower_bound(blocks, blocks + g_arena.count, at, [](const ArenaBlock& b, uint32_t v) { return b.at < v; }) - blocks);
+    if (i < g_arena.count && blocks[i].at == at && blocks[i].used) blocks[i].owner = t;
+    LWP_MutexUnlock(g_arena.lock);
+}
+
+static void idle();
+static void init_obj(Texture* t, int tw, int th);
+
+// Joins free blocks into one of at least `need` bytes by sliding the textures between them down, choosing the stretch with
+// the least to move. Blocks without an owner stay put, as pointers to them are held elsewhere.
+static bool arena_compact(size_t need) {
+    if (!g_arena.base || g_arena.free_bytes < need) return false;
+    idle();
+    LWP_MutexLock(g_arena.lock);
+    ArenaBlock* blocks = g_arena.blocks;
+    size_t from = 0, first = 0, last = 0;
+    uint32_t space = 0, moved = 0, least = UINT32_MAX;
+    for (size_t i = 0; i < g_arena.count; i++) {
+        const ArenaBlock& b = blocks[i];
+        if (b.used && !b.owner) {
+            from = i + 1;
+            space = moved = 0;
+            continue;
+        }
+        (b.used ? moved : space) += b.len;
+        while (from < i && (blocks[from].used || space - blocks[from].len >= need)) {
+            (blocks[from].used ? moved : space) -= blocks[from].len;
+            from++;
+        }
+        if (space >= need && moved < least) {
+            least = moved;
+            first = from;
+            last = i;
+        }
+    }
+    bool ok = least != UINT32_MAX;
+    if (ok) {
+        uint32_t at = blocks[first].at, end = blocks[last].at + blocks[last].len;
+        size_t n = first;
+        for (size_t i = first; i <= last; i++) {
+            if (!blocks[i].used) continue;
+            ArenaBlock b = blocks[i];
+            Texture* t = b.owner;
+            if (b.at != at) {
+                if (t->target) DCInvalidateRange(t->data, t->bytes);
+                std::memmove(g_arena.base + at, t->data, t->bytes);
+                t->data = g_arena.base + at;
+                DCFlushRange(t->data, t->bytes);
+                init_obj(t, t->tw, t->th);
+                b.at = at;
+            }
+            blocks[n++] = b;
+            at += b.len;
+        }
+        blocks[n++] = {at, end - at, false};
+        std::memmove(&blocks[n], &blocks[last + 1], (g_arena.count - last - 1) * sizeof(ArenaBlock));
+        g_arena.count -= last + 1 - n;
+        g_invalidate = true;
+    }
+    LWP_MutexUnlock(g_arena.lock);
+    return ok;
+}
+
 void* alloc(size_t bytes) {
     size_t n = bytes ? (bytes + 31) & ~(size_t)31 : 32;
     if (n >= ARENA_MIN_BLOCK) {
         if (void* p = arena_alloc(n)) return p;
+        if (n >= ARENA_PAGE && arena_compact(n)) {
+            if (void* p = arena_alloc(n)) return p;
+        }
+        if (n >= ARENA_PAGE && g_arena.base) return nullptr;
     }
     return memalign(32, n);
 }
@@ -216,7 +331,8 @@ static uint32_t expand(Format f, const uint8_t* p, const uint32_t* pal) {
 }
 
 static void init_obj(Texture* t, int tw, int th) {
-    GX_InitTexObj(&t->obj, t->data, (u16)tw, (u16)th, GX_TF_RGBA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+    if (t->indexed) GX_InitTexObjCI(&t->obj, t->data, (u16)tw, (u16)th, GX_TF_CI8, GX_CLAMP, GX_CLAMP, GX_FALSE, GX_TLUT0);
+    else GX_InitTexObj(&t->obj, t->data, (u16)tw, (u16)th, t->compact ? GX_TF_RGB5A3 : GX_TF_RGBA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
     GX_InitTexObjLOD(&t->obj, GX_NEAR, GX_NEAR, 0.0f, 0.0f, 0.0f, GX_FALSE, GX_FALSE, GX_ANISO_1);
 }
 
@@ -231,6 +347,7 @@ static bool texture_alloc(Texture* t, int w, int h) {
 }
 
 static void texture_ready(Texture* t) {
+    arena_own(t);
     DCFlushRange(t->data, t->bytes);
     g_invalidate = true;
     init_obj(t, t->tw, t->th);
@@ -300,6 +417,112 @@ Texture* target_create(int w, int h) {
     return t;
 }
 
+static inline uint16_t pack_texel(int r, int g, int b, int a) {
+    if (a >= 248) return (uint16_t)(0x8000 | ((r * 31 + 127) / 255) << 10 | ((g * 31 + 127) / 255) << 5 | (b * 31 + 127) / 255);
+    return (uint16_t)(((a * 7 + 127) / 255) << 12 | ((r * 15 + 127) / 255) << 8 | ((g * 15 + 127) / 255) << 4 | (b * 15 + 127) / 255);
+}
+
+// Both formats store 4x4 tiles in the same order and the 16-bit ones are half as big, so src and dst may be the same.
+static void pack_tiles(const uint8_t* src, uint8_t* dst, size_t tiles) {
+    for (size_t n = 0; n < tiles; n++) {
+        uint8_t s[64];
+        std::memcpy(s, src + n * 64, 64);
+        uint16_t* d = (uint16_t*)(dst + n * 32);
+        for (int k = 0; k < 16; k++) d[k] = pack_texel(s[k * 2 + 1], s[k * 2 + 32], s[k * 2 + 33], s[k * 2]);
+    }
+}
+
+constexpr int PALETTE = 256;
+
+// Turns 16-bit texels into palette indices followed by the palette, in place. Leaves them alone if there are too many colours.
+static bool index_tiles(uint8_t* data, int stride, int rows) {
+    if (stride % 8 || rows % 4) return false;
+    size_t count = (size_t)stride * rows;
+    const uint16_t* texels = (const uint16_t*)data;
+    uint16_t pal[PALETTE] = {}, keys[1024];
+    int16_t at[1024];
+    std::fill(at, at + 1024, (int16_t)-1);
+    int used = 0;
+    auto find = [&](uint16_t v) {
+        uint32_t h = (v * 40503u >> 6) & 1023;
+        while (at[h] >= 0 && keys[h] != v) h = (h + 1) & 1023;
+        return h;
+    };
+    for (size_t i = 0; i < count; i++) {
+        if (i && texels[i] == texels[i - 1]) continue;
+        uint32_t h = find(texels[i]);
+        if (at[h] >= 0) continue;
+        if (used == PALETTE) return false;
+        keys[h] = texels[i];
+        at[h] = (int16_t)used;
+        pal[used++] = texels[i];
+    }
+    // One 8x4 tile of indices comes from two 4x4 tiles of texels next to each other.
+    for (size_t n = 0; n < count / 32; n++) {
+        uint16_t s[32];
+        std::memcpy(s, data + n * 64, 64);
+        uint8_t* d = data + n * 32;
+        for (int k = 0; k < 16; k++) {
+            int to = (k >> 2) * 8 + (k & 3);
+            d[to] = (uint8_t)at[find(s[k])];
+            d[to + 4] = (uint8_t)at[find(s[k + 16])];
+        }
+    }
+    std::memcpy(data + count, pal, sizeof(pal));
+    return true;
+}
+
+static size_t indexed_bytes(int stride, int rows) { return (size_t)stride * rows + PALETTE * 2; }
+
+void* staging(size_t bytes) { return bytes <= STAGING_BYTES ? g_staging : nullptr; }
+
+size_t texture_pack(int stride, int rows, void* pixels) {
+    uint8_t* p = (uint8_t*)pixels;
+    pack_tiles(p, p, (size_t)stride * rows / 16);
+    return index_tiles(p, stride, rows) ? indexed_bytes(stride, rows) : (size_t)stride * rows * 2;
+}
+
+Texture* texture_compact(int w, int h, int stride, int rows, const void* packed, size_t bytes, void* data) {
+    Texture* t = new Texture();
+    t->w = w;
+    t->h = h;
+    t->tw = stride;
+    t->th = rows;
+    t->bytes = bytes;
+    t->data = (uint8_t*)data;
+    t->compact = true;
+    t->indexed = bytes == indexed_bytes(stride, rows);
+    std::memcpy(t->data, packed, bytes);
+    texture_ready(t);
+    return t;
+}
+
+size_t texture_soft(Texture* t) {
+    if (t->soft >= 0) return (size_t)t->soft;
+    int n = 0;
+    size_t tiles = t->compact || t->target ? 0 : t->bytes / 64;
+    for (size_t i = 0; i < tiles; i++) {
+        const uint8_t* tile = t->data + i * 64;
+        for (int k = 0; k < 32; k += 2) n += tile[k] > 0 && tile[k] < 248;
+    }
+    t->soft = n;
+    return (size_t)n;
+}
+
+uint32_t texture_texel(const Texture* t, int x, int y) {
+    if (!t->compact) return get_texel(t->data, t->tw, x, y);
+    int v;
+    if (t->indexed) {
+        size_t at = ((size_t)(y >> 2) * (size_t)(t->tw >> 3) + (size_t)(x >> 3)) * 32 + (size_t)((y & 3) * 8 + (x & 7));
+        v = ((const uint16_t*)(t->data + (size_t)t->tw * t->th))[t->data[at]];
+    } else {
+        size_t at = ((size_t)(y >> 2) * (size_t)(t->tw >> 2) + (size_t)(x >> 2)) * 16 + (size_t)((y & 3) * 4 + (x & 3));
+        v = ((const uint16_t*)t->data)[at];
+    }
+    if (v & 0x8000) return rgba(((v >> 10) & 31) * 255 / 31, ((v >> 5) & 31) * 255 / 31, (v & 31) * 255 / 31, 255);
+    return rgba(((v >> 8) & 15) * 17, ((v >> 4) & 15) * 17, (v & 15) * 17, ((v >> 12) & 7) * 255 / 7);
+}
+
 static bool referenced(const Texture* t) {
     for (const Cmd& c : g_cmds) {
         if (c.tex == t) return true;
@@ -311,6 +534,18 @@ static void idle() {
     if (!g_busy) return;
     GX_DrawDone();
     g_busy = false;
+}
+
+// Draws already queued for the page read the new format when they run, so only draws the GPU is busy with matter.
+bool texture_shrink(Texture* t) {
+    if (!t || t->target || t->compact || !arena_owns(t->data)) return false;
+    idle();
+    t->bytes = texture_pack(t->tw, t->th, t->data);
+    t->compact = true;
+    t->indexed = t->bytes == indexed_bytes(t->tw, t->th);
+    texture_ready(t);
+    arena_shrink(t->data, t->bytes);
+    return true;
 }
 
 void texture_destroy(Texture* t) {
@@ -444,6 +679,11 @@ static void bind(Texture* t, bool smooth) {
         g_invalidate = false;
     }
     GX_InitTexObjFilterMode(&t->obj, smooth ? GX_LINEAR : GX_NEAR, smooth ? GX_LINEAR : GX_NEAR);
+    if (t->indexed) {
+        GXTlutObj pal;
+        GX_InitTlutObj(&pal, t->data + (size_t)t->tw * t->th, GX_TL_RGB5A3, PALETTE);
+        GX_LoadTlut(&pal, GX_TLUT0);
+    }
     GX_LoadTexObj(&t->obj, GX_TEXMAP0);
 }
 
@@ -578,6 +818,10 @@ static void resolve() {
     g_verts.clear();
 }
 
+void flush() {
+    if (g_mode) resolve();
+}
+
 static void present() {
     set_format(false);
     project(0, 0, SCREEN_W, SCREEN_H);
@@ -668,6 +912,7 @@ void init() {
         g_mode = nullptr;
         return;
     }
+    g_staging = (uint8_t*)alloc(STAGING_BYTES);
     std::memset(g_screen.data, 0, g_screen.bytes);
     g_screen.target = true;
     texture_ready(&g_screen);
