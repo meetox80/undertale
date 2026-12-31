@@ -249,7 +249,19 @@ void animate_sprite(double& index, double speed, int speed_type, int sprite) {
     index += speed_type == 0 ? speed / fps : speed;
 }
 
+// Every new depth an instance gets makes a layer. Moving on leaves it empty, and they slow the room down when they pile up.
+static bool unused(const Layer& l) {
+    if (!l.managed || !l.elements.empty()) return false;
+    return l.visible && l.shader < 0 && l.x == 0 && l.y == 0 && l.hspeed == 0 && l.vspeed == 0 && l.script_begin.is_undef() && l.script_end.is_undef();
+}
+
+static void drop_empty_layers() {
+    std::vector<Layer>& all = R->layers;
+    all.erase(std::remove_if(all.begin(), all.end(), unused), all.end());
+}
+
 void layers_step() {
+    drop_empty_layers();
     static std::vector<int> animated;
     static const void* seen_room = nullptr;
     static uint32_t seen_serial = 0;

@@ -1619,7 +1619,7 @@ static void bake_build(TileBake& b, const Layer& l) {
 }
 
 TileBake* tile_bake_get(const TilePass& p, const Layer& l) {
-    if (!p.on) return nullptr;
+    if (!p.on || l.elements.size() < BAKE_MIN_TILES) return nullptr;
     TileBake& b = g_bakes[l.id];
     if (b.busy) return nullptr;
     if (!b.built || tile_bake_stale(b, l)) bake_build(b, l);
