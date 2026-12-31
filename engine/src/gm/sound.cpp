@@ -33,6 +33,11 @@ constexpr size_t CACHE_ALL = 4u << 20;
 #endif
 constexpr double MIN_PITCH = 1.0 / 256;
 constexpr double MAX_PITCH = 256;
+#if !defined(__NDS__)
+constexpr int GAIN_BITS = 12;
+constexpr double MAX_GAIN = 15;
+constexpr int RAMP_FRAMES = 64;
+#endif
 
 struct Pcm {
     std::vector<int16_t> data;
@@ -574,43 +579,76 @@ static double asset_length(Asset& a) {
 #if !defined(__NDS__)
 static inline int16_t clamp16(int v) { return (int16_t)std::max(-32768, std::min(32767, v)); }
 
-static bool fetch(Voice& v, int16_t out[2]) {
-    if (v.pcm) {
-        const Pcm& p = *v.pcm;
-        size_t n = p.frames();
-        size_t i = (size_t)v.pos;
+static inline int blend(int a, int b, int f) { return a + (((b - a) * f + (1 << 14)) >> 15); }
+
+static inline int scale(int s, int k) { return (s * k + (1 << (GAIN_BITS - 1))) >> GAIN_BITS; }
+
+static int fixed_gain(double g) { return (int)(std::min(g, MAX_GAIN) * (1 << GAIN_BITS) + 0.5); }
+
+PORT_HOT static void mix_pcm(Voice& v, int* acc, int frames, uint32_t step, int kl, int kr) {
+    const Pcm& p = *v.pcm;
+    const int16_t* data = p.data.data();
+    size_t stride = (size_t)std::max(1, p.channels), right = stride > 1 ? 1 : 0, n = p.frames();
+    size_t i = (size_t)v.pos;
+    uint32_t frac = (uint32_t)((v.pos - (double)i) * 65536.0);
+    while (frames > 0) {
         if (i >= n) {
-            if (!v.loop || n == 0) return false;
-            v.pos = std::fmod(v.pos, (double)n);
-            i = (size_t)v.pos;
+            if (!v.loop || n == 0) {
+                v.done = true;
+                break;
+            }
+            i %= n;
         }
-        size_t j = i + 1 < n ? i + 1 : (v.loop ? 0 : i);
-        double f = v.pos - (double)i;
-        for (int c = 0; c < 2; c++) {
-            int cc = p.channels > 1 ? c : 0;
-            int a = p.data[i * p.channels + cc], b = p.data[j * p.channels + cc];
-            out[c] = (int16_t)(a + (b - a) * f);
+        const int16_t* a = data + i * stride;
+        const int16_t* b = a + stride;
+        int run = 1;
+        if (i + 1 < n) run = (int)std::min<uint64_t>((uint64_t)frames, (((uint64_t)(n - 1 - i) << 16) - frac + step - 1) / step);
+        else b = v.loop ? data : a;
+        frames -= run;
+        for (; run > 0; run--) {
+            int f = (int)(frac >> 1);
+            acc[0] += scale(blend(a[0], b[0], f), kl);
+            acc[1] += scale(blend(a[right], b[right], f), kr);
+            acc += 2;
+            frac += step;
+            size_t skip = frac >> 16;
+            frac &= 0xFFFF;
+            i += skip;
+            a += skip * stride;
+            b += skip * stride;
         }
-        return true;
     }
+    v.pos = (double)i + (double)frac / 65536.0;
+}
+
+PORT_HOT static void mix_stream(Voice& v, int* acc, int frames, uint32_t step, int kl, int kr) {
     Stream& s = *v.stream;
-    while (v.pos >= 1.0) {
-        v.last[0] = v.next[0];
-        v.last[1] = v.next[1];
-        if (s.at >= s.have && !stream_fill(s)) {
-            if (!v.loop) return false;
-            stream_seek(s, 0);
-            if (!stream_fill(s)) return false;
+    uint32_t frac = (uint32_t)(v.pos * 65536.0);
+    for (; frames > 0; frames--) {
+        while (frac >= 65536) {
+            v.last[0] = v.next[0];
+            v.last[1] = v.next[1];
+            if (s.at >= s.have && !stream_fill(s)) {
+                if (v.loop) stream_seek(s, 0);
+                if (!v.loop || !stream_fill(s)) {
+                    v.done = true;
+                    return;
+                }
+            }
+            const int16_t* in = s.buf + s.at * s.channels;
+            v.next[0] = in[0];
+            v.next[1] = s.channels > 1 ? in[1] : in[0];
+            s.at++;
+            s.frame++;
+            frac -= 65536;
         }
-        int16_t* f = s.buf + s.at * s.channels;
-        v.next[0] = f[0];
-        v.next[1] = s.channels > 1 ? f[1] : f[0];
-        s.at++;
-        s.frame++;
-        v.pos -= 1.0;
+        int f = (int)(frac >> 1);
+        acc[0] += scale(blend(v.last[0], v.next[0], f), kl);
+        acc[1] += scale(blend(v.last[1], v.next[1], f), kr);
+        acc += 2;
+        frac += step;
     }
-    for (int c = 0; c < 2; c++) out[c] = (int16_t)(v.last[c] + (v.next[c] - v.last[c]) * v.pos);
-    return true;
+    v.pos = (double)frac / 65536.0;
 }
 
 #endif
@@ -665,17 +703,14 @@ PORT_HOT static void mix(int16_t* out, int frames) {
         else if (v.emitter >= 0) place(g_emitters[v.emitter], channels == 1, l, r);
         double k = a.gain.value * a.base * g_groups[a.group].gain.value * g_master;
         double inc = (double)rate / audio_out::RATE * std::max(MIN_PITCH, std::min(MAX_PITCH, v.pitch * a.pitch));
-        for (int i = 0; i < frames; i++) {
-            int16_t s[2];
-            if (!fetch(v, s)) {
-                v.done = true;
-                break;
-            }
-            v.pos += inc;
-            v.gain.advance(1);
-            double g = v.gain.value * k;
-            g_acc[(size_t)i * 2] += (int)(s[0] * g * l);
-            g_acc[(size_t)i * 2 + 1] += (int)(s[1] * g * r);
+        uint32_t step = (uint32_t)std::max(1.0, inc * 65536.0 + 0.5);
+        for (int at = 0; at < frames && !v.done;) {
+            int n = v.gain.step == 0 ? frames - at : std::min(frames - at, RAMP_FRAMES);
+            int kl = fixed_gain(v.gain.value * k * l), kr = fixed_gain(v.gain.value * k * r);
+            if (v.pcm) mix_pcm(v, &g_acc[(size_t)at * 2], n, step, kl, kr);
+            else mix_stream(v, &g_acc[(size_t)at * 2], n, step, kl, kr);
+            v.gain.advance(n);
+            at += n;
         }
     }
     for (Asset& a : g_assets) a.gain.advance(frames);
