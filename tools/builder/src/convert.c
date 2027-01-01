@@ -115,9 +115,9 @@ static void write_sheet(void* ctx, int index, const Sheet* s) {
     Pak* p = pw->pak;
     uint32_t pal_at = 0;
     align4(p);
-    if (s->has_palette) {
+    if (s->palette) {
         pal_at = tell(p);
-        for (int k = 0; k < 256; k++) put32(p, s->palette[k]);
+        for (int k = 0; k < s->ncolors; k++) put32(p, s->palette[k]);
     }
     const uint32_t entry[SHEET_ENTRY / 4] = {
         (uint32_t)s->lw, (uint32_t)s->lh, (uint32_t)s->w, (uint32_t)s->h, (uint32_t)s->format, (uint32_t)s->stride,
@@ -417,6 +417,7 @@ static void menu_logo(const Win* w, Buf* out) {
         for (int i = 0; i < 256; i++) buf_u32(out, sh.palette[i]);
         buf_put(out, sh.data.data, sh.data.len);
         buf_free(&sh.data);
+        free(sh.palette);
         return;
     }
 }
@@ -460,7 +461,7 @@ int convert_win(const char* path, const char* prefix, Pak* pak, Buf* menu_logo_o
     if (nlogos) write_menu_sprites(pak, logos, nlogos);
     if (audo) write_audio(pak, &w, audo);
     if (nds) write_plnk(pak, &w, path);
-    if (nds || g_target->id == TARGET_PS2) write_ptxt(pak, &w, tail, path);
+    if (nds || g_target->id == TARGET_PS2 || g_target->id == TARGET_WII) write_ptxt(pak, &w, tail, path);
     uint8_t total[4];
     set32(total, tell(pak) - 8);
     pak_patch(pak, 4, total, 4);

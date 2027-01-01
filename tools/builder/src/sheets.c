@@ -219,11 +219,25 @@ static void put_texel(uint8_t* raw, int stride, int rows, int c, int r, const ui
     }
 }
 
-static int find_color(const uint32_t* pal, int n, uint32_t c) {
-    for (int i = 0; i < n; i++) {
-        if (pal[i] == c) return i;
+#define FEW_COLORS 256
+#define COLOR_SLOTS 16384
+
+typedef struct {
+    uint32_t* colors;
+    int count, limit;
+    int16_t slot[COLOR_SLOTS];
+} ColorSet;
+
+static int color_index(ColorSet* set, uint32_t c) {
+    uint32_t at = (c ^ c >> 15) * 2654435761u >> 18;
+    while (set->slot[at] >= 0) {
+        if (set->colors[set->slot[at]] == c) return set->slot[at];
+        at = (at + 1) & (COLOR_SLOTS - 1);
     }
-    return -1;
+    if (set->count == set->limit) return -1;
+    set->colors[set->count] = c;
+    set->slot[at] = (int16_t)set->count;
+    return set->count++;
 }
 
 #define BAND 8
@@ -295,9 +309,13 @@ static void paint(const Painter* p, int top, int rows, uint8_t* out) {
     halve(p->wide, p->lw, rows * 2, out);
 }
 
-static int try_palette(Sheet* s, const Painter* p, uint8_t* band, uint8_t** out) {
-    int count = 0;
-    uint8_t* idx = xmalloc((size_t)s->w * s->h);
+static uint16_t* try_palette(Sheet* s, const Painter* p, uint8_t* band, int limit) {
+    ColorSet* set = xmalloc(sizeof *set);
+    memset(set->slot, 0xFF, sizeof set->slot);
+    set->colors = xcalloc((size_t)limit, 4);
+    set->count = 0;
+    set->limit = limit;
+    uint16_t* idx = xmalloc((size_t)s->w * s->h * sizeof *idx);
     int last = -1;
     uint32_t last_c = 0;
     for (int y = 0; y < s->h; y += BAND) {
@@ -306,23 +324,22 @@ static int try_palette(Sheet* s, const Painter* p, uint8_t* band, uint8_t** out)
         for (size_t i = 0; i < (size_t)s->w * (size_t)rows; i++) {
             const uint8_t* q = band + i * 4;
             uint32_t c = q[3] ? ((uint32_t)q[0] | ((uint32_t)q[1] << 8) | ((uint32_t)q[2] << 16) | ((uint32_t)q[3] << 24)) : 0;
-            int k = (last >= 0 && c == last_c) ? last : find_color(s->palette, count, c);
+            int k = (last >= 0 && c == last_c) ? last : color_index(set, c);
             if (k < 0) {
-                if (count == 256) {
-                    free(idx);
-                    return 0;
-                }
-                s->palette[count] = c;
-                k = count++;
+                free(set->colors);
+                free(set);
+                free(idx);
+                return NULL;
             }
             last = k;
             last_c = c;
-            idx[(size_t)y * s->w + i] = (uint8_t)k;
+            idx[(size_t)y * s->w + i] = (uint16_t)k;
         }
     }
-    for (int i = count; i < 256; i++) s->palette[i] = 0;
-    *out = idx;
-    return 1;
+    s->palette = set->colors;
+    s->ncolors = set->count <= FEW_COLORS ? FEW_COLORS : limit;
+    free(set);
+    return idx;
 }
 
 #define NDS_ALPHA_CUT 102
@@ -473,10 +490,10 @@ static void encode_nds(Sheet* s, const uint8_t* px) {
         }
         map[c] = (uint8_t)(best + 1);
     }
-    s->palette[0] = 0;
+    s->palette = xcalloc(FEW_COLORS, 4);
+    s->ncolors = FEW_COLORS;
     for (int i = 0; i < 255; i++) s->palette[i + 1] = i < npal ? expand555(pal[i]) : 0;
     s->format = 4;
-    s->has_palette = 1;
     s->stride = pow2_at_least(s->w, 8);
     s->rows = pow2_at_least(s->h, 8);
     size_t raw_len = (size_t)s->stride * s->rows;
@@ -515,16 +532,22 @@ static void squash(mz_stream* z, Buf* out, const uint8_t* p, size_t n, int flush
     } while (flush == MZ_FINISH ? st != MZ_STREAM_END : z->avail_in > 0);
 }
 
-static void pack_indexed(Sheet* s, const uint8_t* idx, mz_stream* z) {
-    s->format = 4;
-    s->has_palette = 1;
-    s->stride = round_up(s->w, 16);
-    s->rows = round_up(s->h, 8);
-    s->raw_len = (uint32_t)s->stride * (uint32_t)s->rows;
+static void pack_indexed(Sheet* s, const uint16_t* idx, mz_stream* z) {
+    const int gx = g_target->layout == TEX_GX, bytes = s->ncolors > FEW_COLORS ? 2 : 1;
+    const int tw = gx ? 8 / bytes : 16, th = gx ? 4 : 8;
+    s->format = bytes == 2 ? 5 : 4;
+    s->stride = round_up(s->w, tw);
+    s->rows = round_up(s->h, th);
+    s->raw_len = (uint32_t)s->stride * (uint32_t)s->rows * (uint32_t)bytes;
     uint8_t* raw = xcalloc(s->raw_len, 1);
-    for (int r = 0; r < s->h; r++) {
-        for (int c = 0; c < s->w; c++) {
-            raw[((size_t)(r / 8) * (size_t)(s->stride / 16) + (size_t)(c / 16)) * 128 + (size_t)(r % 8) * 16 + (size_t)(c % 16)] = idx[(size_t)r * s->w + c];
+    for (int r = 0; r < s->rows; r++) {
+        if (r >= s->h && !gx) break;
+        for (int c = 0; c < s->stride; c++) {
+            if (c >= s->w && !gx) break;
+            uint16_t v = idx[(size_t)(r < s->h ? r : s->h - 1) * s->w + (c < s->w ? c : s->w - 1)];
+            uint8_t* d = raw + (((size_t)(r / th) * (size_t)(s->stride / tw) + (size_t)(c / tw)) * (size_t)th + (size_t)(r % th)) * (size_t)(tw * bytes) + (size_t)(c % tw * bytes);
+            if (bytes == 2) *d++ = (uint8_t)(v >> 8);
+            *d = (uint8_t)v;
         }
     }
     squash(z, &s->data, raw, s->raw_len, MZ_FINISH);
@@ -577,12 +600,11 @@ static void encode(Sheet* s, Painter* p, int den) {
     s->h = half ? s->lh / 2 : s->lh;
     if (half) p->wide = xmalloc((size_t)s->lw * BAND * 2 * 4);
     uint8_t* band = xmalloc((size_t)s->w * BAND * 4);
-    uint8_t* idx = NULL;
-    int indexed = g_target->palette && try_palette(s, p, band, &idx);
+    uint16_t* idx = g_target->palette ? try_palette(s, p, band, g_target->palette) : NULL;
     mz_stream z;
     memset(&z, 0, sizeof z);
     if (mz_deflateInit(&z, 6) != MZ_OK) fatal("out of memory while compressing textures");
-    if (indexed) pack_indexed(s, idx, &z);
+    if (idx) pack_indexed(s, idx, &z);
     else pack_texels(s, p, band, &z);
     mz_deflateEnd(&z);
     free(idx);
@@ -929,6 +951,8 @@ static void page_job(void* ctx, int page) {
             if (j->a->sheets[i].page != j->next) continue;
             j->sink(j->ctx, i, &j->a->sheets[i]);
             buf_free(&j->a->sheets[i].data);
+            free(j->a->sheets[i].palette);
+            j->a->sheets[i].palette = NULL;
         }
     }
     mutex_unlock(j->lock);
@@ -1085,7 +1109,10 @@ int atlas_add_unscaled(const Win* w, Atlas* a, int page, int sx, int sy, int sw,
 }
 
 void atlas_free(Atlas* a) {
-    for (int i = 0; i < a->nsheets; i++) buf_free(&a->sheets[i].data);
+    for (int i = 0; i < a->nsheets; i++) {
+        buf_free(&a->sheets[i].data);
+        free(a->sheets[i].palette);
+    }
     free(a->sheets);
     free(a->regions);
     free(a->pieces);

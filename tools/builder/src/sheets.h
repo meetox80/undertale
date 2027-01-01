@@ -33,8 +33,8 @@ typedef struct {
     int num;
     Buf data;
     uint32_t raw_len;
-    uint32_t palette[256];
-    int has_palette;
+    uint32_t* palette;
+    int ncolors;
     uint8_t* work;
 } Sheet;
 
