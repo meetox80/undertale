@@ -6,7 +6,7 @@ namespace gm {
 
 void input_frame();
 void input_inject(uint32_t buttons);
-void input_update();
+void input_update(bool drawn);
 bool key_down(int k);
 bool key_pressed(int k);
 bool key_released(int k);

@@ -77,8 +77,12 @@ bool pad_pressed(int button) { return button >= PAD_BASE && button < PAD_BASE + 
 
 bool pad_released(int button) { return button >= PAD_BASE && button < PAD_BASE + PAD_COUNT && !g_pad[button - PAD_BASE] && g_pad_prev[button - PAD_BASE]; }
 
-void input_update() {
+void input_update(bool drawn) {
     std::memcpy(g_prev, g_down, sizeof g_down);
+    if (!drawn && !g_hold) {
+        std::memcpy(g_pad_prev, g_pad, sizeof g_pad);
+        return;
+    }
     uint32_t b = g_hold ? 0 : (plat::buttons() | g_latched);
     g_latched = 0;
     pad_update(b);

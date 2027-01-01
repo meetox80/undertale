@@ -1219,19 +1219,21 @@ void run_game() {
 #if defined(__NDS__)
         if (step_cost * R->room_speed >= 1.0) acc = std::min(acc, 1.0);
 #endif
+        if (acc > 5.0) acc = 1.0;
         while (acc >= 1.0 && plat::running()) {
             acc -= 1.0;
-            input_update();
+            const bool drawn = !realtime || acc < 1.0;
+            input_update(drawn);
             crumb::phase("sound");
             sound_update();
             crumb::phase("video");
             video_step();
 #if defined(__NDS__)
             double step_from = plat::time_seconds();
-            step(!realtime || acc < 1.0);
+            step(drawn);
             step_cost = plat::time_seconds() - step_from;
 #else
-            step(!realtime || acc < 1.0);
+            step(drawn);
 #endif
             announce_gamepad();
             script_room_step();
@@ -1248,7 +1250,6 @@ void run_game() {
                 change_room();
                 g_prof.phase[PROF_ROOM] += plat::time_seconds() - t0;
             }
-            if (acc > 4) acc = 0;
         }
         plat::frame_end();
     }
