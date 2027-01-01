@@ -274,6 +274,7 @@ std::string struct_string(Instance* o);
 std::string method_string(Method* m);
 double to_real(const Value& v);
 bool equal(const Value& a, const Value& b);
+bool loosely_equal(const Value& a, const Value& b);
 int compare(const Value& a, const Value& b);
 
 Value array_get(const Value& arr, int index);

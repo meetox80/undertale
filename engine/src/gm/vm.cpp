@@ -1382,8 +1382,8 @@ static bool cmp(int kind, const Value& a, const Value& b) {
     switch (kind) {
         case 1: return compare(a, b) < 0;
         case 2: return compare(a, b) <= 0;
-        case 3: return equal(a, b);
-        case 4: return !equal(a, b);
+        case 3: return loosely_equal(a, b);
+        case 4: return !loosely_equal(a, b);
         case 5: return compare(a, b) >= 0;
         case 6: return compare(a, b) > 0;
     }

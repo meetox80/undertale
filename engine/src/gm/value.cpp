@@ -158,13 +158,54 @@ bool equal(const Value& a, const Value& b) {
     return real_cmp(a.num(), b.num()) == 0;
 }
 
+static bool text_number(const std::string& s, double& out) {
+    auto digit = [&](size_t k) { return k < s.size() && s[k] >= '0' && s[k] <= '9'; };
+    size_t from = s.find_first_not_of(" \t\r\n\v\f");
+    if (from == std::string::npos) return false;
+    size_t at = from;
+    if (s[at] == '-' || s[at] == '+') at++;
+    const size_t whole = at;
+    while (digit(at)) at++;
+    if (at < s.size() && s[at] == '.' && digit(at + 1)) {
+        at++;
+        while (digit(at)) at++;
+    }
+    if (at == whole) return false;
+    if (at < s.size() && (s[at] == 'e' || s[at] == 'E')) {
+        size_t power = at + 1;
+        if (power < s.size() && (s[power] == '-' || s[power] == '+')) power++;
+        if (digit(power)) {
+            while (digit(power)) power++;
+            at = power;
+        }
+    }
+    out = std::strtod(s.substr(from, at - from).c_str(), nullptr);
+    return true;
+}
+
+static bool numeric(const Value& v, double& out) {
+    if (v.is_str()) return text_number(v.s->s, out);
+    if (v.k != Kind::Real && v.k != Kind::Int64) return false;
+    out = v.num();
+    return true;
+}
+
+bool loosely_equal(const Value& a, const Value& b) {
+    if (a.is_str() == b.is_str()) return equal(a, b);
+    double x, y;
+    return numeric(a, x) && numeric(b, y) && real_cmp(x, y) == 0;
+}
+
 int compare(const Value& a, const Value& b) {
     if (a.is_str() && b.is_str()) {
         int c = a.s->s.compare(b.s->s);
         return c < 0 ? -1 : (c > 0 ? 1 : 0);
     }
-    if (a.is_str()) return 1;
-    if (b.is_str()) return -1;
+    if (a.is_str() || b.is_str()) {
+        double x, y;
+        if (numeric(a, x) && numeric(b, y)) return real_cmp(x, y);
+        return a.is_str() ? 1 : -1;
+    }
     return real_cmp(a.num(), b.num());
 }
 
