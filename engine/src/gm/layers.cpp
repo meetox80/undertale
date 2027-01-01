@@ -66,6 +66,21 @@ Layer* layer_at_depth(double depth, bool create) {
     return &add_layer("_managed_" + real_string(depth), depth, true);
 }
 
+static bool plain_managed(const Layer& l) {
+    return l.managed && l.visible && l.x == 0 && l.y == 0 && l.hspeed == 0 && l.vspeed == 0 && l.shader < 0 && l.script_begin.is_undef() && l.script_end.is_undef();
+}
+
+static void move_layer(Layer& l, double depth) {
+    l.depth = depth;
+    l.name = "_managed_" + real_string(depth);
+    sort_layers();
+}
+
+static void drop_empty_layers() {
+    std::vector<Layer>& all = R->layers;
+    all.erase(std::remove_if(all.begin(), all.end(), [](const Layer& l) { return l.elements.empty() && plain_managed(l); }), all.end());
+}
+
 uint32_t g_tile_gen = 1;
 uint32_t g_anim_serial = 1;
 
@@ -121,7 +136,12 @@ void layers_set_depth(Instance* i, double depth) {
     if (!R->game->gms2() || i->is_struct || i->dead) return;
     Layer* cur = layer_by_id(i->layer);
     if (cur && cur->depth == depth) return;
-    Layer* l = layer_at_depth(depth, true);
+    Layer* l = layer_at_depth(depth, false);
+    if (!l && cur && cur->elements.size() == 1 && cur->elements[0] == i->element && plain_managed(*cur)) {
+        move_layer(*cur, depth);
+        return;
+    }
+    if (!l) l = layer_at_depth(depth, true);
     layers_place(i, l->id);
 }
 
@@ -255,6 +275,7 @@ void layers_step() {
     static uint32_t seen_serial = 0;
     static int seen_next = 0;
     static size_t seen_size = 0;
+    drop_empty_layers();
     for (Layer& l : R->layers) {
         l.x += l.hspeed;
         l.y += l.vspeed;
