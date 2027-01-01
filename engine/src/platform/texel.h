@@ -18,6 +18,10 @@ inline uint32_t expand(Format f, const uint8_t* p, const uint32_t* pal) {
     switch (f) {
         case Format::RGBA8888: return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
         case Format::T8: return pal ? pal[p[0]] : 0;
+        case Format::T16: {
+            const int k = (p[0] << 8) | p[1];
+            return pal && k < palette_colors(f) ? pal[k] : 0;
+        }
         case Format::RGBA4444: {
             uint16_t v = (uint16_t)(p[0] | (p[1] << 8));
             return rgba((v & 15) * 17, ((v >> 4) & 15) * 17, ((v >> 8) & 15) * 17, ((v >> 12) & 15) * 17);
@@ -52,6 +56,8 @@ inline const uint8_t* stored(const uint8_t* raw, int x, int y, int stride, int r
             return tmp;
         }
         case profile::TexLayout::GxTiled: {
+            if (bpp == 1) return raw + ((size_t)(y >> 2) * (size_t)(stride >> 3) + (size_t)(x >> 3)) * 32 + (size_t)((y & 3) * 8 + (x & 7));
+            if (bpp == 2) return raw + ((size_t)(y >> 2) * (size_t)(stride >> 2) + (size_t)(x >> 2)) * 32 + (size_t)((y & 3) * 4 + (x & 3)) * 2;
             const uint8_t* tile = raw + ((size_t)(y >> 2) * (size_t)(stride >> 2) + (size_t)(x >> 2)) * 64;
             size_t at = (size_t)((y & 3) * 4 + (x & 3)) * 2;
             tmp[0] = tile[at + 1];

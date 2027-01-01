@@ -9,7 +9,9 @@ namespace gfx {
 constexpr int SCREEN_W = profile::SCREEN_W;
 constexpr int SCREEN_H = profile::SCREEN_H;
 
-enum class Format : uint8_t { RGBA8888 = 0, RGBA4444 = 1, RGB565 = 2, RGBA5551 = 3, T8 = 4 };
+enum class Format : uint8_t { RGBA8888 = 0, RGBA4444 = 1, RGB565 = 2, RGBA5551 = 3, T8 = 4, T16 = 5 };
+
+constexpr int palette_colors(Format f) { return f == Format::T16 ? 4080 : 256; }
 
 enum Factor : uint8_t {
     F_ZERO = 1,
@@ -51,6 +53,16 @@ inline uint32_t rgba(int r, int g, int b, int a = 255) {
 
 void* alloc(size_t bytes);
 void release(void* p);
+
+#if defined(HW_RVL)
+bool compact(size_t bytes, size_t most_moved);
+void flush();
+void texels_ready(Texture* t);
+bool texture_pending(const Texture* t);
+Texture* texture_indexed(int w, int h, const uint32_t* px);
+uint32_t texel_at(const void* texture, int x, int y);
+extern bool (*reclaim)(size_t bytes);
+#endif
 
 #if defined(__NDS__)
 void* scratch(size_t bytes);

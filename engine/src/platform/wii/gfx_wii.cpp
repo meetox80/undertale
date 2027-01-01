@@ -1,4 +1,5 @@
 #include "../gfx.h"
+#include "../texel.h"
 #include "wii.h"
 
 #include <gccore.h>
@@ -32,7 +33,11 @@ struct Texture {
     uint8_t* data = nullptr;
     size_t bytes = 0;
     bool target = false;
+    bool stale = false;
+    Format format = Format::RGBA8888;
+    uint16_t* lut = nullptr;
     GXTexObj obj;
+    GXTexObj obj_ba;
 };
 
 struct Vtx {
@@ -71,8 +76,28 @@ static uint8_t g_mask = MASK_RGB | MASK_A;
 static std::vector<Cmd> g_cmds;
 static std::vector<Vtx> g_verts;
 static std::vector<Texture*> g_garbage;
+static std::vector<Texture*> g_live;
 
-constexpr size_t ARENA_KEEP = 16u << 20;
+constexpr u32 CACHE_EVEN = 0x00000;
+constexpr u32 CACHE_ODD = 0x80000;
+constexpr u32 CACHE_SIZE = 0x8000;
+constexpr u32 SMALL_LUTS = 0x90000;
+constexpr u32 SMALL_LUT_SIZE = 0x2000;
+constexpr int SMALL_LUT_PAIRS = 12;
+constexpr u32 LARGE_LUTS = 0xC0000;
+constexpr u32 LARGE_LUT_SIZE = 0x20000;
+constexpr int LUT_PAIRS = SMALL_LUT_PAIRS + 1;
+constexpr int LUT_UNIT = 16;
+
+static GXTexRegion g_cache[2];
+static GXTlutRegion g_lut_region[LUT_PAIRS * 2];
+static const Texture* g_lut_owner[LUT_PAIRS];
+static uint32_t g_lut_used[LUT_PAIRS];
+static uint32_t g_lut_clock = 0;
+static int g_tev = -1;
+bool (*reclaim)(size_t bytes) = nullptr;
+
+constexpr size_t ARENA_KEEP = 1u << 20;
 constexpr size_t ARENA_MIN_BLOCK = 32u << 10;
 constexpr uint32_t ARENA_UNIT = 32;
 constexpr size_t ARENA_MAX_BLOCKS = 4096;
@@ -110,7 +135,7 @@ static void arena_init() {
     LWP_MutexInit(&g_arena.lock, false);
 }
 
-static void* arena_alloc(size_t bytes) {
+static void* arena_alloc(size_t bytes, bool high) {
     if (!g_arena.base) return nullptr;
     uint32_t need = (uint32_t)((bytes + ARENA_UNIT - 1) / ARENA_UNIT * ARENA_UNIT);
     if (need == 0) need = ARENA_UNIT;
@@ -119,21 +144,29 @@ static void* arena_alloc(size_t bytes) {
     for (size_t i = 0; i < g_arena.count; i++) {
         const ArenaBlock& b = g_arena.blocks[i];
         if (b.used || b.len < need) continue;
-        if (best == g_arena.count || b.len < g_arena.blocks[best].len) best = i;
-        if (b.len == need) break;
+        if (high || best == g_arena.count || b.len < g_arena.blocks[best].len) best = i;
+        if (!high && b.len == need) break;
     }
     void* out = nullptr;
     if (best < g_arena.count) {
         ArenaBlock& b = g_arena.blocks[best];
         if (b.len > need && g_arena.count < ARENA_MAX_BLOCKS) {
             std::memmove(&g_arena.blocks[best + 2], &g_arena.blocks[best + 1], (g_arena.count - best - 1) * sizeof(ArenaBlock));
-            g_arena.blocks[best + 1] = {b.at + need, b.len - need, false};
+            const uint32_t rest = b.len - need;
             g_arena.count++;
-            b.len = need;
+            if (high) {
+                g_arena.blocks[best + 1] = {b.at + rest, need, false};
+                b.len = rest;
+                best++;
+            } else {
+                g_arena.blocks[best + 1] = {b.at + need, rest, false};
+                b.len = need;
+            }
         }
-        b.used = true;
-        g_arena.free_bytes -= b.len;
-        out = g_arena.base + b.at;
+        ArenaBlock& got = g_arena.blocks[best];
+        got.used = true;
+        g_arena.free_bytes -= got.len;
+        out = g_arena.base + got.at;
     }
     LWP_MutexUnlock(g_arena.lock);
     return out;
@@ -161,7 +194,8 @@ static void arena_release(void* p) {
 void* alloc(size_t bytes) {
     size_t n = bytes ? (bytes + 31) & ~(size_t)31 : 32;
     if (n >= ARENA_MIN_BLOCK) {
-        if (void* p = arena_alloc(n)) return p;
+        if (void* p = arena_alloc(n, false)) return p;
+        if (wii::small_free() < n + profile::HEAP_RESERVE) return nullptr;
     }
     return memalign(32, n);
 }
@@ -187,34 +221,6 @@ static inline uint32_t get_texel(const uint8_t* data, int tw, int x, int y) {
     return rgba(data[at + 1], data[at + 32], data[at + 33], data[at]);
 }
 
-static int bpp_of(Format f) {
-    switch (f) {
-        case Format::RGBA8888: return 4;
-        case Format::T8: return 1;
-        default: return 2;
-    }
-}
-
-static uint32_t expand(Format f, const uint8_t* p, const uint32_t* pal) {
-    switch (f) {
-        case Format::RGBA8888: return rgba(p[0], p[1], p[2], p[3]);
-        case Format::T8: return pal ? pal[p[0]] : 0;
-        case Format::RGBA4444: {
-            int v = p[0] | (p[1] << 8);
-            return rgba((v & 15) * 17, ((v >> 4) & 15) * 17, ((v >> 8) & 15) * 17, ((v >> 12) & 15) * 17);
-        }
-        case Format::RGB565: {
-            int v = p[0] | (p[1] << 8);
-            return rgba((v & 31) * 255 / 31, ((v >> 5) & 63) * 255 / 63, ((v >> 11) & 31) * 255 / 31, 255);
-        }
-        case Format::RGBA5551: {
-            int v = p[0] | (p[1] << 8);
-            return rgba((v & 31) * 255 / 31, ((v >> 5) & 31) * 255 / 31, ((v >> 10) & 31) * 255 / 31, (v >> 15) ? 255 : 0);
-        }
-    }
-    return 0;
-}
-
 static void init_obj(Texture* t, int tw, int th) {
     GX_InitTexObj(&t->obj, t->data, (u16)tw, (u16)th, GX_TF_RGBA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
     GX_InitTexObjLOD(&t->obj, GX_NEAR, GX_NEAR, 0.0f, 0.0f, 0.0f, GX_FALSE, GX_FALSE, GX_ANISO_1);
@@ -230,10 +236,31 @@ static bool texture_alloc(Texture* t, int w, int h) {
     return t->data != nullptr;
 }
 
+static void init_indexed(Texture* t) {
+    const u8 fmt = t->format == Format::T16 ? GX_TF_CI14 : GX_TF_CI8;
+    for (GXTexObj* o : {&t->obj, &t->obj_ba}) {
+        GX_InitTexObjCI(o, t->data, (u16)t->tw, (u16)t->th, fmt, GX_CLAMP, GX_CLAMP, GX_FALSE, 0);
+        GX_InitTexObjLOD(o, GX_NEAR, GX_NEAR, 0.0f, 0.0f, 0.0f, GX_FALSE, GX_FALSE, GX_ANISO_1);
+    }
+}
+
 static void texture_ready(Texture* t) {
     DCFlushRange(t->data, t->bytes);
     g_invalidate = true;
-    init_obj(t, t->tw, t->th);
+    if (t->lut) init_indexed(t);
+    else init_obj(t, t->tw, t->th);
+}
+
+static uint16_t* split_palette(const uint32_t* pal, int colors) {
+    uint16_t* lut = (uint16_t*)alloc((size_t)colors * 4);
+    if (!lut) return nullptr;
+    for (int k = 0; k < colors; k++) {
+        const uint32_t c = pal[k];
+        lut[k] = (uint16_t)((c & 0xFF00) | (c & 0xFF));
+        lut[colors + k] = (uint16_t)((c >> 24) << 8 | ((c >> 16) & 0xFF));
+    }
+    DCFlushRange(lut, (size_t)colors * 4);
+    return lut;
 }
 
 Texture* texture_create(int w, int h, int stride, int rows, Format fmt, void* pixels, uint32_t* palette) {
@@ -246,6 +273,22 @@ Texture* texture_create(int w, int h, int stride, int rows, Format fmt, void* pi
         t->bytes = (size_t)stride * rows * 4;
         t->data = (uint8_t*)pixels;
         release(palette);
+    } else if (palette && (fmt == Format::T8 || fmt == Format::T16)) {
+        t->lut = split_palette(palette, palette_colors(fmt));
+        release(palette);
+        if (!t->lut) {
+            plat::log("gfx: out of memory for the palette of a %dx%d texture", w, h);
+            release(pixels);
+            delete t;
+            return nullptr;
+        }
+        t->format = fmt;
+        t->w = w;
+        t->h = h;
+        t->tw = stride;
+        t->th = rows;
+        t->bytes = (size_t)stride * rows * bpp_of(fmt);
+        t->data = (uint8_t*)pixels;
     } else {
         if (!texture_alloc(t, w, h)) {
             plat::log("gfx: out of memory for a %dx%d texture", w, h);
@@ -264,13 +307,13 @@ Texture* texture_create(int w, int h, int stride, int rows, Format fmt, void* pi
         release(palette);
     }
     texture_ready(t);
+    g_live.push_back(t);
     return t;
 }
 
 Texture* texture_rgba(int w, int h, const uint32_t* px) {
     Texture* t = new Texture();
     if (!texture_alloc(t, std::max(1, w), std::max(1, h))) {
-        plat::log("gfx: out of memory for a %dx%d texture", w, h);
         delete t;
         return nullptr;
     }
@@ -278,6 +321,65 @@ Texture* texture_rgba(int w, int h, const uint32_t* px) {
         for (int x = 0; x < t->tw; x++) put_texel(t->data, t->tw, x, y, w > 0 && h > 0 ? px[(size_t)std::min(y, h - 1) * w + std::min(x, w - 1)] : 0);
     }
     texture_ready(t);
+    g_live.push_back(t);
+    return t;
+}
+
+Texture* texture_indexed(int w, int h, const uint32_t* px) {
+    if (w <= 0 || h <= 0) return nullptr;
+    const int limit = palette_colors(Format::T8);
+    uint32_t pal[256] = {};
+    uint32_t keys[1024];
+    int16_t ids[1024];
+    std::memset(ids, -1, sizeof ids);
+    auto find = [&](uint32_t c) {
+        uint32_t k = (c * 2654435761u) >> 22;
+        while (ids[k] >= 0 && keys[k] != c) k = (k + 1) & 1023;
+        return k;
+    };
+    const size_t count = (size_t)w * h;
+    int colors = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (i > 0 && px[i] == px[i - 1]) continue;
+        const uint32_t k = find(px[i]);
+        if (ids[k] >= 0) continue;
+        if (colors == limit) return nullptr;
+        keys[k] = px[i];
+        ids[k] = (int16_t)colors;
+        pal[colors++] = px[i];
+    }
+    const int tw = (w + 7) & ~7, th = (h + 3) & ~3;
+    const size_t bytes = (size_t)tw * th;
+    uint8_t* data = (uint8_t*)alloc(bytes);
+    uint16_t* lut = data ? split_palette(pal, limit) : nullptr;
+    if (!lut) {
+        release(data);
+        return nullptr;
+    }
+    uint32_t last = px[0];
+    uint8_t id = (uint8_t)ids[find(last)];
+    for (int y = 0; y < th; y++) {
+        const uint32_t* row = px + (size_t)std::min(y, h - 1) * w;
+        for (int x = 0; x < tw; x++) {
+            const uint32_t c = row[std::min(x, w - 1)];
+            if (c != last) {
+                last = c;
+                id = (uint8_t)ids[find(c)];
+            }
+            data[((size_t)(y >> 2) * (tw >> 3) + (x >> 3)) * 32 + (y & 3) * 8 + (x & 7)] = id;
+        }
+    }
+    Texture* t = new Texture();
+    t->format = Format::T8;
+    t->w = w;
+    t->h = h;
+    t->tw = tw;
+    t->th = th;
+    t->bytes = bytes;
+    t->data = data;
+    t->lut = lut;
+    texture_ready(t);
+    g_live.push_back(t);
     return t;
 }
 
@@ -290,13 +392,13 @@ Texture* target_create(int w, int h) {
     }
     Texture* t = new Texture();
     if (!texture_alloc(t, w, h)) {
-        plat::log("gfx: out of memory for a %dx%d target", w, h);
         delete t;
         return nullptr;
     }
     std::memset(t->data, 0, t->bytes);
     t->target = true;
     texture_ready(t);
+    g_live.push_back(t);
     return t;
 }
 
@@ -307,10 +409,22 @@ static bool referenced(const Texture* t) {
     return false;
 }
 
+bool texture_pending(const Texture* t) { return referenced(t); }
+
 static void idle() {
     if (!g_busy) return;
     GX_DrawDone();
     g_busy = false;
+}
+
+static void texture_free(Texture* t) {
+    for (const Texture*& owner : g_lut_owner) {
+        if (owner == t) owner = nullptr;
+    }
+    g_live.erase(std::remove(g_live.begin(), g_live.end(), t), g_live.end());
+    release(t->data);
+    release(t->lut);
+    delete t;
 }
 
 void texture_destroy(Texture* t) {
@@ -321,8 +435,7 @@ void texture_destroy(Texture* t) {
         return;
     }
     idle();
-    release(t->data);
-    delete t;
+    texture_free(t);
 }
 
 static void collect_garbage() {
@@ -334,10 +447,80 @@ static void collect_garbage() {
             g_garbage[keep++] = t;
             continue;
         }
-        release(t->data);
-        delete t;
+        texture_free(t);
     }
     g_garbage.resize(keep);
+}
+
+static Texture* texture_at(const uint8_t* data) {
+    auto it = std::lower_bound(g_live.begin(), g_live.end(), data, [](const Texture* t, const uint8_t* p) { return t->data < p; });
+    return it != g_live.end() && (*it)->data == data ? *it : nullptr;
+}
+
+static bool cheapest_span(size_t need, size_t most_moved, size_t& first, size_t& last) {
+    const uint32_t none = (uint32_t)std::min<size_t>(most_moved, g_arena.size) + 1;
+    uint32_t least = none;
+    for (size_t i = 0; i < g_arena.count; i++) {
+        if (g_arena.blocks[i].used) continue;
+        size_t room = 0;
+        uint32_t move = 0;
+        for (size_t k = i; k < g_arena.count && move < least; k++) {
+            const ArenaBlock& b = g_arena.blocks[k];
+            if (!b.used) room += b.len;
+            else if (texture_at(g_arena.base + b.at)) move += b.len;
+            else break;
+            if (room < need) continue;
+            least = move;
+            first = i;
+            last = k;
+            break;
+        }
+    }
+    return least != none;
+}
+
+static void close_gaps(size_t first, size_t last) {
+    ArenaBlock* blocks = g_arena.blocks;
+    const uint32_t end = blocks[last].at + blocks[last].len;
+    uint32_t at = blocks[first].at;
+    size_t out = first;
+    for (size_t k = first; k <= last; k++) {
+        const ArenaBlock b = blocks[k];
+        if (!b.used) continue;
+        Texture* t = texture_at(g_arena.base + b.at);
+        if (t->target) DCInvalidateRange(t->data, t->bytes);
+        t->data = g_arena.base + at;
+        std::memmove(t->data, g_arena.base + b.at, t->bytes);
+        texture_ready(t);
+        blocks[out++] = {at, b.len, true};
+        at += b.len;
+    }
+    blocks[out++] = {at, end - at, false};
+    std::memmove(&blocks[out], &blocks[last + 1], (g_arena.count - last - 1) * sizeof(ArenaBlock));
+    g_arena.count -= last + 1 - out;
+}
+
+bool compact(size_t bytes, size_t most_moved) {
+    const size_t need = (bytes + ARENA_UNIT - 1) / ARENA_UNIT * ARENA_UNIT;
+    if (!g_arena.base || g_arena.free_bytes < need) return false;
+    idle();
+    std::sort(g_live.begin(), g_live.end(), [](const Texture* a, const Texture* b) { return a->data < b->data; });
+    LWP_MutexLock(g_arena.lock);
+    size_t first = 0, last = 0;
+    const bool found = cheapest_span(need, most_moved, first, last);
+    if (found && last > first) close_gaps(first, last);
+    LWP_MutexUnlock(g_arena.lock);
+    return found;
+}
+
+uint32_t texel_at(const void* texture, int x, int y) {
+    const Texture* t = (const Texture*)texture;
+    if (!t->lut) return get_texel(t->data, t->tw, x, y);
+    const int colors = palette_colors(t->format);
+    const uint8_t* p = stored(t->data, x, y, t->tw, t->th, bpp_of(t->format), nullptr);
+    const int k = t->format == Format::T16 ? (p[0] << 8) | p[1] : p[0];
+    const uint16_t rg = t->lut[k], ba = t->lut[colors + k];
+    return rgba(rg, rg >> 8, ba, ba >> 8);
 }
 
 size_t texture_bytes(const Texture* t) { return t ? t->bytes : 0; }
@@ -358,48 +541,71 @@ static void set_format(bool alpha) {
     g_alpha = alpha;
 }
 
-static void stage(u8 n, bool textured) {
-    if (textured) GX_SetTevOrder(n, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR0A0);
-    else GX_SetTevOrder(n, GX_TEXCOORDNULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+static void stage(u8 n, u32 map) {
+    GX_SetTevOrder(n, map == GX_TEXMAP_NULL ? GX_TEXCOORDNULL : GX_TEXCOORD0, map, GX_COLOR0A0);
+    GX_SetTevSwapMode(n, GX_TEV_SWAP0, GX_TEV_SWAP0);
+    GX_SetTevKColorSel(n, GX_TEV_KCSEL_K0);
     GX_SetTevColorOp(n, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
     GX_SetTevAlphaOp(n, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
 }
 
-static void setup_tev(Tev kind, int shape, bool shape_alpha) {
-    stage(GX_TEVSTAGE0, kind != Tev::Color && kind != Tev::Konst);
+static void fetch_indexed() {
+    stage(GX_TEVSTAGE0, GX_TEXMAP0);
+    GX_SetTevSwapMode(GX_TEVSTAGE0, GX_TEV_SWAP0, GX_TEV_SWAP1);
+    GX_SetTevKColorSel(GX_TEVSTAGE0, GX_TEV_KCSEL_K1);
+    GX_SetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_TEXC, GX_CC_KONST, GX_CC_ZERO);
+    GX_SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO);
+    stage(GX_TEVSTAGE1, GX_TEXMAP1);
+    GX_SetTevKColorSel(GX_TEVSTAGE1, GX_TEV_KCSEL_K2);
+    GX_SetTevColorIn(GX_TEVSTAGE1, GX_CC_ZERO, GX_CC_TEXC, GX_CC_KONST, GX_CC_CPREV);
+    GX_SetTevAlphaIn(GX_TEVSTAGE1, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_TEXA);
+}
+
+static void setup_tev(Tev kind, int shape, bool shape_alpha, bool indexed) {
+    const int key = (int)kind | shape << 3 | (int)shape_alpha << 5 | (int)indexed << 6;
+    if (key == g_tev) return;
+    g_tev = key;
+    u8 n = GX_TEVSTAGE0;
+    if (indexed) {
+        fetch_indexed();
+        n = GX_TEVSTAGE2;
+    }
+    const u8 rgb = indexed ? GX_CC_CPREV : GX_CC_TEXC, a = indexed ? GX_CA_APREV : GX_CA_TEXA;
+    stage(n, !indexed && kind != Tev::Color && kind != Tev::Konst ? GX_TEXMAP0 : GX_TEXMAP_NULL);
     switch (kind) {
         case Tev::Color:
-            GX_SetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_RASC);
-            GX_SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_RASA);
+            GX_SetTevColorIn(n, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_RASC);
+            GX_SetTevAlphaIn(n, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_RASA);
             break;
         case Tev::Texture:
-            GX_SetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_TEXC, GX_CC_RASC, GX_CC_ZERO);
-            GX_SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_TEXA, GX_CA_RASA, GX_CA_ZERO);
+            GX_SetTevColorIn(n, GX_CC_ZERO, rgb, GX_CC_RASC, GX_CC_ZERO);
+            GX_SetTevAlphaIn(n, GX_CA_ZERO, a, GX_CA_RASA, GX_CA_ZERO);
             break;
         case Tev::Replace:
-            GX_SetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_TEXC);
-            GX_SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_TEXA);
+            GX_SetTevColorIn(n, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, rgb);
+            GX_SetTevAlphaIn(n, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, a);
             break;
         case Tev::Konst:
-            GX_SetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_KONST);
-            GX_SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO);
+            GX_SetTevColorIn(n, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_KONST);
+            GX_SetTevAlphaIn(n, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO);
             break;
         case Tev::Keep:
-            GX_SetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_TEXC, GX_CC_KONST, GX_CC_ZERO);
-            GX_SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO);
+            GX_SetTevColorIn(n, GX_CC_ZERO, rgb, GX_CC_KONST, GX_CC_ZERO);
+            GX_SetTevAlphaIn(n, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO);
             break;
     }
     if (!shape) {
-        GX_SetNumTevStages(1);
+        GX_SetNumTevStages(n + 1);
         return;
     }
-    stage(GX_TEVSTAGE1, false);
-    if (shape == 1) GX_SetTevColorIn(GX_TEVSTAGE1, GX_CC_ZERO, GX_CC_CPREV, GX_CC_CPREV, GX_CC_ZERO);
-    else GX_SetTevColorIn(GX_TEVSTAGE1, GX_CC_CPREV, GX_CC_ZERO, GX_CC_CPREV, GX_CC_ZERO);
-    if (!shape_alpha) GX_SetTevAlphaIn(GX_TEVSTAGE1, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_APREV);
-    else if (shape == 1) GX_SetTevAlphaIn(GX_TEVSTAGE1, GX_CA_ZERO, GX_CA_APREV, GX_CA_APREV, GX_CA_ZERO);
-    else GX_SetTevAlphaIn(GX_TEVSTAGE1, GX_CA_APREV, GX_CA_ZERO, GX_CA_APREV, GX_CA_ZERO);
-    GX_SetNumTevStages(2);
+    n++;
+    stage(n, GX_TEXMAP_NULL);
+    if (shape == 1) GX_SetTevColorIn(n, GX_CC_ZERO, GX_CC_CPREV, GX_CC_CPREV, GX_CC_ZERO);
+    else GX_SetTevColorIn(n, GX_CC_CPREV, GX_CC_ZERO, GX_CC_CPREV, GX_CC_ZERO);
+    if (!shape_alpha) GX_SetTevAlphaIn(n, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_APREV);
+    else if (shape == 1) GX_SetTevAlphaIn(n, GX_CA_ZERO, GX_CA_APREV, GX_CA_APREV, GX_CA_ZERO);
+    else GX_SetTevAlphaIn(n, GX_CA_APREV, GX_CA_ZERO, GX_CA_APREV, GX_CA_ZERO);
+    GX_SetNumTevStages(n + 1);
 }
 
 static u8 src_factor(uint8_t f) {
@@ -438,12 +644,52 @@ static void apply_blend(Blend b) {
     else GX_SetBlendMode(GX_BM_BLEND, src_factor(b.src), dst_factor(b.dst), GX_LO_CLEAR);
 }
 
+static GXTexRegion* cache_region(GXTexObj*, u8 map) { return &g_cache[map & 1]; }
+static GXTlutRegion* lut_region(u32 name) { return &g_lut_region[name]; }
+
+static void init_texture_memory() {
+    for (u32 i = 0; i < 2; i++) GX_InitTexCacheRegion(&g_cache[i], GX_FALSE, CACHE_EVEN + i * CACHE_SIZE, GX_TEXCACHE_32K, CACHE_ODD + i * CACHE_SIZE, GX_TEXCACHE_32K);
+    for (u32 i = 0; i < SMALL_LUT_PAIRS * 2; i++) GX_InitTlutRegion(&g_lut_region[i], SMALL_LUTS + i * SMALL_LUT_SIZE, palette_colors(Format::T8) / LUT_UNIT);
+    for (u32 i = 0; i < 2; i++) GX_InitTlutRegion(&g_lut_region[SMALL_LUT_PAIRS * 2 + i], LARGE_LUTS + i * LARGE_LUT_SIZE, palette_colors(Format::T16) / LUT_UNIT);
+    GX_SetTexRegionCallback(cache_region);
+    GX_SetTlutRegionCallback(lut_region);
+    GX_InvalidateTexAll();
+}
+
+static u32 load_palette(const Texture* t) {
+    int pair = t->format == Format::T16 ? SMALL_LUT_PAIRS : 0;
+    for (int i = pair; i < (pair ? LUT_PAIRS : SMALL_LUT_PAIRS); i++) {
+        if (g_lut_owner[i] == t) {
+            g_lut_used[i] = ++g_lut_clock;
+            return (u32)i * 2;
+        }
+        if (g_lut_used[i] < g_lut_used[pair]) pair = i;
+    }
+    const int colors = palette_colors(t->format);
+    for (u32 half = 0; half < 2; half++) {
+        GXTlutObj lut;
+        GX_InitTlutObj(&lut, t->lut + half * (u32)colors, GX_TL_IA8, (u16)colors);
+        GX_LoadTlut(&lut, (u32)pair * 2 + half);
+    }
+    g_lut_owner[pair] = t;
+    g_lut_used[pair] = ++g_lut_clock;
+    return (u32)pair * 2;
+}
+
 static void bind(Texture* t, bool smooth) {
     if (g_invalidate) {
         GX_InvalidateTexAll();
         g_invalidate = false;
     }
-    GX_InitTexObjFilterMode(&t->obj, smooth ? GX_LINEAR : GX_NEAR, smooth ? GX_LINEAR : GX_NEAR);
+    const u8 filter = smooth ? GX_LINEAR : GX_NEAR;
+    GX_InitTexObjFilterMode(&t->obj, filter, filter);
+    if (t->lut) {
+        const u32 lut = load_palette(t);
+        GX_InitTexObjTlut(&t->obj, lut);
+        GX_InitTexObjTlut(&t->obj_ba, lut + 1);
+        GX_InitTexObjFilterMode(&t->obj_ba, filter, filter);
+        GX_LoadTexObj(&t->obj_ba, GX_TEXMAP1);
+    }
     GX_LoadTexObj(&t->obj, GX_TEXMAP0);
 }
 
@@ -484,7 +730,7 @@ static void load(Texture* t, int ox, int oy, int w, int h) {
     GX_SetScissor(0, 0, (u32)w, (u32)h);
     GX_SetColorUpdate(GX_TRUE);
     GX_SetAlphaUpdate(g_alpha ? GX_TRUE : GX_FALSE);
-    setup_tev(Tev::Replace, 0, false);
+    setup_tev(Tev::Replace, 0, false, false);
     apply_blend(COPY);
     bind(t, false);
     Vtx q[4];
@@ -494,6 +740,7 @@ static void load(Texture* t, int ox, int oy, int w, int h) {
 }
 
 static void store(Texture* t, int ox, int oy, int w, int h) {
+    t->stale = true;
     if (w == t->tw && h == t->th) {
         copy_efb(t->data, w, h);
         return;
@@ -517,10 +764,10 @@ static void restore(uint8_t rgb, int ox, int oy, int x0, int y0, int x1, int y1,
     GX_SetAlphaUpdate(GX_FALSE);
     Vtx q[4];
     rect(q, (float)(ox + x0), (float)(oy + y0), (float)(ox + x1), (float)(oy + y1), (float)x0 / w, (float)y0 / h, (float)x1 / w, (float)y1 / h, WHITE);
-    setup_tev(Tev::Konst, 0, false);
+    setup_tev(Tev::Konst, 0, false, false);
     GX_SetBlendMode(GX_BM_BLEND, GX_BL_ZERO, GX_BL_INVSRCCLR, GX_LO_CLEAR);
     emit(q, 4, true);
-    setup_tev(Tev::Keep, 0, false);
+    setup_tev(Tev::Keep, 0, false, false);
     GX_SetBlendMode(GX_BM_BLEND, GX_BL_ONE, GX_BL_ONE, GX_LO_CLEAR);
     bind(&g_scratch, false);
     emit(q, 4, true);
@@ -535,7 +782,7 @@ static void run(const Cmd& c, int ox, int oy, int w, int h) {
     if (c.clear) {
         GX_SetColorUpdate(GX_TRUE);
         GX_SetAlphaUpdate(g_alpha ? GX_TRUE : GX_FALSE);
-        setup_tev(Tev::Color, 0, false);
+        setup_tev(Tev::Color, 0, false, false);
         apply_blend(COPY);
         emit(v, c.count, true);
         return;
@@ -549,7 +796,7 @@ static void run(const Cmd& c, int ox, int oy, int w, int h) {
         init_obj(&g_scratch, w, h);
     }
     int shape = c.blend.src == F_SRC_COLOR ? 1 : c.blend.src == F_INV_SRC_COLOR ? 2 : 0;
-    setup_tev(c.tex ? Tev::Texture : Tev::Color, shape, shape && !reads_src(c.blend.dst));
+    setup_tev(c.tex ? Tev::Texture : Tev::Color, shape, shape && !reads_src(c.blend.dst), c.tex && c.tex->lut);
     apply_blend(c.blend);
     GX_SetColorUpdate(rgb ? GX_TRUE : GX_FALSE);
     GX_SetAlphaUpdate(alpha ? GX_TRUE : GX_FALSE);
@@ -578,6 +825,19 @@ static void resolve() {
     g_verts.clear();
 }
 
+void texels_ready(Texture* t) {
+    if (t == g_cur) resolve();
+    if (!t->stale) return;
+    idle();
+    DCInvalidateRange(t->data, t->bytes);
+    t->stale = false;
+}
+
+void flush() {
+    if (g_mode) resolve();
+    collect_garbage();
+}
+
 static void present() {
     set_format(false);
     project(0, 0, SCREEN_W, SCREEN_H);
@@ -588,14 +848,14 @@ static void present() {
     Vtx q[4];
     if (g_wide) {
         rect(q, 0, 0, (float)SCREEN_W, (float)SCREEN_H, 0, 0, 0, 0, 0xFF000000u);
-        setup_tev(Tev::Color, 0, false);
+        setup_tev(Tev::Color, 0, false, false);
         emit(q, 4, true);
         float w = SCREEN_W * 0.75f, x0 = (SCREEN_W - w) * 0.5f;
         rect(q, x0, 0, x0 + w, (float)SCREEN_H, 0, 0, 1, 1, WHITE);
     } else {
         rect(q, 0, 0, (float)SCREEN_W, (float)SCREEN_H, 0, 0, 1, 1, WHITE);
     }
-    setup_tev(Tev::Replace, 0, false);
+    setup_tev(Tev::Replace, 0, false, false);
     bind(&g_screen, g_wide);
     emit(q, 4, true);
     GX_SetCopyFilter(g_mode->aa, g_mode->sample_pattern, GX_TRUE, g_mode->vfilter);
@@ -609,6 +869,8 @@ static void present() {
 
 void init() {
     arena_init();
+    g_live.reserve(2048);
+    g_garbage.reserve(512);
     VIDEO_Init();
     g_mode = VIDEO_GetPreferredMode(nullptr);
     g_wide = CONF_GetAspectRatio() == CONF_ASPECT_16_9;
@@ -652,10 +914,11 @@ void init() {
     GX_SetAlphaUpdate(GX_FALSE);
     GX_SetColorUpdate(GX_TRUE);
     GX_SetTevSwapModeTable(GX_TEV_SWAP0, GX_CH_RED, GX_CH_GREEN, GX_CH_BLUE, GX_CH_ALPHA);
-    for (u8 n = GX_TEVSTAGE0; n <= GX_TEVSTAGE1; n++) {
-        GX_SetTevSwapMode(n, GX_TEV_SWAP0, GX_TEV_SWAP0);
-        GX_SetTevKColorSel(n, GX_TEV_KCSEL_K0);
-    }
+    GX_SetTevSwapModeTable(GX_TEV_SWAP1, GX_CH_RED, GX_CH_ALPHA, GX_CH_BLUE, GX_CH_ALPHA);
+    GXColor red_green = {255, 255, 0, 0}, blue = {0, 0, 255, 0};
+    GX_SetTevKColor(GX_KCOLOR1, red_green);
+    GX_SetTevKColor(GX_KCOLOR2, blue);
+    init_texture_memory();
     Mtx mv;
     guMtxIdentity(mv);
     GX_LoadPosMtxImm(mv, GX_PNMTX0);
@@ -706,10 +969,11 @@ const uint32_t* framebuffer() { return nullptr; }
 
 bool read_pixels(Texture* target, int x, int y, int w, int h, uint32_t* out) {
     Texture* t = target ? target : &g_screen;
-    if (!g_mode || !t->data) return false;
+    if (!g_mode || !t->data || t->lut) return false;
     if (t == g_cur) resolve();
     idle();
     DCInvalidateRange(t->data, t->bytes);
+    t->stale = false;
     for (int j = 0; j < h; j++) {
         for (int i = 0; i < w; i++) {
             int sx = x + i, sy = y + j;
@@ -803,6 +1067,6 @@ namespace wii {
 
 size_t arena_free() { return gfx::g_arena.free_bytes; }
 
-void* arena_alloc(size_t bytes) { return gfx::arena_alloc(bytes); }
+void* arena_alloc(size_t bytes) { return gfx::arena_alloc(bytes, true); }
 
 }

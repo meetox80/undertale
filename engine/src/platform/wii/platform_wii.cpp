@@ -31,6 +31,7 @@ static uint32_t g_buttons = 0;
 static uint64_t g_frame = 0;
 static FILE* g_log = nullptr;
 static size_t g_heap_limit = 0;
+static lwp_t g_main = LWP_THREAD_NULL;
 static u64 g_start = 0;
 static u64 g_next_tick = 0;
 
@@ -40,11 +41,7 @@ static void wiimote_power(s32) { g_running = false; }
 
 size_t heap_limit() { return g_heap_limit; }
 
-static size_t heap_free() {
-    struct mallinfo mi = mallinfo();
-    size_t mem1 = (uintptr_t)sbrk(0) >= 0x90000000u ? 0 : (size_t)SYS_GetArena1Size();
-    return mem1 + (size_t)SYS_GetArena2Size() + (size_t)mi.fordblks + wii::arena_free();
-}
+static size_t heap_free() { return wii::small_free() + wii::arena_free(); }
 
 static std::string app_dir(int argc, char** argv) {
     if (argc > 0 && argv && argv[0]) {
@@ -67,6 +64,7 @@ static std::vector<std::string> read_args(const std::string& path) {
 }
 
 bool init(int argc, char** argv) {
+    g_main = LWP_GetSelf();
     g_heap_limit = (size_t)SYS_GetArena1Size() + (size_t)SYS_GetArena2Size() + (size_t)mallinfo().arena;
     g_start = gettime();
     SYS_SetPowerCallback(power_pressed);
@@ -367,12 +365,37 @@ void unlock() {
 
 }
 
+namespace wii {
+
+size_t small_free() {
+    struct mallinfo mi = mallinfo();
+    size_t mem1 = (uintptr_t)sbrk(0) >= 0x90000000u ? 0 : (size_t)SYS_GetArena1Size();
+    return mem1 + (size_t)SYS_GetArena2Size() + (size_t)mi.fordblks;
+}
+
+}
+
 constexpr size_t LARGE_BLOCK = 64 * 1024;
+
+static void* try_alloc(size_t size) {
+    void* p = size >= LARGE_BLOCK ? wii::arena_alloc(size) : std::malloc(size);
+    if (p) return p;
+    return size >= LARGE_BLOCK ? std::malloc(size) : wii::arena_alloc(size);
+}
+
+static bool reclaim(size_t size) {
+    static bool busy = false;
+    if (busy || !gfx::reclaim || LWP_GetSelf() != plat::g_main) return false;
+    busy = true;
+    const bool again = gfx::reclaim(size);
+    busy = false;
+    return again;
+}
 
 static void* checked_alloc(size_t size) {
     if (size == 0) size = 1;
-    void* p = size >= LARGE_BLOCK ? wii::arena_alloc(size) : nullptr;
-    if (!p) p = std::malloc(size);
+    void* p = try_alloc(size);
+    while (!p && reclaim(size)) p = try_alloc(size);
     if (!p) {
         plat::log("out of memory: %u bytes requested, heap used %u of %u KB", (unsigned)size, (unsigned)(plat::heap_used() / 1024),
                   (unsigned)(plat::heap_limit() / 1024));

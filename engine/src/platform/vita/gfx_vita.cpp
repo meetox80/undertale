@@ -433,6 +433,7 @@ static SceGxmTextureFormat gxm_format(Format f) {
         case Format::RGB565: return SCE_GXM_TEXTURE_FORMAT_U5U6U5_BGR;
         case Format::RGBA5551: return SCE_GXM_TEXTURE_FORMAT_U1U5U5U5_ABGR;
         case Format::T8: return SCE_GXM_TEXTURE_FORMAT_P8_ABGR;
+        case Format::T16: break;
     }
     return SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
 }

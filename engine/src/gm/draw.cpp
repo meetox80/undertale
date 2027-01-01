@@ -38,6 +38,7 @@ struct TexSlot {
     float lw = 0, lh = 0;
     bool dynamic = false;
     uint64_t used = 0;
+    uint64_t touched = 0;
     uint64_t failed = 0;
     bool doomed = false;
 };
@@ -47,6 +48,7 @@ struct Surface {
     gfx::Texture* tex = nullptr;
     int w = 0, h = 0;
     float scale = 1;
+    float asked = 1;
     float ox = 0, oy = 0;
 };
 
@@ -62,6 +64,7 @@ static std::vector<Surface> g_surfaces;
 static std::vector<int> g_target_stack;
 static Xform g_xf;
 static uint64_t g_frame = 1;
+static uint64_t g_touch = 0;
 #if USAGE_TRACE
 static std::vector<char> g_used_items;
 #endif
@@ -105,11 +108,10 @@ struct Texels {
     uint64_t used = 0, serial = 0;
     std::vector<uint32_t> px;
     std::vector<uint8_t> raw;
-    uint32_t pal[256];
-    bool paletted = false;
+    std::vector<uint32_t> pal;
     int stride = 0, rows = 0;
     gfx::Format fmt = gfx::Format::RGBA8888;
-    size_t bytes() const { return px.size() * 4 + raw.size() + (paletted ? sizeof pal : 0); }
+    size_t bytes() const { return (px.size() + pal.size()) * 4 + raw.size(); }
 };
 
 static std::vector<std::unique_ptr<Texels>> g_texels;
@@ -314,6 +316,15 @@ static bool evict_one(const char* why) {
     return true;
 }
 
+#if defined(HW_RVL)
+static bool evict_idle() {
+    for (const TexSlot& s : g_slots) {
+        if (s.tex && !s.dynamic && s.used + 1 < g_frame) return evict_one("memory");
+    }
+    return false;
+}
+#endif
+
 static void evict(size_t vram, size_t heap) {
     while (over_vram(vram)) {
         if (!evict_one("budget")) {
@@ -326,11 +337,79 @@ static void evict(size_t vram, size_t heap) {
         if (memory_trim(want) > 0) continue;
 #if defined(__NDS__)
         break;
+#elif defined(HW_RVL)
+        if (!evict_idle()) break;
 #else
         if (!evict_one("memory")) break;
 #endif
     }
 }
+
+#if defined(HW_RVL)
+static bool g_pages_held = false;
+
+static void drop_in_use(TexSlot& s) {
+    size_t bytes = gfx::texture_bytes(s.tex);
+    plat::log("texture page %d evicted while in use: %u KB", (int)(&s - g_slots.data()), (unsigned)(bytes >> 10));
+    g_stat_evictions++;
+    g_tex_bytes -= bytes;
+    drop(s.tex);
+    s.tex = nullptr;
+}
+
+static bool drop_latest(uint64_t used) {
+    TexSlot* best = nullptr;
+    for (TexSlot& s : g_slots) {
+        if (s.tex && !s.dynamic && s.used == used && (!best || s.touched > best->touched)) best = &s;
+    }
+    if (best) drop_in_use(*best);
+    return best != nullptr;
+}
+
+static bool sampled(const gfx::Texture* t);
+
+static bool drop_drawn() {
+    if (g_pages_held) return false;
+    TexSlot* best = nullptr;
+    for (TexSlot& s : g_slots) {
+        if (!s.tex || s.dynamic || s.touched == g_touch || (best && s.touched > best->touched)) continue;
+        if (!gfx::texture_pending(s.tex) && !sampled(s.tex)) best = &s;
+    }
+    if (best) drop_in_use(*best);
+    return best != nullptr;
+}
+
+constexpr size_t QUICK_MOVE = 2u << 20;
+
+static bool reclaim(size_t bytes) { return gfx::compact(bytes, QUICK_MOVE) || evict_idle() || gfx::compact(bytes, SIZE_MAX) || evict_one("memory") || drop_drawn(); }
+
+static void* page_buffer(size_t bytes) {
+    for (;;) {
+        if (void* p = gfx::scratch(bytes)) return p;
+        if (gfx::compact(bytes, QUICK_MOVE) || evict_idle() || gfx::compact(bytes, SIZE_MAX)) continue;
+        if (!g_pages_held) gfx::flush();
+        if ((g_pages_held || !drop_latest(g_frame)) && !drop_latest(g_frame - 1)) return nullptr;
+    }
+}
+
+static gfx::Texture* new_target(int w, int h) {
+    gfx::Texture* t = gfx::target_create(w, h);
+    while (!t && reclaim((size_t)((w + 3) & ~3) * ((h + 3) & ~3) * 4)) t = gfx::target_create(w, h);
+    if (!t) plat::log("no memory for a %dx%d target", w, h);
+    return t;
+}
+
+static gfx::Texture* new_texture(int w, int h, const uint32_t* px) {
+    gfx::Texture* t = gfx::texture_rgba(w, h, px);
+    while (!t && reclaim((size_t)((w + 3) & ~3) * ((h + 3) & ~3) * 4)) t = gfx::texture_rgba(w, h, px);
+    if (!t) plat::log("no memory for a %dx%d texture", w, h);
+    return t;
+}
+#else
+static void* page_buffer(size_t bytes) { return gfx::scratch(bytes); }
+static gfx::Texture* new_texture(int w, int h, const uint32_t* px) { return gfx::texture_rgba(w, h, px); }
+static gfx::Texture* new_target(int w, int h) { return gfx::target_create(w, h); }
+#endif
 
 static size_t evict_lru(size_t need) {
     size_t freed = memory_trim(need);
@@ -496,24 +575,25 @@ static gfx::Texture* load_page(int index) {
 #endif
     } else {
         const size_t stage = gfx::SCRATCH_PERSISTENT ? 0 : (size_t)p.raw;
+        const size_t colors = p.pal_at ? (size_t)gfx::palette_colors((gfx::Format)p.format) : 0;
         uint32_t* pal = nullptr;
-        if (p.pal_at) {
-            pal = (uint32_t*)gfx::alloc(1024);
+        if (colors) {
+            pal = (uint32_t*)gfx::alloc(colors * 4);
             if (!pal) {
-                out_of_texture_memory(index, stage + 1024);
+                out_of_texture_memory(index, stage + colors * 4);
                 return nullptr;
             }
-            if (!read_range(g, p.pal_at, pal, 1024)) {
+            if (!read_range(g, p.pal_at, pal, colors * 4)) {
                 gfx::release(pal);
                 return nullptr;
             }
-            for (int k = 0; k < 256; k++) pal[k] = bytes::le32((const uint8_t*)&pal[k]);
+            for (size_t k = 0; k < colors; k++) pal[k] = bytes::le32((const uint8_t*)&pal[k]);
         }
-        evict((size_t)p.raw, stage + (pal ? 1024 : 0));
-        void* buf = gfx::scratch((size_t)p.raw);
+        evict((size_t)p.raw, stage + colors * 4);
+        void* buf = page_buffer((size_t)p.raw);
         if (!buf) {
             gfx::release(pal);
-            out_of_texture_memory(index, stage + (pal ? 1024 : 0));
+            out_of_texture_memory(index, stage + colors * 4);
             return nullptr;
         }
         if (!inflate_page(p, buf)) {
@@ -530,6 +610,9 @@ static gfx::Texture* load_page(int index) {
 
 static TexSlot* slot(int page) {
     if (g_slots.size() < g_game->pages.size()) {
+#if defined(HW_RVL)
+        gfx::reclaim = reclaim;
+#endif
         size_t old = g_slots.size();
         g_slots.resize(g_game->pages.size());
         for (size_t i = old; i < g_slots.size(); i++) {
@@ -566,6 +649,7 @@ static TexSlot* slot(int page) {
     }
     if (!s.tex) return nullptr;
     s.used = g_frame;
+    s.touched = ++g_touch;
     return &s;
 }
 
@@ -578,6 +662,13 @@ void dynamic_page_free(void* tex) {
         }
     }
     drop((gfx::Texture*)tex);
+}
+
+static gfx::Texture* sprite_texture(int w, int h, const uint32_t* px) {
+#if defined(HW_RVL)
+    if (gfx::Texture* t = gfx::texture_indexed(w, h, px)) return t;
+#endif
+    return new_texture(w, h, px);
 }
 
 static int add_dynamic_page(gfx::Texture* t, float lw, float lh) {
@@ -704,7 +795,7 @@ static gfx::Texture* silhouette(gfx::Texture* src, int x, int y, int w, int h) {
     }
     if (!hit) {
         trim_silhouettes((size_t)w * h * 4);
-        gfx::Texture* t = gfx::target_create(w, h);
+        gfx::Texture* t = new_target(w, h);
         if (!t) return nullptr;
         g_sils.push_back({src, t, x, y, w, h, g_frame});
         g_sil_bytes += gfx::texture_bytes(t);
@@ -726,7 +817,7 @@ static gfx::Texture* alpha_snapshot(gfx::Texture* d) {
     if (!g_snap.tex || gfx::texture_width(g_snap.tex) != w || gfx::texture_height(g_snap.tex) != h) {
         if (g_snap.tex) gfx::texture_destroy(g_snap.tex);
         g_snap = Snapshot();
-        g_snap.tex = gfx::target_create(w, h);
+        g_snap.tex = new_target(w, h);
         if (!g_snap.tex) return nullptr;
     }
     gfx::Blend copy{gfx::F_ONE, gfx::F_ZERO};
@@ -870,6 +961,7 @@ static void fogged(gfx::Texture* tex, const gfx::Vertex* v, int n, bool smooth) 
     }
 }
 
+#if !defined(HW_RVL)
 static bool decode_page(int index, Texels& out) {
     Game& g = *g_game;
     if (index < 0 || index >= (int)g.pages.size()) return false;
@@ -893,10 +985,10 @@ static bool decode_page(int index, Texels& out) {
     out.raw.resize((size_t)p.raw);
     uLongf len = (uLongf)p.raw;
     if (out.raw.empty() || uncompress((Bytef*)out.raw.data(), &len, packed.data(), (uLong)packed.size()) != Z_OK) return false;
-    out.paletted = p.pal_at != 0;
-    if (out.paletted) {
-        if (!read_range(g, p.pal_at, out.pal, sizeof out.pal)) return false;
-        for (int k = 0; k < 256; k++) out.pal[k] = bytes::le32((const uint8_t*)&out.pal[k]);
+    if (p.pal_at) {
+        out.pal.resize((size_t)gfx::palette_colors((gfx::Format)p.format));
+        if (!read_range(g, p.pal_at, out.pal.data(), out.pal.size() * 4)) return false;
+        for (uint32_t& c : out.pal) c = bytes::le32((const uint8_t*)&c);
     }
     out.fmt = (gfx::Format)p.format;
     out.stride = p.stride;
@@ -909,8 +1001,9 @@ static bool decode_page(int index, Texels& out) {
 static uint32_t texel_fetch(const void* ctx, int x, int y) {
     const Texels* t = (const Texels*)ctx;
     uint8_t tmp[4];
-    return gfx::expand(t->fmt, gfx::stored(t->raw.data(), x, y, t->stride, t->rows, gfx::bpp_of(t->fmt), tmp), t->paletted ? t->pal : nullptr);
+    return gfx::expand(t->fmt, gfx::stored(t->raw.data(), x, y, t->stride, t->rows, gfx::bpp_of(t->fmt), tmp), t->pal.empty() ? nullptr : t->pal.data());
 }
+#endif
 
 static glsl::Sampler sampler_of(const Texels* t, bool smooth, bool repeat) {
     glsl::Sampler s;
@@ -918,15 +1011,58 @@ static glsl::Sampler sampler_of(const Texels* t, bool smooth, bool repeat) {
     s.h = t->h;
     s.smooth = smooth;
     s.repeat = repeat;
+#if defined(HW_RVL)
+    s.fetch = gfx::texel_at;
+    s.ctx = t->tex;
+#else
     if (t->raw.empty()) {
         s.px = t->px.data();
     } else {
         s.fetch = texel_fetch;
         s.ctx = t;
     }
+#endif
     return s;
 }
 
+#if defined(HW_RVL)
+static bool sampled(const gfx::Texture* t) {
+    for (const std::unique_ptr<Texels>& k : g_texels) {
+        if (k->tex == t && k->used == g_texel_stamp) return true;
+    }
+    return false;
+}
+
+static const Texels* texels_view(gfx::Texture* t) {
+    gfx::texels_ready(t);
+    Texels* e = nullptr;
+    for (const std::unique_ptr<Texels>& k : g_texels) {
+        if (k->tex == t) {
+            e = k.get();
+            break;
+        }
+        if (k->used != g_texel_stamp) e = k.get();
+    }
+    if (!e) {
+        g_texels.emplace_back(new Texels());
+        e = g_texels.back().get();
+    }
+    e->tex = t;
+    e->w = gfx::texture_width(t);
+    e->h = gfx::texture_height(t);
+    e->used = g_texel_stamp;
+    return e;
+}
+
+static const Texels* texels_page(int page) {
+    g_pages_held = true;
+    const TexSlot* s = slot(page);
+    g_pages_held = false;
+    return s ? texels_view(s->tex) : nullptr;
+}
+
+static const Texels* texels_target(gfx::Texture* t) { return t ? texels_view(t) : nullptr; }
+#else
 static bool read_target(gfx::Texture* t, Texels& out) {
     out.w = gfx::texture_width(t);
     out.h = gfx::texture_height(t);
@@ -986,6 +1122,7 @@ static const Texels* texels_target(gfx::Texture* t) {
     if (!read_target(t, *e)) return nullptr;
     return texels_keep(std::move(e));
 }
+#endif
 
 static const Texels* texels_of(gfx::Texture* t) {
     if (!t) return nullptr;
@@ -1020,7 +1157,7 @@ static void unmap(float& x, float& y) {
     y = g_xf.cy + dx * s + dy * c;
 }
 
-static bool shaded(gfx::Texture* tex, const gfx::Vertex* v, int n, bool smooth) {
+static bool shaded(gfx::Texture* tex, const gfx::Vertex* v, int n, bool smooth) try {
     glsl::Program* prog = shader_program();
     if (!prog || n < 3) return false;
     g_texel_stamp++;
@@ -1109,7 +1246,7 @@ static bool shaded(gfx::Texture* tex, const gfx::Vertex* v, int n, bool smooth) 
     g_shader_credit -= spent;
     if (!steady && cost >= CALIBRATE_MIN_COST) g_shader_ns = g_shader_ns * 0.7 + spent * 1000.0 / (double)cost * 0.3;
     if (!drawn || cv.w <= 0 || cv.h <= 0) return true;
-    gfx::Texture* ct = gfx::texture_rgba(cv.w, cv.h, cv.px.data());
+    gfx::Texture* ct = new_texture(cv.w, cv.h, cv.px.data());
     if (!ct) return false;
     g_shaded.push_back(ct);
     g_shaded_bytes += (size_t)cv.w * cv.h * 4;
@@ -1128,6 +1265,9 @@ static bool shaded(gfx::Texture* tex, const gfx::Vertex* v, int n, bool smooth) 
         emit(ct, q, 6, false);
     }
     return true;
+} catch (const std::bad_alloc&) {
+    log_once("shader: not enough memory, drawing without it");
+    return false;
 }
 
 static void put(gfx::Texture* tex, const gfx::Vertex* v, int n, bool smooth) {
@@ -2196,11 +2336,15 @@ uint32_t get_pixel(double x, double y) {
 int application_surface_id() { return 0; }
 
 static bool make_surface(Surface& s, int w, int h, float scale) {
+    s.asked = scale;
+#if defined(HW_RVL)
+    scale = std::min(scale, ((float)profile::TEX_MAX - 0.5f) / (float)std::max({1, w, h}));
+#endif
     s.alive = true;
     s.w = std::max(1, w);
     s.h = std::max(1, h);
     s.scale = scale;
-    s.tex = gfx::target_create((int)std::ceil(s.w * s.scale), (int)std::ceil(s.h * s.scale));
+    s.tex = new_target((int)std::ceil(s.w * s.scale), (int)std::ceil(s.h * s.scale));
     if (!s.tex) {
         s = Surface();
         return false;
@@ -2233,19 +2377,30 @@ static Surface* surf(int id) {
     return &g_surfaces[id];
 }
 
+static bool surface_in_use(int id) {
+    const Surface& s = g_surfaces[(size_t)id];
+    return s.tex == g_base_target || s.tex == gfx::current_target() || std::find(g_target_stack.begin(), g_target_stack.end(), id) != g_target_stack.end();
+}
+
 bool surface_resize(int id, int w, int h) {
     Surface* s = surf(id);
     if (!s) return false;
     if (s->w == w && s->h == h) return true;
+    if (id == application_surface_id()) return true;
+    if (surface_in_use(id)) {
+        plat::log("surface %d is being drawn to and keeps its size", id);
+        return false;
+    }
     drop(s->tex);
-    return make_surface(*s, w, h, s->scale);
+    return make_surface(*s, w, h, s->asked);
 }
 
-static Surface* app_surface() {
+static Surface* app_surface(bool frame_start) {
     if (g_surfaces.empty()) g_surfaces.resize(1);
     Surface& s = g_surfaces[0];
     int w = R->app_w > 0 ? R->app_w : g_game->window_w, h = R->app_h > 0 ? R->app_h : g_game->window_h;
-    if (!s.alive || gfx::texture_lost(s.tex)) {
+    const bool resized = frame_start && s.alive && (s.w != w || s.h != h);
+    if (!s.alive || resized || gfx::texture_lost(s.tex)) {
         if (s.tex) drop(s.tex);
         if (!make_surface(s, w, h, profile::SCALE)) return nullptr;
     }
@@ -2255,6 +2410,8 @@ static Surface* app_surface() {
 void surface_free(int id) {
     Surface* s = surf(id);
     if (!s || id == 0) return;
+    if (s->tex == g_base_target) g_base_target = nullptr;
+    if (s->tex == gfx::current_target()) bind(g_base_target);
     drop(s->tex);
     *s = Surface();
 }
@@ -2411,7 +2568,7 @@ int sprite_from_surface(int id, double x, double y, double w, double h, bool rem
             if ((p & 0xFFFFFF) == key) p = 0;
         }
     }
-    gfx::Texture* t = gfx::texture_rgba(pw, ph, px.data());
+    gfx::Texture* t = sprite_texture(pw, ph, px.data());
     if (!t) return -1;
     int page = add_dynamic_page(t, (float)w, (float)h);
     TexItem ti{};
@@ -2466,7 +2623,7 @@ bool sprite_replace_file(int sprite, const std::string& path, int frames, bool r
                 if ((p & 0xFFFFFF) == key) p = 0;
             }
         }
-        gfx::Texture* t = gfx::texture_rgba(fw, h, buf.data());
+        gfx::Texture* t = sprite_texture(fw, h, buf.data());
         int page = add_dynamic_page(t, (float)fw, (float)h);
         TexItem ti{};
         ti.sw = ti.tw = ti.bw = (uint16_t)fw;
@@ -2786,7 +2943,7 @@ bool surface_read(int id, int x, int y, int w, int h, std::vector<uint32_t>& out
 bool surface_write_scaled(int id, const uint32_t* px, int pw, int ph) {
     Surface* s = surf(id);
     if (!s) return false;
-    gfx::Texture* t = gfx::texture_rgba(pw, ph, px);
+    gfx::Texture* t = new_texture(pw, ph, px);
     if (!t) return false;
     float tw = (float)gfx::texture_width(s->tex), th = (float)gfx::texture_height(s->tex);
     gfx::Blend copy{gfx::F_ONE, gfx::F_ZERO};
@@ -3049,7 +3206,7 @@ static void draw_frame_layers() {
     float wx1 = wx0 + g_game->window_w * profile::SCALE, wy1 = wy0 + g_game->window_h * profile::SCALE;
     gfx::quad(nullptr, 0, 0, 0, 0, wx0, wy0, wx1, wy1, 0xFF000000u, gfx::NORMAL, false);
     sorted_event(76);
-    Surface* app = R->app_surface ? app_surface() : nullptr;
+    Surface* app = R->app_surface ? app_surface(true) : nullptr;
     float scale = profile::SCALE, offx = wx0, offy = wy0;
     double tw = g_game->window_w, th = g_game->window_h;
     if (app) {
@@ -3088,7 +3245,7 @@ static void draw_frame_layers() {
             set_view_rect(cx, cy, cw, ch);
             draw_view_layers();
             g_target_stack.clear();
-            app = R->app_surface ? app_surface() : nullptr;
+            app = R->app_surface ? app_surface(false) : nullptr;
             g_base_target = app ? app->tex : nullptr;
             bind(g_base_target);
             unclip();
@@ -3099,7 +3256,7 @@ static void draw_frame_layers() {
         view_xform(0, 0, R->room_w, R->room_h, 0, 0, 0, tw, th, scale, offx, offy);
         set_view_rect(0, 0, R->room_w, R->room_h);
         draw_view_layers();
-        app = R->app_surface ? app_surface() : nullptr;
+        app = R->app_surface ? app_surface(false) : nullptr;
         g_target_stack.clear();
     }
     R->view_current = 0;

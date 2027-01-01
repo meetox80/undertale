@@ -488,6 +488,7 @@ Texture* texture_create(int w, int h, int stride, int rows, Format fmt, void* pi
         case Format::RGB565: psm = GU_PSM_5650, bpp = 2; break;
         case Format::RGBA5551: psm = GU_PSM_5551, bpp = 2; break;
         case Format::T8: psm = GU_PSM_T8, bpp = 1; break;
+        case Format::T16: break;
     }
     if (fmt != Format::T8) {
         release(palette);

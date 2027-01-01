@@ -166,6 +166,7 @@ static uint32_t expand(Format f, const uint8_t* p, const uint32_t* pal) {
     switch (f) {
         case Format::RGBA8888: return rgba(p[0], p[1], p[2], p[3]);
         case Format::T8: return pal ? pal[p[0]] : 0;
+        case Format::T16: break;
         case Format::RGBA4444: {
             int v = p[0] | (p[1] << 8);
             return rgba((v & 15) * 17, ((v >> 4) & 15) * 17, ((v >> 8) & 15) * 17, ((v >> 12) & 15) * 17);
